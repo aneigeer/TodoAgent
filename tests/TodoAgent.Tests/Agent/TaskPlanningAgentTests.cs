@@ -1,0 +1,220 @@
+using TodoAgent.Agent.Llm;
+using TodoAgent.Agent.Orchestration;
+using TodoAgent.Agent.Tools;
+using TodoAgent.Agent.Validation;
+using TodoAgent.Domain.Agent;
+using TodoAgent.Domain.Models;
+using TodoAgent.Infrastructure.Persistence;
+
+namespace TodoAgent.Tests.Agent;
+
+public sealed class TaskPlanningAgentTests
+{
+    private static readonly DateOnly Today = new(2026, 12, 16);
+    private static readonly DateTimeOffset Now = new(2026, 12, 16, 12, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public async Task PlanAsync_WhenLlmReturnsBadJsonFirst_ShouldSelfRepairOnRetry()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+
+        var existing = TodoItem.Create("Prepare demo", Now);
+        await repo.AddAsync(existing);
+
+        var validJson = $$"""
+            {
+              "summary": "Repaired valid plan",
+              "actions": [
+                {
+                  "type": "Complete",
+                  "targetTaskId": "{{existing.Id}}",
+                  "rationale": "Marked done after repair"
+                }
+              ]
+            }
+            """;
+
+        var mockLlm = new ScriptedLlmClient(
+            _ => Task.FromResult(new LlmCompletionResponse("not valid json {{{", [], "mock-model")),
+            req =>
+            {
+                // Ensure the validation error feedback was passed to the LLM for self-repair.
+                Assert.Contains(req.Messages, m => m.Role == LlmRole.User && (m.Content?.Contains("Invalid JSON", StringComparison.OrdinalIgnoreCase) ?? false));
+                return Task.FromResult(new LlmCompletionResponse(validJson, [], "mock-model"));
+            });
+
+        var agent = new TaskPlanningAgent(
+            mockLlm,
+            new TodoReadTools(repo),
+            new ActionPlanValidator(repo));
+
+        var result = await agent.PlanAsync("Complete my demo task");
+
+        Assert.True(result.Succeeded);
+        Assert.NotNull(result.Plan);
+        Assert.Equal(1, result.Trace.RetryCount);
+        Assert.Contains(result.Trace.Steps, s => s.Kind == AgentTraceStepKind.Retry);
+        Assert.Single(result.Plan.Actions);
+        Assert.Equal(existing.Id, result.Plan.Actions[0].TargetTaskId);
+    }
+
+    [Fact]
+    public async Task PlanAsync_WhenLlmKeepsHallucinatingIds_ShouldFailAfterMaxRetries()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+
+        var hallucinatedJson = $$"""
+            {
+              "summary": "Hallucinated update",
+              "actions": [
+                { "type": "Complete", "targetTaskId": "{{Guid.NewGuid()}}" }
+              ]
+            }
+            """;
+
+        var calls = 0;
+        var mockLlm = new ScriptedLlmClient(
+            _ => { calls++; return Task.FromResult(new LlmCompletionResponse(hallucinatedJson, [], "mock-model")); },
+            _ => { calls++; return Task.FromResult(new LlmCompletionResponse(hallucinatedJson, [], "mock-model")); },
+            _ => { calls++; return Task.FromResult(new LlmCompletionResponse(hallucinatedJson, [], "mock-model")); });
+
+        var agent = new TaskPlanningAgent(
+            mockLlm,
+            new TodoReadTools(repo),
+            new ActionPlanValidator(repo),
+            options: new TaskPlanningAgentOptions(MaxToolRounds: 2, MaxValidationRetries: 2));
+
+        var result = await agent.PlanAsync("Complete something");
+
+        Assert.False(result.Succeeded);
+        Assert.Null(result.Plan);
+        Assert.Equal(3, calls);
+        Assert.Equal(2, result.Trace.RetryCount);
+        Assert.NotNull(result.ValidationErrors);
+        Assert.Contains(result.ValidationErrors, e => e.Contains("does not exist", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task PlanAsync_WhenLlmTimesOut_ShouldReturnGracefulFailureWithTrace()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+
+        var timeoutLlm = new ScriptedLlmClient(
+            _ => Task.FromException<LlmCompletionResponse>(new TimeoutException("LLM request timed out after 45s.")));
+
+        var agent = new TaskPlanningAgent(
+            timeoutLlm,
+            new TodoReadTools(repo),
+            new ActionPlanValidator(repo));
+
+        var result = await agent.PlanAsync("Organize my day");
+
+        Assert.False(result.Succeeded);
+        Assert.Null(result.Plan);
+        Assert.Contains("timed out", result.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(result.Trace.Steps, s => s.Kind == AgentTraceStepKind.Error);
+    }
+
+    [Fact]
+    public async Task PlanAsync_WhenLlmCallsDisallowedWriteTool_ShouldBlockToolSafely()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+        var item = TodoItem.Create("Important task", Now);
+        await repo.AddAsync(item);
+
+        var mockLlm = new ScriptedLlmClient(
+            _ => Task.FromResult(new LlmCompletionResponse(
+                null,
+                [new LlmToolCall("call_bad", "delete_all_tasks", "{}")],
+                "mock-model")),
+            req =>
+            {
+                var toolReply = req.Messages.Single(m => m.Role == LlmRole.Tool);
+                Assert.Contains("not permitted", toolReply.Content, StringComparison.OrdinalIgnoreCase);
+                return Task.FromResult(new LlmCompletionResponse(
+                    """{"summary":"No destructive tool allowed","actions":[]}""",
+                    [],
+                    "mock-model"));
+            });
+
+        var agent = new TaskPlanningAgent(
+            mockLlm,
+            new TodoReadTools(repo),
+            new ActionPlanValidator(repo));
+
+        var result = await agent.PlanAsync("Delete everything");
+
+        Assert.True(result.Succeeded);
+        Assert.Empty(result.Plan!.Actions);
+        Assert.Contains(result.Trace.Steps, s => s.Kind == AgentTraceStepKind.ToolCall && !s.Succeeded);
+        Assert.NotNull(await repo.GetByIdAsync(item.Id));
+    }
+
+    [Fact]
+    public async Task DemoLlmClient_EndToEndWithSqlite_ShouldExecuteRealToolsAndProduceApplicablePlans()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+        await SampleDataSeeder.SeedIfEmptyAsync(repo, Today, Now);
+
+        var fixedTime = new FixedTimeProvider(Now);
+        var agent = new TaskPlanningAgent(
+            new DemoLlmClient(fixedTime),
+            new TodoReadTools(repo, fixedTime),
+            new ActionPlanValidator(repo, timeProvider: fixedTime),
+            timeProvider: fixedTime);
+
+        // Scenario 1: Overdue triage grounded in real SQLite tasks.
+        var triageResult = await agent.PlanAsync("整理逾期任务并重排今日优先级");
+        Assert.True(triageResult.Succeeded);
+        Assert.NotNull(triageResult.Plan);
+        Assert.NotEmpty(triageResult.Plan.Actions);
+        Assert.Contains(triageResult.Trace.Steps, s => s.Kind == AgentTraceStepKind.ToolCall && s.Name == "list_overdue_tasks");
+        Assert.Contains(triageResult.Plan.Actions, a => a.Type == ProposedActionType.Update && a.TargetTaskId is not null);
+
+        // Scenario 2: Break down complex task into subtasks grounded in real SQLite tasks.
+        var splitResult = await agent.PlanAsync("帮我把最复杂的任务拆解为可执行子任务");
+        Assert.True(splitResult.Succeeded);
+        Assert.NotNull(splitResult.Plan);
+        var splitAction = Assert.Single(splitResult.Plan.Actions, a => a.Type == ProposedActionType.SplitSubtasks);
+        Assert.NotNull(splitAction.TargetTaskId);
+        Assert.NotNull(splitAction.SubTaskTitles);
+        Assert.True(splitAction.SubTaskTitles.Count >= 3);
+
+        // Apply the split plan atomically and confirm subtasks were persisted.
+        var applied = await repo.ApplyPlanAsync(splitResult.Plan, selectedActionIds: null, Now.AddMinutes(1));
+        Assert.True(applied.AppliedCount >= 1);
+        var updatedTask = await repo.GetByIdAsync(splitAction.TargetTaskId.Value);
+        Assert.NotNull(updatedTask);
+        Assert.Equal(splitAction.SubTaskTitles.Count, updatedTask.SubTasks.Count);
+    }
+
+    private sealed class ScriptedLlmClient(params Func<LlmCompletionRequest, Task<LlmCompletionResponse>>[] handlers)
+        : ILlmClient
+    {
+        private int _index;
+
+        public string ModeName => "Test Mock";
+
+        public string ModelName => "mock-model";
+
+        public Task<LlmCompletionResponse> CompleteAsync(
+            LlmCompletionRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            var handler = handlers[Math.Min(_index++, handlers.Length - 1)];
+            return handler(request);
+        }
+    }
+
+    private sealed class FixedTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => utcNow;
+
+        public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc;
+    }
+}
