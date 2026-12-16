@@ -1,0 +1,26 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:TodoAgent.Desktop.ViewModels"
+        x:Class="TodoAgent.Desktop.Views.MainWindow"
+        x:DataType="vm:MainWindowViewModel"
+        Title="{Binding Title}"
+        Width="1120"
+        Height="720"
+        MinWidth="920"
+        MinHeight="600"
+        WindowStartupLocation="CenterScreen">
+  <Border Padding="32">
+    <StackPanel VerticalAlignment="Center"
+                HorizontalAlignment="Center"
+                Spacing="12">
+      <TextBlock Text="{Binding Title}"
+                 FontSize="28"
+                 FontWeight="SemiBold"
+                 HorizontalAlignment="Center" />
+      <TextBlock Text="{Binding StatusMessage}"
+                 FontSize="14"
+                 Opacity="0.75"
+                 HorizontalAlignment="Center" />
+    </StackPanel>
+  </Border>
+</Window>

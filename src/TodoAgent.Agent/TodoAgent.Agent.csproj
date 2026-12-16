@@ -1,0 +1,12 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>TodoAgent.Agent</AssemblyName>
+    <RootNamespace>TodoAgent.Agent</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\TodoAgent.Domain\TodoAgent.Domain.csproj" />
+  </ItemGroup>
+
+</Project>

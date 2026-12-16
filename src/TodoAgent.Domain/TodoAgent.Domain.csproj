@@ -1,0 +1,8 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>TodoAgent.Domain</AssemblyName>
+    <RootNamespace>TodoAgent.Domain</RootNamespace>
+  </PropertyGroup>
+
+</Project>
