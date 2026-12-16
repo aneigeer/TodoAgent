@@ -46,6 +46,11 @@ public sealed class TaskPlanningAgent
     public Task<AgentRunResult> PlanNoteAsync(TodoItem task, string text, CancellationToken cancellationToken = default)
         => NoteChecklistPlanner.PlanAsync(_llmClient, _validator, task, text, cancellationToken);
 
+    public Task<AgentRunResult> PlanMeetingTranscriptAsync(
+        string transcript,
+        CancellationToken cancellationToken = default)
+        => MeetingTranscriptPlanner.PlanAsync(_llmClient, _validator, _timeProvider, _options, transcript, cancellationToken);
+
     public async Task<AgentRunResult> PlanAsync(
         string userPrompt,
         CancellationToken cancellationToken = default)

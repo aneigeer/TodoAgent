@@ -4,10 +4,12 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Serilog;
 using TodoAgent.Agent.Orchestration;
+using TodoAgent.Agent.Speech;
 using TodoAgent.Desktop.Services;
 using TodoAgent.Domain.Abstractions;
 using TodoAgent.Domain.Agent;
 using TodoAgent.Domain.Models;
+using TodoAgent.Domain.Speech;
 using TodoAgent.Domain.Undo;
 using TodoAgent.Domain.Validation;
 using TodoAgent.Infrastructure.Persistence;
@@ -24,6 +26,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private readonly IUndoService _undoService;
     private readonly AppSettingsStore _settingsStore;
     private readonly IAgentRunnerFactory _agentRunnerFactory;
+    private readonly IMeetingAudioRecorder? _meetingRecorder;
+    private readonly ISpeechServiceFactory? _speechServiceFactory;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger? _logger;
     private readonly TimeSpan _undoToastDuration;
@@ -32,6 +36,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private AgentActionPlan? _pendingPlan;
     private CancellationTokenSource? _agentCts;
     private CancellationTokenSource? _toastCts;
+    private CancellationTokenSource? _recordingTimerCts;
+    private DateTimeOffset _recordingStartedUtc;
     private bool _suppressSearchReload;
     private int _refreshVersion;
     private readonly Dictionary<Guid, NoteDraft> _noteDrafts = [];
@@ -182,6 +188,31 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private string _traceSummaryLine = string.Empty;
 
+    // Meeting audio recording & ASR transcription
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(MeetingRecordButtonText))]
+    [NotifyPropertyChangedFor(nameof(IsMeetingBusy))]
+    private bool _isMeetingRecording;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(MeetingRecordButtonText))]
+    [NotifyPropertyChangedFor(nameof(IsMeetingBusy))]
+    private bool _isTranscribing;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(MeetingRecordButtonText))]
+    private string _recordingDurationDisplay = "00:00";
+
+    [ObservableProperty]
+    private int _meetingCaptureSourceIndex;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasMeetingTranscript))]
+    private string _meetingTranscript = string.Empty;
+
+    [ObservableProperty]
+    private string _speechEngineBadgeText = "Demo 示例转写";
+
     public MainWindowViewModel(
         ITodoRepository repository,
         IUndoService undoService,
@@ -189,7 +220,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         IAgentRunnerFactory agentRunnerFactory,
         TimeProvider? timeProvider = null,
         ILogger? logger = null,
-        TimeSpan? undoToastDuration = null)
+        TimeSpan? undoToastDuration = null,
+        IMeetingAudioRecorder? meetingRecorder = null,
+        ISpeechServiceFactory? speechServiceFactory = null)
     {
         ArgumentNullException.ThrowIfNull(repository);
         ArgumentNullException.ThrowIfNull(undoService);
@@ -200,6 +233,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         _undoService = undoService;
         _settingsStore = settingsStore;
         _agentRunnerFactory = agentRunnerFactory;
+        _meetingRecorder = meetingRecorder;
+        _speechServiceFactory = speechServiceFactory;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _logger = logger;
         _undoToastDuration = undoToastDuration ?? TimeSpan.FromSeconds(5);
@@ -358,6 +393,20 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         : $"确认应用所选变更 ({SelectedProposalCount})";
 
     public string ThemeToggleLabel => IsDarkTheme ? "切换到浅色模式" : "切换到深色模式";
+
+    public bool HasMeetingTranscript => !string.IsNullOrWhiteSpace(MeetingTranscript);
+
+    public bool IsMeetingBusy => IsMeetingRecording || IsTranscribing || IsAgentRunning;
+
+    public string MeetingRecordButtonText => IsMeetingRecording
+        ? $"停止录音并转写 ({RecordingDurationDisplay})"
+        : IsTranscribing
+            ? "正在语音转文字…"
+            : "开始会议录音";
+
+    public string MeetingToolbarLabel => IsMeetingRecording
+        ? $"录音中 {RecordingDurationDisplay}"
+        : "会议录音";
 
     public async Task InitializeAsync(bool seedIfEmpty = true, CancellationToken cancellationToken = default)
     {
@@ -744,6 +793,304 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         return RunPlanAsync(SelectedTask.Model, source);
     }
 
+    [RelayCommand]
+    private void OpenMeetingPanel()
+    {
+        IsAgentSelected = true;
+    }
+
+    [RelayCommand]
+    private async Task ToggleMeetingRecordingAsync()
+    {
+        IsAgentSelected = true;
+        AgentErrorMessage = null;
+
+        if (IsTranscribing)
+        {
+            return;
+        }
+
+        if (!IsMeetingRecording)
+        {
+            if (_meetingRecorder is null || !_meetingRecorder.IsSupported)
+            {
+                AgentErrorMessage = _meetingRecorder?.PlatformNote
+                    ?? "当前环境未启用系统录音设备，可点击「导入 WAV」或「示例会议」体验自动转写与待办提取。";
+                return;
+            }
+
+            try
+            {
+                var source = Enum.IsDefined(typeof(AudioCaptureSource), MeetingCaptureSourceIndex)
+                    ? (AudioCaptureSource)MeetingCaptureSourceIndex
+                    : AudioCaptureSource.SystemAndMicrophone;
+
+                await _meetingRecorder.StartRecordingAsync(source).ConfigureAwait(true);
+                _recordingStartedUtc = _timeProvider.GetUtcNow();
+                RecordingDurationDisplay = "00:00";
+                IsMeetingRecording = true;
+                OnPropertyChanged(nameof(MeetingToolbarLabel));
+                StartRecordingTimer();
+                StatusMessage = "正在录制会议音频（系统声音 + 麦克风），点击「停止录音并转写」自动生成待办";
+            }
+            catch (Exception ex)
+            {
+                IsMeetingRecording = false;
+                OnPropertyChanged(nameof(MeetingToolbarLabel));
+                AgentErrorMessage = $"无法启动录音：{ex.Message}";
+                StatusMessage = "启动会议录音失败";
+                _logger?.Warning(ex, "Failed to start meeting audio recording");
+            }
+
+            return;
+        }
+
+        StopRecordingTimer();
+        IsMeetingRecording = false;
+        OnPropertyChanged(nameof(MeetingToolbarLabel));
+
+        if (_meetingRecorder is null)
+        {
+            return;
+        }
+
+        try
+        {
+            StatusMessage = "正在混音保存 16kHz 会议录音…";
+            var captured = await _meetingRecorder.StopRecordingAsync().ConfigureAwait(true);
+            await TranscribeAndPlanAudioAsync(captured.WavFilePath).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            AgentErrorMessage = $"结束录音或转写失败：{ex.Message}";
+            StatusMessage = "会议录音处理失败";
+            _logger?.Error(ex, "Failed while stopping/transcribing meeting recording");
+        }
+    }
+
+    public async Task ImportMeetingAudioAsync(string wavFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(wavFilePath) || IsMeetingRecording || IsTranscribing)
+        {
+            return;
+        }
+
+        IsAgentSelected = true;
+        AgentErrorMessage = null;
+        await TranscribeAndPlanAudioAsync(wavFilePath).ConfigureAwait(true);
+    }
+
+    [RelayCommand]
+    private async Task RunSampleMeetingDemoAsync()
+    {
+        if (IsMeetingRecording || IsTranscribing || IsAgentRunning)
+        {
+            return;
+        }
+
+        IsAgentSelected = true;
+        AgentErrorMessage = null;
+        MeetingTranscript = DemoSpeechToTextService.SampleMeetingTranscript;
+        StatusMessage = "已载入示例会议纪要，正在提取待办行动项…";
+        await ExtractTodosFromMeetingAsync().ConfigureAwait(true);
+    }
+
+    [RelayCommand]
+    private async Task ExtractTodosFromMeetingAsync()
+    {
+        if (IsAgentRunning || IsTranscribing)
+        {
+            return;
+        }
+
+        IsAgentSelected = true;
+        if (string.IsNullOrWhiteSpace(MeetingTranscript))
+        {
+            AgentErrorMessage = "请先录制会议、导入 WAV 音频，或点击「示例会议」载入纪要。";
+            return;
+        }
+
+        _agentCts?.Cancel();
+        _agentCts?.Dispose();
+        _agentCts = new CancellationTokenSource();
+
+        IsAgentRunning = true;
+        AgentErrorMessage = null;
+        ClearPendingProposal();
+        StatusMessage = "正在从会议记录提取可执行待办…";
+
+        try
+        {
+            var agent = _agentRunnerFactory.Create(_currentSettings);
+            var result = await agent
+                .PlanMeetingTranscriptAsync(MeetingTranscript, _agentCts.Token)
+                .ConfigureAwait(true);
+
+            PopulateTrace(result.Trace);
+
+            if (!result.Succeeded || result.Plan is null)
+            {
+                AgentErrorMessage = result.ErrorMessage ?? "未能从会议记录提取有效待办。";
+                StatusMessage = "本次未修改任何任务";
+                return;
+            }
+
+            _checklistTarget = null;
+            _checklistSource = null;
+            IsChecklistPlan = false;
+            _pendingPlan = result.Plan;
+            CurrentPlanSummary = result.Plan.Summary;
+            ProposedActions.Clear();
+            foreach (var action in result.Plan.Actions)
+            {
+                ProposedActions.Add(new ProposedActionItemViewModel(action, RecalculateProposalSelection));
+            }
+
+            HasPendingPlan = true;
+            RecalculateProposalSelection();
+            StatusMessage = $"已从会议记录提取 {result.Plan.Actions.Count} 条待办，请勾选确认后入库";
+        }
+        catch (Exception ex)
+        {
+            _logger?.Error(ex, "Unexpected error while extracting meeting todos");
+            AgentErrorMessage = $"会议待办提取异常：{ex.Message}";
+            StatusMessage = "会议待办提取失败";
+        }
+        finally
+        {
+            IsAgentRunning = false;
+            OnPropertyChanged(nameof(CanApplyProposal));
+            OnPropertyChanged(nameof(IsMeetingBusy));
+        }
+    }
+
+    [RelayCommand]
+    private async Task SaveMeetingTranscriptAsNoteAsync()
+    {
+        if (string.IsNullOrWhiteSpace(MeetingTranscript))
+        {
+            return;
+        }
+
+        try
+        {
+            var localNow = _timeProvider.GetLocalNow();
+            var title = $"会议纪要 · {localNow:MM-dd HH:mm}";
+            var notes = MeetingTranscript.Length > DomainRules.MaxNotesLength
+                ? MeetingTranscript[..DomainRules.MaxNotesLength]
+                : MeetingTranscript;
+
+            var item = TodoItem.Create(
+                title: title,
+                now: _timeProvider.GetUtcNow(),
+                notes: notes,
+                priority: TodoPriority.Medium,
+                dueDate: DomainRules.GetLocalToday(_timeProvider),
+                tags: ["meeting"]);
+
+            await _repository.AddAsync(item).ConfigureAwait(true);
+            SelectedView = TodoViewFilter.Inbox;
+            await RefreshTasksAsync(preserveSelectionId: item.Id).ConfigureAwait(true);
+            StatusMessage = $"已保存会议纪要便签「{item.Title}」";
+        }
+        catch (DomainException ex)
+        {
+            AgentErrorMessage = ex.Message;
+        }
+    }
+
+    private async Task TranscribeAndPlanAudioAsync(string wavFilePath)
+    {
+        _agentCts?.Cancel();
+        _agentCts?.Dispose();
+        _agentCts = new CancellationTokenSource();
+
+        IsTranscribing = true;
+        AgentErrorMessage = null;
+        StatusMessage = $"正在语音转文字（{SpeechEngineBadgeText}）…";
+
+        try
+        {
+            var speechService = _speechServiceFactory is not null
+                ? _speechServiceFactory.Create(_currentSettings)
+                : new DemoSpeechToTextService();
+
+            var result = await speechService
+                .TranscribeAsync(wavFilePath, _currentSettings.Speech.LanguageHint, _agentCts.Token)
+                .ConfigureAwait(true);
+
+            MeetingTranscript = result.Transcript;
+            if (string.IsNullOrWhiteSpace(result.Transcript))
+            {
+                AgentErrorMessage = "未识别到清晰人声（可能是静音或设备未开启播放）。";
+                StatusMessage = "语音转写结果为空";
+                return;
+            }
+
+            StatusMessage = $"语音转写完成（{result.EngineName} · {result.TranscriptionDurationMs} ms），正在提取待办…";
+        }
+        catch (OperationCanceledException)
+        {
+            StatusMessage = "已取消语音转写";
+            return;
+        }
+        catch (Exception ex)
+        {
+            AgentErrorMessage = $"语音转写失败：{ex.Message}";
+            StatusMessage = "语音转写失败";
+            _logger?.Warning(ex, "Speech transcription failed for {Path}", wavFilePath);
+            return;
+        }
+        finally
+        {
+            IsTranscribing = false;
+        }
+
+        await ExtractTodosFromMeetingAsync().ConfigureAwait(true);
+    }
+
+    private void StartRecordingTimer()
+    {
+        StopRecordingTimer();
+        var cts = new CancellationTokenSource();
+        _recordingTimerCts = cts;
+        _ = RunRecordingTimerAsync(cts);
+    }
+
+    private async Task RunRecordingTimerAsync(CancellationTokenSource cts)
+    {
+        try
+        {
+            while (!cts.IsCancellationRequested && IsMeetingRecording)
+            {
+                var elapsed = _timeProvider.GetUtcNow() - _recordingStartedUtc;
+                if (elapsed < TimeSpan.Zero)
+                {
+                    elapsed = TimeSpan.Zero;
+                }
+
+                RecordingDurationDisplay = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{0:00}:{1:00}",
+                    (int)elapsed.TotalMinutes,
+                    elapsed.Seconds);
+                OnPropertyChanged(nameof(MeetingToolbarLabel));
+                await Task.Delay(TimeSpan.FromSeconds(1), cts.Token).ConfigureAwait(true);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Stopped cleanly.
+        }
+    }
+
+    private void StopRecordingTimer()
+    {
+        _recordingTimerCts?.Cancel();
+        _recordingTimerCts?.Dispose();
+        _recordingTimerCts = null;
+    }
+
     private async Task RunPlanAsync(TodoItem? note, string? source)
     {
         if (IsAgentRunning)
@@ -909,7 +1256,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     public SettingsDialogViewModel CreateSettingsDialogViewModel()
     {
         var (_, source) = _settingsStore.ResolveApiKey(_currentSettings);
-        return new SettingsDialogViewModel(_currentSettings, source);
+        return new SettingsDialogViewModel(_currentSettings, source, _speechServiceFactory?.ModelManager);
     }
 
     public async Task SaveWindowBoundsAsync(double width, double height, int? posX, int? posY, bool isMaximized)
@@ -933,6 +1280,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         _undoService.StateChanged -= OnUndoStateChanged;
+        StopRecordingTimer();
         _agentCts?.Cancel();
         _agentCts?.Dispose();
         _toastCts?.Cancel();
@@ -1031,6 +1379,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private void SyncSettingsToUi(AppSettings settings)
     {
         ModeBadgeText = _agentRunnerFactory.FormatModeBadge(settings);
+        SpeechEngineBadgeText = _speechServiceFactory?.FormatEngineBadge(settings) ?? "Demo 示例转写";
+        MeetingCaptureSourceIndex = (int)settings.Speech.CaptureSource;
         IsDarkTheme = settings.Theme == AppThemePreference.Dark;
         ThemeChanged?.Invoke(this, settings.Theme);
     }

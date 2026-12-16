@@ -284,6 +284,15 @@
                     CommandParameter="{Binding SelectedTask}" ToolTip.Tip="删除便签" AutomationProperties.Name="删除便签">
               <Path Classes="glyph" Data="M3 6 H21 M9 6 V3 H15 V6 M5 6 L6.5 21 H17.5 L19 6 M10 10 V17 M14 10 V17"  />
             </Button>
+            <Button Classes="icon" Classes.selected="{Binding IsMeetingRecording}" Command="{Binding OpenMeetingPanelCommand}"
+                    ToolTip.Tip="会议录音转文字并自动提取待办" AutomationProperties.Name="会议录音">
+              <StackPanel Orientation="Horizontal" Spacing="4" Margin="2,0,5,0">
+                <Ellipse Width="7" Height="7" Fill="{DynamicResource DangerBrush}" IsVisible="{Binding IsMeetingRecording}" />
+                <Path Classes="glyph small" IsVisible="{Binding !IsMeetingRecording}"
+                      Data="M12 3 A3 3 0 0 1 15 6 V12 A3 3 0 0 1 9 12 V6 A3 3 0 0 1 12 3 Z M6 11 A6 6 0 0 0 18 11 M12 17 V21 M9 21 H15" />
+                <TextBlock Text="{Binding MeetingToolbarLabel}" FontSize="13" VerticalAlignment="Center" />
+              </StackPanel>
+            </Button>
             <Button Classes="icon" Classes.selected="{Binding IsAgentSelected}" Command="{Binding ToggleAgentCommand}"
                     ToolTip.Tip="显示或收起 AI 助手 (Ctrl+2)" AutomationProperties.Name="AI 助手">
               <StackPanel Orientation="Horizontal" Spacing="3" Margin="2,0,5,0">
@@ -452,7 +461,66 @@
           <ScrollViewer x:Name="AgentScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto">
             <StackPanel Margin="16,8,16,22" Spacing="12">
               <StackPanel IsVisible="{Binding !HasPendingPlan}" Spacing="12">
-                <TextBlock Classes="heading" Text="从便签到待办" Margin="0,6,0,0" />
+                <!-- Meeting Audio Recording -> ASR -> Guarded Action Extraction -->
+                <StackPanel Spacing="8" Margin="0,4,0,0">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Classes="heading" Text="会议录音转待办" />
+                    <TextBlock Grid.Column="1" Classes="muted" FontSize="11" VerticalAlignment="Center"
+                               Text="{Binding SpeechEngineBadgeText}" />
+                  </Grid>
+                  <ComboBox SelectedIndex="{Binding MeetingCaptureSourceIndex}"
+                            IsEnabled="{Binding !IsMeetingBusy}"
+                            HorizontalAlignment="Stretch"
+                            FontSize="12"
+                            ToolTip.Tip="选择录音来源：线上会议选「系统会议音 + 麦克风」">
+                    <ComboBoxItem Content="系统会议音 + 麦克风（Zoom/Teams/腾讯会议）" />
+                    <ComboBoxItem Content="仅系统会议音（WASAPI Loopback）" />
+                    <ComboBoxItem Content="仅麦克风" />
+                  </ComboBox>
+                  <Button Classes="primary-btn"
+                          HorizontalAlignment="Stretch"
+                          HorizontalContentAlignment="Center"
+                          IsEnabled="{Binding !IsTranscribing}"
+                          Content="{Binding MeetingRecordButtonText}"
+                          Command="{Binding ToggleMeetingRecordingCommand}" />
+                  <Grid ColumnDefinitions="*,*" ColumnSpacing="6">
+                    <Button Grid.Column="0" Classes="chip-btn" Background="{DynamicResource CardBgBrush}"
+                            HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
+                            Content="导入 WAV 音频"
+                            IsEnabled="{Binding !IsMeetingBusy}"
+                            Click="OnImportAudioClick" />
+                    <Button Grid.Column="1" Classes="chip-btn" Background="{DynamicResource CardBgBrush}"
+                            HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
+                            Content="试用示例会议"
+                            IsEnabled="{Binding !IsMeetingBusy}"
+                            Command="{Binding RunSampleMeetingDemoCommand}" />
+                  </Grid>
+
+                  <StackPanel IsVisible="{Binding HasMeetingTranscript}" Spacing="6" Margin="0,4,0,0">
+                    <TextBlock Classes="muted" Text="会议转写纪要（可微调后再提取）" FontSize="11" />
+                    <TextBox Text="{Binding MeetingTranscript}"
+                             Background="{DynamicResource CardBgBrush}"
+                             AcceptsReturn="True"
+                             TextWrapping="Wrap"
+                             VerticalContentAlignment="Top"
+                             Height="104"
+                             FontSize="12" />
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                      <Button Grid.Column="0" Classes="chip-btn" Background="{DynamicResource CardBgBrush}"
+                              HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
+                              Content="重新提取会议待办"
+                              IsEnabled="{Binding !IsMeetingBusy}"
+                              Command="{Binding ExtractTodosFromMeetingCommand}" />
+                      <Button Grid.Column="1" Classes="chip-btn" Background="{DynamicResource CardBgBrush}"
+                              Content="存为便签"
+                              IsEnabled="{Binding !IsMeetingBusy}"
+                              Command="{Binding SaveMeetingTranscriptAsNoteCommand}" />
+                    </Grid>
+                  </StackPanel>
+                </StackPanel>
+
+                <Border Classes="rule" Margin="0,4" />
+                <TextBlock Classes="heading" Text="从便签到待办" />
                 <TextBlock Classes="muted" Text="选中几行或使用整篇正文，先预览，再勾选要添加的待办。" TextWrapping="Wrap" />
                 <Button Classes="primary-btn" HorizontalAlignment="Stretch" Click="OnExtractClick"
                         IsEnabled="{Binding !IsAgentRunning}" Content="从当前便签提取待办" />
@@ -473,7 +541,7 @@
                 <Button HorizontalAlignment="Center" Content="取消" IsVisible="{Binding IsAgentRunning}"
                         Command="{Binding CancelAgentPlanCommand}" />
               </StackPanel>
-              <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsAgentRunning}" Height="3" />
+              <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsMeetingBusy}" Height="3" />
 
               <!-- Validation / Execution Error Banner -->
               <Border IsVisible="{Binding AgentErrorMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"

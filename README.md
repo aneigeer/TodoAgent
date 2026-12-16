@@ -26,10 +26,11 @@ Todo List 是最常见的客户端题型，但真实软件与课堂 CRUD 作业�
    - **架构级只读工具**：Agent 只能调用 `search_tasks`、`list_overdue_tasks`、`get_workload_summary` 三个只读工具，从编译期类型系统杜绝静默改库。
    - **确定性校验门禁（`ActionPlanValidator`）**：拦截畸形 JSON、幻觉 Task ID、非法日期、无效状态流转、空更新及单次超限批量操作，并带结构化错误信息自动重试自修复（最多 2 次）。
    - **Human-in-the-loop 审核闭环**：所有拟议变更（`Create / Update / Complete / Archive / SplitSubtasks`）以 **Diff 提案卡片**逐条展示，支持用户自由勾选/取消，点击确认后走单 SQLite 事务落库，并支持整批一键 `Ctrl+Z` 撤回。
+   - **会议录音转文字 → 自动提取待办**：Windows 支持 **WASAPI Loopback（系统会议声音）+ 麦克风双路混音**（16kHz 单声道 WAV），支持 **本地离线 Whisper.net 按需下载模型**（不污染 Git 仓库）、**OpenAI 兼容 `/audio/transcriptions` 云端转写** 与 **零下载示例会议演示**；提取链路强制限制为 `Create-only` 门禁防止会议语音注入篡改旧任务。
    - **可观测性（Trace 诊断面板）**：折叠面板完整呈现每一步的 `LLM / TOOL / GATE / RETRY` 耗时、入出参摘要、重试次数与 Token 估算。
 3. **开箱即验的工程交付标准**
    - 全 Solution 开启 `Nullable=enable`、`AnalysisLevel=latest`、`EnforceCodeStyleInBuild=true`、`TreatWarningsAsErrors=true`。
-   - 57 项自动化测试覆盖四层架构边界、领域规则、SQLite FTS5 与事务回滚、Agent 门禁与自修复、ViewModel 端到端交互，由 GitHub Actions 在 **Ubuntu + Windows** 双平台自动守护。
+   - 61 项自动化测试覆盖四层架构边界、领域规则、SQLite FTS5 与事务回滚、Agent 门禁与自修复、会议转写待办提取、ViewModel 端到端交互，由 GitHub Actions 在 **Ubuntu + Windows** 双平台自动守护。
 
 ### 1.2 刻意不做什么（Non-Goals）
 
@@ -107,6 +108,13 @@ flowchart LR
 - **背景**：任务截止日期本质是用户本地日历日期，直接使用 `DateTime.Now` 容易引发跨时区偏差与不可复现的单元测试。
 - **决策**：`DueDate` 使用 `DateOnly?`，审计时间戳（`CreatedAt / UpdatedAt / CompletedAt`）统一 UTC `DateTimeOffset` 存储；所有逾期与今日判定注入 `.NET 8` 原生 `TimeProvider`，单元测试可精确模拟 JST/UTC 等时区边界。
 
+### ADR-06：会议录音（WASAPI Loopback）+ 按需下载本地 Whisper + Create-only 门禁
+- **背景**：线上会议（Zoom / Teams / 腾讯会议）中对方声音来自系统扬声器，单纯录麦克风无法采集；且离线语音模型体积在 75~466 MB，超过 GitHub 单文件 100 MB 限制。
+- **决策**：
+  1. 录音层通过 `NAudio.Wasapi` 同时采集 `WasapiLoopbackCapture`（系统回环音频）与 `WasapiCapture`（麦克风），停止录音后统一重采样混音为 Whisper 原生 16 kHz / 16-bit / Mono PCM WAV；非 Windows 平台编译零警告并优雅降级至 WAV 文件导入与 Demo。
+  2. 本地离线识别采用 `Whisper.net`（`whisper.cpp`），模型权重不入库，由设置页按需下载到 `LocalApplicationData/TodoAgent/models/`（临时文件原子落盘，带实时进度条）；同时提供 `OpenAiCompatibleSpeechToTextService` 与零配置 `DemoSpeechToTextService`。
+  3. `MeetingTranscriptPlanner` 将会议转写文本严格视为不可信数据，并在校验门禁中**硬性限制只允许生成 `Create` 提案**，防止语音内容中的 prompt injection 触发修改或归档现有任务。
+
 ---
 
 ## 4. 快速开始与体验指南
@@ -136,9 +144,10 @@ dotnet run --project src/TodoAgent.Desktop
    - 选中正文中的几行，点击「提取待办」，勾选后点击「添加到清单」。无选区时使用整篇正文。默认本地模式按行和标点拆分，启用 API 模式后会将选区或正文发给配置的模型。一次最多建议 8 条待办。
    - 展开清单下方的属性栏即可设置状态、优先级、截止日期和标签。按 `Ctrl+S` 保存属性，子任务的增删和勾选即时生效。
    - 将鼠标移到任务行上，点击右侧的垃圾桶图标删除。可在 5 秒内点击提示中的「撤回」，也可以按 `Ctrl+Z` 恢复。
-3. **体验受控 AI 规划闭环**：
-   - 点击右上方的 **「AI 助手」**；
-   - 点击 **「整理逾期任务，重排今日优先级」** 或 **「把最复杂的任务拆成可执行的子任务」**；
+3. **体验受控 AI 规划与会议录音转待办闭环**：
+   - 点击右上方的 **「会议录音」** 或 **「AI 助手」**；
+   - **会议转待办**：可直接点 **「试用示例会议」** 零配置体验，或在 Windows 开会时选择「系统会议音 + 麦克风」点击 **「开始会议录音」**（也可导入本地 `.wav` 文件），停止后自动转写会议纪要并弹出 **Diff 审核卡片**（还可一键「存为便签」保留完整纪要）；如需完全离线识别真实录音，可在 **「设置 → 会议语音转写」** 一键下载本地 Whisper 模型；
+   - **任务规划**：点击 **「整理逾期任务，重排今日优先级」** 或 **「把最复杂的任务拆成可执行的子任务」**；
    - 在生成的 **Diff 审核卡片**中勾选/取消任意条目，点击 **「确认应用所选变更」**；
    - 展开下方 **「运行详情」** 查看本次执行的每步 Tool Call、门禁校验耗时与 Token 估算；
    - 点击 Toast 或按 `Ctrl+Z`，验证整批 Agent 变更可一键原子撤回。
@@ -167,6 +176,8 @@ dotnet run --project src/TodoAgent.Desktop
 - 数据库：`todoagent.db`（WAL 模式）
 - 配置文件：`settings.json`（原子替换写入）
 - 滚动日志：`logs/todoagent-YYYYMMDD.log`（保留最近 14 天）
+- 离线语音模型：`models/ggml-*.bin`（按需下载，不纳入 Git）
+- 会议录音缓存：`recordings/meeting-*.wav`（16kHz 单声道 WAV）
 
 ---
 
@@ -190,7 +201,7 @@ TodoAgent/
         └── ViewModels/                   # 智能视图筛选、快速录入、删除撤回、Diff 部分勾选与整批撤回测试
 ```
 
-当前共 **57 项自动化测试**，全部在 CI 每次 Push / PR 时自动执行并强制 0 编译警告。
+当前共 **61 项自动化测试**，全部在 CI 每次 Push / PR 时自动执行并强制 0 编译警告。
 
 ---
 

@@ -1,3 +1,5 @@
+using TodoAgent.Domain.Speech;
+
 namespace TodoAgent.Infrastructure.Settings;
 
 public enum AppThemePreference
@@ -12,6 +14,14 @@ public enum ApiKeySource
     None = 0,
     Environment = 1,
     SavedSettings = 2,
+}
+
+public enum SpeechEngineMode
+{
+    Auto = 0,
+    LocalWhisper = 1,
+    OpenAiCompatibleApi = 2,
+    Demo = 3,
 }
 
 public sealed record WindowSettings
@@ -42,6 +52,19 @@ public sealed record LlmProviderSettings
     public int TimeoutSeconds { get; init; } = 45;
 }
 
+public sealed record SpeechSettings
+{
+    public SpeechEngineMode EngineMode { get; init; } = SpeechEngineMode.Auto;
+
+    public AudioCaptureSource CaptureSource { get; init; } = AudioCaptureSource.SystemAndMicrophone;
+
+    public string WhisperModel { get; init; } = "base";
+
+    public string LanguageHint { get; init; } = "auto";
+
+    public string ApiTranscriptionModel { get; init; } = "whisper-1";
+}
+
 public sealed record AppSettings
 {
     public AppThemePreference Theme { get; init; } = AppThemePreference.System;
@@ -49,4 +72,6 @@ public sealed record AppSettings
     public WindowSettings Window { get; init; } = new();
 
     public LlmProviderSettings Llm { get; init; } = new();
+
+    public SpeechSettings Speech { get; init; } = new();
 }

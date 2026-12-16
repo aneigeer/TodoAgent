@@ -4,7 +4,7 @@
         x:Class="TodoAgent.Desktop.Views.SettingsWindow"
         x:DataType="vm:SettingsDialogViewModel"
         Title="设置 · TodoAgent"
-        Width="516" Height="546" CanResize="False"
+        Width="540" Height="660" CanResize="False"
         WindowStartupLocation="CenterOwner">
   <Grid RowDefinitions="Auto,*,Auto" Margin="26,20">
     <Grid ColumnDefinitions="*,180">
@@ -16,16 +16,16 @@
         <ComboBoxItem Content="深色模式" />
       </ComboBox>
     </Grid>
-    <ScrollViewer Grid.Row="1" Margin="0,18,0,0">
-      <StackPanel Spacing="13">
+    <ScrollViewer Grid.Row="1" Margin="0,16,0,0" VerticalScrollBarVisibility="Auto">
+      <StackPanel Spacing="13" Margin="0,0,6,0">
         <Border Classes="rule" />
         <TextBlock Text="AI 规划助手" Classes="heading" Margin="0,4,0,0" />
         <CheckBox IsChecked="{Binding UseDemoMode}" Content="使用本地演示引擎，无需 API 密钥" />
         <Border Background="{DynamicResource AccentSoftBrush}" CornerRadius="9" Padding="12,10">
           <TextBlock Text="{Binding ApiKeySourceHint}" Classes="muted" TextWrapping="Wrap" />
         </Border>
-        <Grid ColumnDefinitions="100,*" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="12"
-              IsEnabled="{Binding IsApiConfigEnabled}" Margin="0,4,0,0">
+        <Grid ColumnDefinitions="100,*" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="10"
+              IsEnabled="{Binding IsApiConfigEnabled}" Margin="0,2,0,0">
           <TextBlock Classes="muted" Text="接口地址" />
           <TextBox Grid.Column="1" Text="{Binding BaseUrl}" Watermark="https://api.openai.com/v1"
                    AutomationProperties.Name="接口地址" ToolTip.Tip="使用兼容 OpenAI 的接口地址" />
@@ -39,6 +39,57 @@
           <NumericUpDown Grid.Row="3" Grid.Column="1" Value="{Binding TimeoutSeconds}" Minimum="5" Maximum="180"
                          Increment="5" Width="120" HorizontalAlignment="Left" AutomationProperties.Name="请求超时秒数" />
         </Grid>
+
+        <Border Classes="rule" Margin="0,6,0,2" />
+        <TextBlock Text="会议语音转写 (ASR)" Classes="heading" />
+
+        <Grid ColumnDefinitions="100,*" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="10">
+          <TextBlock Classes="muted" Text="转写引擎" />
+          <ComboBox Grid.Column="1" SelectedIndex="{Binding SelectedSpeechEngineIndex}" HorizontalAlignment="Stretch">
+            <ComboBoxItem Content="自动选择（已下 Whisper 优先 → API → Demo）" />
+            <ComboBoxItem Content="本地离线 Whisper（无需 API 密钥）" />
+            <ComboBoxItem Content="OpenAI 兼容转写 API（/audio/transcriptions）" />
+            <ComboBoxItem Content="Demo 示例会议转写" />
+          </ComboBox>
+
+          <TextBlock Grid.Row="1" Classes="muted" Text="本地模型" />
+          <ComboBox Grid.Row="1" Grid.Column="1" SelectedIndex="{Binding SelectedWhisperModelIndex}"
+                    IsEnabled="{Binding !IsDownloadingModel}" HorizontalAlignment="Stretch">
+            <ComboBoxItem Content="Whisper Tiny (~75 MB · 最快)" />
+            <ComboBoxItem Content="Whisper Base (~142 MB · 推荐)" />
+            <ComboBoxItem Content="Whisper Small (~466 MB · 中日英更准)" />
+          </ComboBox>
+
+          <TextBlock Grid.Row="2" Classes="muted" Text="识别语言" />
+          <ComboBox Grid.Row="2" Grid.Column="1" SelectedIndex="{Binding SelectedLanguageIndex}" HorizontalAlignment="Stretch">
+            <ComboBoxItem Content="自动检测（中 / 日 / 英混合）" />
+            <ComboBoxItem Content="中文 (zh)" />
+            <ComboBoxItem Content="日本語 (ja)" />
+            <ComboBoxItem Content="English (en)" />
+          </ComboBox>
+
+          <TextBlock Grid.Row="3" Classes="muted" Text="云端模型" />
+          <TextBox Grid.Row="3" Grid.Column="1" Text="{Binding ApiTranscriptionModel}"
+                   Watermark="whisper-1 / gpt-4o-mini-transcribe / SenseVoiceSmall" />
+        </Grid>
+
+        <Border Background="{DynamicResource SubtleSurfaceBrush}" CornerRadius="9" Padding="12,10">
+          <StackPanel Spacing="8">
+            <TextBlock Text="{Binding ModelStatusText}" Classes="muted" FontSize="12" TextWrapping="Wrap" />
+            <ProgressBar IsVisible="{Binding IsDownloadingModel}"
+                         Minimum="0" Maximum="100" Value="{Binding DownloadProgressPercent}" Height="6" />
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <Button Classes="chip-btn"
+                      Content="下载所选本地 Whisper 模型"
+                      IsEnabled="{Binding CanDownloadSelectedModel}"
+                      Command="{Binding DownloadSelectedModelCommand}" />
+              <Button Classes="chip-btn"
+                      Content="取消下载"
+                      IsVisible="{Binding IsDownloadingModel}"
+                      Command="{Binding CancelModelDownloadCommand}" />
+            </StackPanel>
+          </StackPanel>
+        </Border>
       </StackPanel>
     </ScrollViewer>
     <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="10" Margin="0,16,0,0">

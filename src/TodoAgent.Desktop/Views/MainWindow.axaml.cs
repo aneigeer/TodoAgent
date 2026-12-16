@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Platform.Storage;
 using TodoAgent.Desktop.ViewModels;
 
 namespace TodoAgent.Desktop.Views;
@@ -245,6 +246,31 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void OnImportAudioClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        if (_viewModel is null || StorageProvider is null)
+        {
+            return;
+        }
+
+        var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = "选择会议录音 WAV 文件",
+            AllowMultiple = false,
+            FileTypeFilter =
+            [
+                new FilePickerFileType("WAV 音频文件") { Patterns = ["*.wav"] },
+            ],
+        }).ConfigureAwait(true);
+
+        var file = files.FirstOrDefault();
+        var path = file?.TryGetLocalPath();
+        if (!string.IsNullOrWhiteSpace(path))
+        {
+            await _viewModel.ImportMeetingAudioAsync(path).ConfigureAwait(true);
+        }
+    }
+
     private async void OnOpenSettingsClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
         if (_viewModel is null)
@@ -252,7 +278,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var dialogVm = _viewModel.CreateSettingsDialogViewModel();
+        using var dialogVm = _viewModel.CreateSettingsDialogViewModel();
         var dialog = new SettingsWindow(dialogVm);
         var saved = await dialog.ShowDialog<bool>(this).ConfigureAwait(true);
         if (saved)

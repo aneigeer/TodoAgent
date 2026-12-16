@@ -100,10 +100,26 @@ public sealed class AppSettingsStore
     {
         var window = settings.Window ?? new WindowSettings();
         var llm = settings.Llm ?? new LlmProviderSettings();
+        var speech = settings.Speech ?? new SpeechSettings();
 
         var clampedWidth = Math.Clamp(window.Width, 920, 3840);
         var clampedHeight = Math.Clamp(window.Height, 600, 2160);
         var clampedTimeout = Math.Clamp(llm.TimeoutSeconds, 5, 180);
+
+        var normalizedWhisperModel = speech.WhisperModel?.Trim().ToLowerInvariant() switch
+        {
+            "tiny" => "tiny",
+            "small" => "small",
+            _ => "base",
+        };
+
+        var normalizedLang = speech.LanguageHint?.Trim().ToLowerInvariant() switch
+        {
+            "zh" => "zh",
+            "ja" => "ja",
+            "en" => "en",
+            _ => "auto",
+        };
 
         return settings with
         {
@@ -121,6 +137,14 @@ public sealed class AppSettingsStore
                     ? "gpt-4o-mini"
                     : llm.Model.Trim(),
                 TimeoutSeconds = clampedTimeout,
+            },
+            Speech = speech with
+            {
+                WhisperModel = normalizedWhisperModel,
+                LanguageHint = normalizedLang,
+                ApiTranscriptionModel = string.IsNullOrWhiteSpace(speech.ApiTranscriptionModel)
+                    ? "whisper-1"
+                    : speech.ApiTranscriptionModel.Trim(),
             },
         };
     }

@@ -8,6 +8,7 @@ using TodoAgent.Desktop.Services;
 using TodoAgent.Desktop.ViewModels;
 using TodoAgent.Desktop.Views;
 using TodoAgent.Domain.Undo;
+using TodoAgent.Infrastructure.Audio;
 using TodoAgent.Infrastructure.Logging;
 using TodoAgent.Infrastructure.Persistence;
 using TodoAgent.Infrastructure.Settings;
@@ -20,6 +21,8 @@ public sealed partial class App : Application
     private SqliteTodoRepository? _repository;
     private UndoService? _undoService;
     private AgentRunnerFactory? _agentRunnerFactory;
+    private WindowsMeetingAudioRecorder? _meetingRecorder;
+    private SpeechServiceFactory? _speechServiceFactory;
     private MainWindowViewModel? _mainViewModel;
 
     public override void Initialize()
@@ -56,6 +59,9 @@ public sealed partial class App : Application
             _undoService = new UndoService(_repository);
             var settingsStore = new AppSettingsStore(paths.SettingsPath, logger: _logger);
             _agentRunnerFactory = new AgentRunnerFactory(_repository, settingsStore, TimeProvider.System);
+            _meetingRecorder = new WindowsMeetingAudioRecorder(paths.RecordingsDirectory, _logger);
+            var whisperModelManager = new WhisperModelManager(paths.ModelsDirectory);
+            _speechServiceFactory = new SpeechServiceFactory(settingsStore, whisperModelManager, _logger);
 
             _mainViewModel = new MainWindowViewModel(
                 _repository,
@@ -63,7 +69,10 @@ public sealed partial class App : Application
                 settingsStore,
                 _agentRunnerFactory,
                 TimeProvider.System,
-                _logger);
+                _logger,
+                undoToastDuration: null,
+                meetingRecorder: _meetingRecorder,
+                speechServiceFactory: _speechServiceFactory);
 
             _mainViewModel.ThemeChanged += (_, preference) => ApplyTheme(preference);
             ActualThemeVariantChanged += (_, _) => SyncThemeToggle();
@@ -98,6 +107,8 @@ public sealed partial class App : Application
     {
         _logger?.Information("TodoAgent Desktop shutting down.");
         _mainViewModel?.Dispose();
+        _speechServiceFactory?.Dispose();
+        _meetingRecorder?.Dispose();
         _agentRunnerFactory?.Dispose();
         _undoService?.Dispose();
         _repository?.Dispose();

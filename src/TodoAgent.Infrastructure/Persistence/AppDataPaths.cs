@@ -1,7 +1,7 @@
 namespace TodoAgent.Infrastructure.Persistence;
 
 /// <summary>
-/// Resolves local application data paths for SQLite storage, settings, and rolling logs.
+/// Resolves local application data paths for SQLite storage, settings, rolling logs, models, and recordings.
 /// </summary>
 public sealed class AppDataPaths
 {
@@ -16,6 +16,8 @@ public sealed class AppDataPaths
         DatabasePath = Path.Combine(BaseDirectory, "todoagent.db");
         SettingsPath = Path.Combine(BaseDirectory, "settings.json");
         LogsDirectory = Path.Combine(BaseDirectory, "logs");
+        ModelsDirectory = Path.Combine(BaseDirectory, "models");
+        RecordingsDirectory = Path.Combine(BaseDirectory, "recordings");
     }
 
     public string BaseDirectory { get; }
@@ -26,9 +28,15 @@ public sealed class AppDataPaths
 
     public string LogsDirectory { get; }
 
+    public string ModelsDirectory { get; }
+
+    public string RecordingsDirectory { get; }
+
     public void EnsureDirectoriesExist()
     {
         Directory.CreateDirectory(BaseDirectory);
         Directory.CreateDirectory(LogsDirectory);
+        Directory.CreateDirectory(ModelsDirectory);
+        Directory.CreateDirectory(RecordingsDirectory);
     }
 }
