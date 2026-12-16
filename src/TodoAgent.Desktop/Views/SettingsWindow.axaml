@@ -1,0 +1,75 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:TodoAgent.Desktop.ViewModels"
+        x:Class="TodoAgent.Desktop.Views.SettingsWindow"
+        x:DataType="vm:SettingsDialogViewModel"
+        Title="设置 · TodoAgent"
+        Background="{DynamicResource AppBgBrush}"
+        Foreground="{DynamicResource TextPrimaryBrush}"
+        Width="520"
+        Height="520"
+        CanResize="False"
+        WindowStartupLocation="CenterOwner">
+
+  <DockPanel Margin="22">
+    <StackPanel DockPanel.Dock="Bottom"
+                Orientation="Horizontal"
+                HorizontalAlignment="Right"
+                Spacing="10"
+                Margin="0,16,0,0">
+      <Button Classes="chip-btn" Content="取消" Padding="16,7" Click="OnCancelClick" />
+      <Button Classes="primary-btn" Content="保存设置" Padding="18,7" Click="OnSaveClick" />
+    </StackPanel>
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+      <StackPanel Spacing="14">
+        <TextBlock Text="外观与 AI 规划引擎配置" FontSize="17" FontWeight="Bold" />
+
+        <StackPanel Spacing="5">
+          <TextBlock Text="界面主题" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
+          <ComboBox SelectedIndex="{Binding SelectedThemeIndex}" HorizontalAlignment="Stretch">
+            <ComboBoxItem Content="跟随系统 (System)" />
+            <ComboBoxItem Content="浅色模式 (Light)" />
+            <ComboBoxItem Content="深色模式 (Dark)" />
+          </ComboBox>
+        </StackPanel>
+
+        <Border Height="1" Background="{DynamicResource HairlineBorderBrush}" />
+
+        <CheckBox IsChecked="{Binding UseDemoMode}"
+                  Content="启用 Demo 本地演示引擎（零 API Key，走真实 Tool Calling 与门禁校验）" />
+
+        <Border Background="{DynamicResource AccentSoftBrush}" CornerRadius="8" Padding="10,8">
+          <TextBlock Text="{Binding ApiKeySourceHint}"
+                     FontSize="11"
+                     Foreground="{DynamicResource TextSecondaryBrush}"
+                     TextWrapping="Wrap" />
+        </Border>
+
+        <StackPanel Spacing="10" IsEnabled="{Binding IsApiConfigEnabled}">
+          <StackPanel Spacing="4">
+            <TextBlock Text="OpenAI 兼容 Base URL（支持 OpenAI / DeepSeek / 通义 / Ollama）"
+                       FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
+            <TextBox Text="{Binding BaseUrl}" Watermark="https://api.openai.com/v1" />
+          </StackPanel>
+
+          <StackPanel Spacing="4">
+            <TextBlock Text="Model 名称" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
+            <TextBox Text="{Binding Model}" Watermark="gpt-4o-mini / deepseek-chat / qwen-plus / llama3.1" />
+          </StackPanel>
+
+          <StackPanel Spacing="4">
+            <TextBlock Text="API Key（可选；推荐通过环境变量 TODOAGENT_API_KEY 注入）"
+                       FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
+            <TextBox Text="{Binding ApiKey}" PasswordChar="•" Watermark="sk-...（Ollama 本地可留空）" />
+          </StackPanel>
+
+          <StackPanel Spacing="4">
+            <TextBlock Text="请求超时（秒，5~180）" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
+            <NumericUpDown Value="{Binding TimeoutSeconds}" Minimum="5" Maximum="180" Increment="5" />
+          </StackPanel>
+        </StackPanel>
+      </StackPanel>
+    </ScrollViewer>
+  </DockPanel>
+</Window>

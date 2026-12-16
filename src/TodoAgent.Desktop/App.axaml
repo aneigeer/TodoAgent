@@ -2,7 +2,138 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="TodoAgent.Desktop.App"
              RequestedThemeVariant="Default">
+  <Application.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Light">
+          <SolidColorBrush x:Key="AppBgBrush" Color="#F4F5F7" />
+          <SolidColorBrush x:Key="SidebarBgBrush" Color="#ECEEF2" />
+          <SolidColorBrush x:Key="CardBgBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="SubtleSurfaceBrush" Color="#F8F9FB" />
+          <SolidColorBrush x:Key="HairlineBorderBrush" Color="#E2E5EC" />
+          <SolidColorBrush x:Key="TextPrimaryBrush" Color="#111827" />
+          <SolidColorBrush x:Key="TextSecondaryBrush" Color="#6B7280" />
+          <SolidColorBrush x:Key="AccentBrush" Color="#4F46E5" />
+          <SolidColorBrush x:Key="AccentSoftBrush" Color="#EEF2FF" />
+          <SolidColorBrush x:Key="DangerBrush" Color="#DC2626" />
+          <SolidColorBrush x:Key="DangerSoftBrush" Color="#FEF2F2" />
+          <SolidColorBrush x:Key="WarningBrush" Color="#D97706" />
+          <SolidColorBrush x:Key="WarningSoftBrush" Color="#FFFBEB" />
+          <SolidColorBrush x:Key="SuccessBrush" Color="#059669" />
+          <SolidColorBrush x:Key="SuccessSoftBrush" Color="#ECFDF5" />
+          <SolidColorBrush x:Key="ToastBgBrush" Color="#18181B" />
+          <SolidColorBrush x:Key="ToastFgBrush" Color="#FAFAFA" />
+        </ResourceDictionary>
+
+        <ResourceDictionary x:Key="Dark">
+          <SolidColorBrush x:Key="AppBgBrush" Color="#111318" />
+          <SolidColorBrush x:Key="SidebarBgBrush" Color="#161920" />
+          <SolidColorBrush x:Key="CardBgBrush" Color="#1D212B" />
+          <SolidColorBrush x:Key="SubtleSurfaceBrush" Color="#242936" />
+          <SolidColorBrush x:Key="HairlineBorderBrush" Color="#2D3342" />
+          <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F3F4F6" />
+          <SolidColorBrush x:Key="TextSecondaryBrush" Color="#9CA3AF" />
+          <SolidColorBrush x:Key="AccentBrush" Color="#818CF8" />
+          <SolidColorBrush x:Key="AccentSoftBrush" Color="#262947" />
+          <SolidColorBrush x:Key="DangerBrush" Color="#F87171" />
+          <SolidColorBrush x:Key="DangerSoftBrush" Color="#3B1D22" />
+          <SolidColorBrush x:Key="WarningBrush" Color="#FBBF24" />
+          <SolidColorBrush x:Key="WarningSoftBrush" Color="#3B2E17" />
+          <SolidColorBrush x:Key="SuccessBrush" Color="#34D399" />
+          <SolidColorBrush x:Key="SuccessSoftBrush" Color="#16352B" />
+          <SolidColorBrush x:Key="ToastBgBrush" Color="#27272A" />
+          <SolidColorBrush x:Key="ToastFgBrush" Color="#FAFAFA" />
+        </ResourceDictionary>
+      </ResourceDictionary.ThemeDictionaries>
+    </ResourceDictionary>
+  </Application.Resources>
+
   <Application.Styles>
     <FluentTheme />
+
+    <Style Selector="Button.nav-item">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+      <Setter Property="Padding" Value="12,9" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="BorderThickness" Value="0" />
+    </Style>
+    <Style Selector="Button.nav-item:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
+    </Style>
+    <Style Selector="Button.nav-item.active">
+      <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+
+    <Style Selector="Button.primary-btn">
+      <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
+      <Setter Property="Foreground" Value="White" />
+      <Setter Property="CornerRadius" Value="7" />
+      <Setter Property="Padding" Value="14,7" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+
+    <Style Selector="Button.chip-btn">
+      <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource HairlineBorderBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="Padding" Value="8,4" />
+      <Setter Property="FontSize" Value="12" />
+    </Style>
+
+    <Style Selector="Button.danger-ghost">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="Padding" Value="8,5" />
+      <Setter Property="CornerRadius" Value="6" />
+    </Style>
+
+    <Style Selector="TextBlock.task-title.completed">
+      <Setter Property="TextDecorations" Value="Strikethrough" />
+      <Setter Property="Opacity" Value="0.55" />
+    </Style>
+
+    <Style Selector="Border.due-pill">
+      <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="Padding" Value="6,2" />
+    </Style>
+    <Style Selector="Border.due-pill.overdue">
+      <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}" />
+    </Style>
+    <Style Selector="Border.due-pill.today">
+      <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+    </Style>
+
+    <Style Selector="TextBlock.due-text">
+      <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+      <Setter Property="FontSize" Value="11" />
+    </Style>
+    <Style Selector="TextBlock.due-text.overdue">
+      <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+    <Style Selector="TextBlock.due-text.today">
+      <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+
+    <Style Selector="Border.priority-pill">
+      <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
+      <Setter Property="CornerRadius" Value="4" />
+      <Setter Property="Padding" Value="6,2" />
+    </Style>
+    <Style Selector="Border.priority-pill.urgent">
+      <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}" />
+    </Style>
+    <Style Selector="Border.priority-pill.high">
+      <Setter Property="Background" Value="{DynamicResource WarningSoftBrush}" />
+    </Style>
   </Application.Styles>
 </Application>

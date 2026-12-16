@@ -1,26 +1,709 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="using:TodoAgent.Desktop.ViewModels"
+        xmlns:domain="using:TodoAgent.Domain.Models"
         x:Class="TodoAgent.Desktop.Views.MainWindow"
         x:DataType="vm:MainWindowViewModel"
         Title="{Binding Title}"
-        Width="1120"
-        Height="720"
-        MinWidth="920"
-        MinHeight="600"
+        Background="{DynamicResource AppBgBrush}"
+        Foreground="{DynamicResource TextPrimaryBrush}"
+        Width="1240"
+        Height="780"
+        MinWidth="960"
+        MinHeight="620"
         WindowStartupLocation="CenterScreen">
-  <Border Padding="32">
-    <StackPanel VerticalAlignment="Center"
-                HorizontalAlignment="Center"
-                Spacing="12">
-      <TextBlock Text="{Binding Title}"
-                 FontSize="28"
-                 FontWeight="SemiBold"
-                 HorizontalAlignment="Center" />
-      <TextBlock Text="{Binding StatusMessage}"
-                 FontSize="14"
-                 Opacity="0.75"
-                 HorizontalAlignment="Center" />
-    </StackPanel>
-  </Border>
+
+  <Grid RowDefinitions="*,Auto">
+    <!-- Main 3-column workspace -->
+    <Grid Grid.Row="0" ColumnDefinitions="215,*,390">
+
+      <!-- Left Sidebar: Brand + Smart Views + Theme/Settings -->
+      <Border Grid.Column="0"
+              Background="{DynamicResource SidebarBgBrush}"
+              BorderBrush="{DynamicResource HairlineBorderBrush}"
+              BorderThickness="0,0,1,0"
+              Padding="14,18">
+        <DockPanel>
+          <!-- Brand Header -->
+          <StackPanel DockPanel.Dock="Top" Spacing="4" Margin="6,0,6,20">
+            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+              <Border Width="26" Height="26" CornerRadius="7" Background="{DynamicResource AccentBrush}">
+                <TextBlock Text="✓" Foreground="White" FontWeight="Bold" FontSize="15"
+                           HorizontalAlignment="Center" VerticalAlignment="Center" />
+              </Border>
+              <TextBlock Text="TodoAgent" FontSize="18" FontWeight="Bold" VerticalAlignment="Center" />
+            </StackPanel>
+            <TextBlock Text="Local-first · Guarded AI" FontSize="11"
+                       Foreground="{DynamicResource TextSecondaryBrush}" Margin="34,0,0,0" />
+          </StackPanel>
+
+          <!-- Bottom Controls -->
+          <StackPanel DockPanel.Dock="Bottom" Spacing="8" Margin="0,12,0,0">
+            <Border Background="{DynamicResource CardBgBrush}"
+                    BorderBrush="{DynamicResource HairlineBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="10,7">
+              <StackPanel Spacing="2">
+                <TextBlock Text="AGENT 模式" FontSize="10" FontWeight="SemiBold"
+                           Foreground="{DynamicResource TextSecondaryBrush}" />
+                <TextBlock Text="{Binding ModeBadgeText}" FontSize="12" FontWeight="SemiBold"
+                           Foreground="{DynamicResource AccentBrush}" TextTrimming="CharacterEllipsis" />
+              </StackPanel>
+            </Border>
+
+            <Grid ColumnDefinitions="*,*" ColumnSpacing="6">
+              <Button Grid.Column="0"
+                      Classes="chip-btn"
+                      HorizontalAlignment="Stretch"
+                      HorizontalContentAlignment="Center"
+                      Content="{Binding ThemeToggleLabel}"
+                      Command="{Binding ToggleThemeCommand}" />
+              <Button Grid.Column="1"
+                      Classes="chip-btn"
+                      HorizontalAlignment="Stretch"
+                      HorizontalContentAlignment="Center"
+                      Content="⚙ 设置"
+                      Click="OnOpenSettingsClick" />
+            </Grid>
+          </StackPanel>
+
+          <!-- Smart View Navigation -->
+          <StackPanel Spacing="4">
+            <TextBlock Text="智能视图" FontSize="11" FontWeight="SemiBold"
+                       Foreground="{DynamicResource TextSecondaryBrush}" Margin="10,0,0,6" />
+
+            <Button Classes="nav-item" Classes.active="{Binding IsInboxSelected}"
+                    Command="{Binding SelectViewCommand}"
+                    CommandParameter="{x:Static domain:TodoViewFilter.Inbox}">
+              <DockPanel>
+                <TextBlock DockPanel.Dock="Right" Text="{Binding InboxCount}" FontSize="12" Opacity="0.75" />
+                <TextBlock Text="📥  收件箱" />
+              </DockPanel>
+            </Button>
+
+            <Button Classes="nav-item" Classes.active="{Binding IsTodaySelected}"
+                    Command="{Binding SelectViewCommand}"
+                    CommandParameter="{x:Static domain:TodoViewFilter.Today}">
+              <DockPanel>
+                <TextBlock DockPanel.Dock="Right" Text="{Binding TodayCount}" FontSize="12" Opacity="0.75" />
+                <TextBlock Text="☀  今日待办" />
+              </DockPanel>
+            </Button>
+
+            <Button Classes="nav-item" Classes.active="{Binding IsOverdueSelected}"
+                    Command="{Binding SelectViewCommand}"
+                    CommandParameter="{x:Static domain:TodoViewFilter.Overdue}">
+              <DockPanel>
+                <TextBlock DockPanel.Dock="Right" Text="{Binding OverdueCount}" FontSize="12"
+                           Foreground="{DynamicResource DangerBrush}" FontWeight="SemiBold" />
+                <TextBlock Text="⏰  已逾期" />
+              </DockPanel>
+            </Button>
+
+            <Button Classes="nav-item" Classes.active="{Binding IsCompletedSelected}"
+                    Command="{Binding SelectViewCommand}"
+                    CommandParameter="{x:Static domain:TodoViewFilter.Completed}">
+              <DockPanel>
+                <TextBlock DockPanel.Dock="Right" Text="{Binding CompletedCount}" FontSize="12" Opacity="0.75" />
+                <TextBlock Text="✅  已完成" />
+              </DockPanel>
+            </Button>
+
+            <Button Classes="nav-item" Classes.active="{Binding IsArchivedSelected}"
+                    Command="{Binding SelectViewCommand}"
+                    CommandParameter="{x:Static domain:TodoViewFilter.Archived}">
+              <DockPanel>
+                <TextBlock DockPanel.Dock="Right" Text="{Binding ArchivedCount}" FontSize="12" Opacity="0.75" />
+                <TextBlock Text="📦  已归档" />
+              </DockPanel>
+            </Button>
+
+            <Border Height="1" Background="{DynamicResource HairlineBorderBrush}" Margin="6,14" />
+
+            <TextBlock Text="快捷键" FontSize="11" FontWeight="SemiBold"
+                       Foreground="{DynamicResource TextSecondaryBrush}" Margin="10,0,0,4" />
+            <TextBlock Text="Ctrl+N  快速录入" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="10,1" />
+            <TextBlock Text="Ctrl+F  实时检索" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="10,1" />
+            <TextBlock Text="Ctrl+Z  撤回变更" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="10,1" />
+          </StackPanel>
+        </DockPanel>
+      </Border>
+
+      <!-- Center Workspace: Header, Search, Quick Add, Task List, Undo Toast Overlay -->
+      <Grid Grid.Column="1" RowDefinitions="Auto,Auto,*" Margin="20,18,16,12">
+        <!-- View Title + Real-time FTS5 Search -->
+        <Grid Grid.Row="0" ColumnDefinitions="*,260" Margin="0,0,0,14">
+          <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+            <TextBlock Text="{Binding CurrentViewTitle}" FontSize="22" FontWeight="Bold" />
+            <Button Classes="chip-btn"
+                    Content="↩ 撤回"
+                    IsVisible="{Binding CanUndo}"
+                    Command="{Binding UndoLatestCommand}"
+                    VerticalAlignment="Center" />
+          </StackPanel>
+
+          <Grid Grid.Column="1" ColumnDefinitions="*,Auto" VerticalAlignment="Center">
+            <TextBox x:Name="SearchTextBox"
+                     Grid.Column="0"
+                     Text="{Binding SearchText}"
+                     Watermark="🔍 搜索标题 / 备注 / 标签 (Ctrl+F)" />
+            <Button Grid.Column="1"
+                    Content="✕"
+                    Margin="4,0,0,0"
+                    Padding="8,5"
+                    IsVisible="{Binding SearchText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                    Command="{Binding ClearSearchCommand}" />
+          </Grid>
+        </Grid>
+
+        <!-- Quick Add Bar -->
+        <Border Grid.Row="1"
+                Background="{DynamicResource CardBgBrush}"
+                BorderBrush="{DynamicResource HairlineBorderBrush}"
+                BorderThickness="1"
+                CornerRadius="10"
+                Padding="10,8"
+                Margin="0,0,0,14">
+          <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+            <TextBox x:Name="QuickAddTextBox"
+                     Grid.Column="0"
+                     Text="{Binding QuickAddTitle}"
+                     Watermark="+ 添加新任务，按 Enter 立即保存 (Ctrl+N)..."
+                     BorderThickness="0"
+                     Background="Transparent"
+                     KeyDown="OnQuickAddKeyDown" />
+
+            <ComboBox Grid.Column="1"
+                      SelectedIndex="{Binding QuickAddPriorityIndex}"
+                      Width="86"
+                      VerticalAlignment="Center">
+              <ComboBoxItem Content="低" />
+              <ComboBoxItem Content="中" />
+              <ComboBoxItem Content="高" />
+              <ComboBoxItem Content="紧急" />
+            </ComboBox>
+
+            <Button Grid.Column="2"
+                    Classes="primary-btn"
+                    Content="添加"
+                    Command="{Binding QuickAddTaskCommand}" />
+          </Grid>
+        </Border>
+
+        <!-- Task List + Empty State + Bottom 5s Undo Toast -->
+        <Grid Grid.Row="2">
+          <ListBox ItemsSource="{Binding Tasks}"
+                   SelectedItem="{Binding SelectedTask}"
+                   Background="Transparent"
+                   BorderThickness="0">
+            <ListBox.Styles>
+              <Style Selector="ListBoxItem">
+                <Setter Property="Padding" Value="0" />
+                <Setter Property="Margin" Value="0,0,0,8" />
+                <Setter Property="Background" Value="Transparent" />
+              </Style>
+            </ListBox.Styles>
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="vm:TodoItemRowViewModel">
+                <Border Background="{DynamicResource CardBgBrush}"
+                        BorderBrush="{DynamicResource HairlineBorderBrush}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Padding="12,10">
+                  <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+                    <CheckBox Grid.Column="0"
+                              IsChecked="{Binding IsCompleted, Mode=OneWay}"
+                              VerticalAlignment="Center"
+                              Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).ToggleTaskCompletionCommand}"
+                              CommandParameter="{Binding}" />
+
+                    <StackPanel Grid.Column="1" Spacing="5" VerticalAlignment="Center">
+                      <TextBlock Text="{Binding Title}"
+                                 Classes="task-title"
+                                 Classes.completed="{Binding IsCompleted}"
+                                 FontSize="14"
+                                 FontWeight="Medium"
+                                 TextTrimming="CharacterEllipsis" />
+
+                      <WrapPanel Orientation="Horizontal">
+                        <Border Classes="priority-pill"
+                                Classes.urgent="{Binding IsUrgent}"
+                                Classes.high="{Binding IsHighPriority}"
+                                Margin="0,0,6,2">
+                          <TextBlock Text="{Binding PriorityLabel}" FontSize="11"
+                                     Foreground="{DynamicResource TextSecondaryBrush}" />
+                        </Border>
+
+                        <Border Classes="due-pill"
+                                Classes.overdue="{Binding IsOverdue}"
+                                Classes.today="{Binding IsDueToday}"
+                                IsVisible="{Binding HasDueDate}"
+                                Margin="0,0,6,2">
+                          <TextBlock Text="{Binding DueDateDisplay}"
+                                     Classes="due-text"
+                                     Classes.overdue="{Binding IsOverdue}"
+                                     Classes.today="{Binding IsDueToday}" />
+                        </Border>
+
+                        <TextBlock Text="{Binding SubTaskProgressDisplay}"
+                                   IsVisible="{Binding HasSubTasks}"
+                                   FontSize="11"
+                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,8,2" />
+
+                        <TextBlock Text="{Binding TagsSummary}"
+                                   IsVisible="{Binding HasTags}"
+                                   FontSize="11"
+                                   Foreground="{DynamicResource AccentBrush}"
+                                   Opacity="0.85"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,4,2" />
+                      </WrapPanel>
+                    </StackPanel>
+
+                    <Button Grid.Column="2"
+                            Classes="danger-ghost"
+                            Content="🗑"
+                            ToolTip.Tip="删除任务（可 5 秒内撤回）"
+                            VerticalAlignment="Center"
+                            Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).DeleteTaskCommand}"
+                            CommandParameter="{Binding}" />
+                  </Grid>
+                </Border>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+
+          <!-- Empty State -->
+          <StackPanel IsVisible="{Binding IsTaskListEmpty}"
+                      VerticalAlignment="Center"
+                      HorizontalAlignment="Center"
+                      Spacing="8"
+                      Opacity="0.65">
+            <TextBlock Text="当前视图暂无匹配任务" FontSize="16" FontWeight="SemiBold" HorizontalAlignment="Center" />
+            <TextBlock Text="按 Ctrl+N 快速新建一条，或切换到右侧「AI 助手」试试一键规划"
+                       FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" HorizontalAlignment="Center" />
+          </StackPanel>
+
+          <!-- Bottom 5-Second Undo Toast Overlay -->
+          <Border IsVisible="{Binding IsUndoToastVisible}"
+                  Background="{DynamicResource ToastBgBrush}"
+                  CornerRadius="10"
+                  Padding="14,10"
+                  Margin="16,0,16,12"
+                  VerticalAlignment="Bottom"
+                  HorizontalAlignment="Center"
+                  BoxShadow="0 8 24 0 #40000000">
+            <StackPanel Orientation="Horizontal" Spacing="14" VerticalAlignment="Center">
+              <TextBlock Text="{Binding UndoToastMessage}"
+                         Foreground="{DynamicResource ToastFgBrush}"
+                         FontSize="13"
+                         VerticalAlignment="Center" />
+              <Button Content="撤回 (Ctrl+Z)"
+                      Background="{DynamicResource AccentBrush}"
+                      Foreground="White"
+                      CornerRadius="6"
+                      Padding="10,4"
+                      FontSize="12"
+                      FontWeight="SemiBold"
+                      Command="{Binding UndoLatestCommand}" />
+              <Button Content="✕"
+                      Background="Transparent"
+                      Foreground="{DynamicResource ToastFgBrush}"
+                      BorderThickness="0"
+                      Padding="4,2"
+                      Command="{Binding DismissUndoToastCommand}" />
+            </StackPanel>
+          </Border>
+        </Grid>
+      </Grid>
+
+      <!-- Right Panel: Task Detail Editor | Guarded AI Planning Agent -->
+      <Border Grid.Column="2"
+              Background="{DynamicResource CardBgBrush}"
+              BorderBrush="{DynamicResource HairlineBorderBrush}"
+              BorderThickness="1,0,0,0"
+              Padding="14,14">
+        <TabControl SelectedIndex="{Binding SelectedRightTabIndex}">
+
+          <!-- Tab 0: Task Detail & Subtasks -->
+          <TabItem Header="📋 任务详情">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="2,10,4,10">
+              <Grid>
+                <TextBlock IsVisible="{Binding !HasSelectedTask}"
+                           Text="在左侧选择一条任务以查看或编辑详情。"
+                           Foreground="{DynamicResource TextSecondaryBrush}"
+                           HorizontalAlignment="Center"
+                           VerticalAlignment="Center"
+                           Margin="0,48,0,0" />
+
+                <StackPanel IsVisible="{Binding HasSelectedTask}" Spacing="12">
+                  <Border IsVisible="{Binding DetailErrorMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                          Background="{DynamicResource DangerSoftBrush}"
+                          CornerRadius="7"
+                          Padding="10,7">
+                    <TextBlock Text="{Binding DetailErrorMessage}"
+                               Foreground="{DynamicResource DangerBrush}"
+                               FontSize="12"
+                               TextWrapping="Wrap" />
+                  </Border>
+
+                  <StackPanel Spacing="4">
+                    <TextBlock Text="任务标题" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
+                    <TextBox Text="{Binding EditTitle}" />
+                  </StackPanel>
+
+                  <Grid ColumnDefinitions="*,*" ColumnSpacing="10">
+                    <StackPanel Grid.Column="0" Spacing="4">
+                      <TextBlock Text="状态" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
+                      <ComboBox SelectedIndex="{Binding EditStatusIndex}" HorizontalAlignment="Stretch">
+                        <ComboBoxItem Content="待处理 (Pending)" />
+                        <ComboBoxItem Content="进行中 (InProgress)" />
+                        <ComboBoxItem Content="已完成 (Completed)" />
+                        <ComboBoxItem Content="已归档 (Archived)" />
+                      </ComboBox>
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="1" Spacing="4">
+                      <TextBlock Text="优先级" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
+                      <ComboBox SelectedIndex="{Binding EditPriorityIndex}" HorizontalAlignment="Stretch">
+                        <ComboBoxItem Content="低 (Low)" />
+                        <ComboBoxItem Content="中 (Medium)" />
+                        <ComboBoxItem Content="高 (High)" />
+                        <ComboBoxItem Content="紧急 (Urgent)" />
+                      </ComboBox>
+                    </StackPanel>
+                  </Grid>
+
+                  <StackPanel Spacing="6">
+                    <TextBlock Text="截止日期 (YYYY-MM-DD)" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
+                    <TextBox Text="{Binding EditDueDateText}" Watermark="留空表示无截止日期，例如 2026-12-20" />
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                      <Button Classes="chip-btn" Content="今天" Command="{Binding SetEditDueDateOffsetCommand}" CommandParameter="0" />
+                      <Button Classes="chip-btn" Content="明天" Command="{Binding SetEditDueDateOffsetCommand}" CommandParameter="1" />
+                      <Button Classes="chip-btn" Content="+3 天" Command="{Binding SetEditDueDateOffsetCommand}" CommandParameter="3" />
+                      <Button Classes="chip-btn" Content="清除" Command="{Binding SetEditDueDateOffsetCommand}" CommandParameter="clear" />
+                    </StackPanel>
+                  </StackPanel>
+
+                  <StackPanel Spacing="4">
+                    <TextBlock Text="标签（逗号或空格分隔）" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
+                    <TextBox Text="{Binding EditTagsText}" Watermark="例如 work, agent, release" />
+                  </StackPanel>
+
+                  <StackPanel Spacing="4">
+                    <TextBlock Text="备注" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
+                    <TextBox Text="{Binding EditNotes}"
+                             AcceptsReturn="True"
+                             TextWrapping="Wrap"
+                             Height="86"
+                             Watermark="记录背景上下文、验收标准或链接..." />
+                  </StackPanel>
+
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                    <Button Grid.Column="0"
+                            Classes="primary-btn"
+                            HorizontalAlignment="Stretch"
+                            HorizontalContentAlignment="Center"
+                            Content="保存修改"
+                            Command="{Binding SaveSelectedTaskCommand}" />
+                    <Button Grid.Column="1"
+                            Classes="danger-ghost"
+                            Content="删除任务"
+                            Command="{Binding DeleteTaskCommand}"
+                            CommandParameter="{Binding SelectedTask}" />
+                  </Grid>
+
+                  <Border Height="1" Background="{DynamicResource HairlineBorderBrush}" Margin="0,4" />
+
+                  <!-- Subtasks Section -->
+                  <StackPanel Spacing="8">
+                    <TextBlock Text="子任务清单" FontSize="13" FontWeight="SemiBold" />
+
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                      <TextBox Grid.Column="0"
+                               Text="{Binding NewSubTaskTitle}"
+                               Watermark="新增子任务..."
+                               KeyDown="OnNewSubTaskKeyDown" />
+                      <Button Grid.Column="1"
+                              Classes="chip-btn"
+                              Content="+ 添加"
+                              Command="{Binding AddSubTaskCommand}" />
+                    </Grid>
+
+                    <ItemsControl ItemsSource="{Binding EditSubTasks}">
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="vm:SubTaskItemViewModel">
+                          <Border Background="{DynamicResource SubtleSurfaceBrush}"
+                                  CornerRadius="7"
+                                  Padding="8,5"
+                                  Margin="0,0,0,5">
+                            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                              <CheckBox Grid.Column="0"
+                                        IsChecked="{Binding IsCompleted, Mode=OneWay}"
+                                        Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).ToggleSubTaskCommand}"
+                                        CommandParameter="{Binding}" />
+                              <TextBlock Grid.Column="1"
+                                         Text="{Binding Title}"
+                                         Classes="task-title"
+                                         Classes.completed="{Binding IsCompleted}"
+                                         FontSize="12"
+                                         TextWrapping="Wrap"
+                                         VerticalAlignment="Center" />
+                              <Button Grid.Column="2"
+                                      Classes="danger-ghost"
+                                      Content="✕"
+                                      Padding="6,2"
+                                      Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).RemoveSubTaskCommand}"
+                                      CommandParameter="{Binding}" />
+                            </Grid>
+                          </Border>
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                  </StackPanel>
+                </StackPanel>
+              </Grid>
+            </ScrollViewer>
+          </TabItem>
+
+          <!-- Tab 1: AI Planning Agent (Human-in-the-loop Diff + Collapsible Trace) -->
+          <TabItem Header="✨ AI 规划助手">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="2,10,4,10">
+              <StackPanel Spacing="12">
+                <!-- Safety Guard Notice -->
+                <Border Background="{DynamicResource AccentSoftBrush}" CornerRadius="8" Padding="10,8">
+                  <StackPanel Spacing="2">
+                    <TextBlock Text="只读检索 · 门禁校验 · 人工确认落库"
+                               FontSize="12" FontWeight="SemiBold"
+                               Foreground="{DynamicResource AccentBrush}" />
+                    <TextBlock Text="Agent 绝不静默改库，所有变更均以 Diff 提案形式供你勾选确认，并支持整批一键撤回。"
+                               FontSize="11"
+                               Foreground="{DynamicResource TextSecondaryBrush}"
+                               TextWrapping="Wrap" />
+                  </StackPanel>
+                </Border>
+
+                <!-- 2 One-Click Try Sample Buttons -->
+                <StackPanel Spacing="6">
+                  <TextBlock Text="一键试用示例（零 API Key 可直接体验）"
+                             FontSize="11" FontWeight="SemiBold"
+                             Foreground="{DynamicResource TextSecondaryBrush}" />
+                  <Button Classes="chip-btn"
+                          HorizontalAlignment="Stretch"
+                          HorizontalContentAlignment="Left"
+                          Content="⚡ 示例 1：整理逾期任务并重排今日优先级"
+                          IsEnabled="{Binding !IsAgentRunning}"
+                          Command="{Binding RunSampleOverdueTriageCommand}" />
+                  <Button Classes="chip-btn"
+                          HorizontalAlignment="Stretch"
+                          HorizontalContentAlignment="Left"
+                          Content="🧩 示例 2：把最复杂的任务拆解为可执行子任务"
+                          IsEnabled="{Binding !IsAgentRunning}"
+                          Command="{Binding RunSampleSplitComplexTaskCommand}" />
+                </StackPanel>
+
+                <!-- Prompt Input -->
+                <StackPanel Spacing="6">
+                  <TextBox Text="{Binding AgentPrompt}"
+                           AcceptsReturn="True"
+                           TextWrapping="Wrap"
+                           Height="72"
+                           Watermark="输入你的规划指令，例如：把本周最重要的任务拆成 3 个子步骤..." />
+
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                    <Button Grid.Column="0"
+                            Classes="primary-btn"
+                            HorizontalAlignment="Stretch"
+                            HorizontalContentAlignment="Center"
+                            Content="生成变更提案"
+                            IsEnabled="{Binding !IsAgentRunning}"
+                            Command="{Binding RunAgentPlanCommand}" />
+                    <Button Grid.Column="1"
+                            Classes="chip-btn"
+                            Content="取消"
+                            IsVisible="{Binding IsAgentRunning}"
+                            Command="{Binding CancelAgentPlanCommand}" />
+                  </Grid>
+                </StackPanel>
+
+                <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsAgentRunning}" Height="3" />
+
+                <!-- Validation / Execution Error Banner -->
+                <Border IsVisible="{Binding AgentErrorMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                        Background="{DynamicResource DangerSoftBrush}"
+                        CornerRadius="8"
+                        Padding="10,8">
+                  <TextBlock Text="{Binding AgentErrorMessage}"
+                             Foreground="{DynamicResource DangerBrush}"
+                             FontSize="12"
+                             TextWrapping="Wrap" />
+                </Border>
+
+                <!-- Human-in-the-loop Diff Proposal Card -->
+                <Border IsVisible="{Binding HasPendingPlan}"
+                        Background="{DynamicResource SubtleSurfaceBrush}"
+                        BorderBrush="{DynamicResource AccentBrush}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Padding="12">
+                  <StackPanel Spacing="10">
+                    <DockPanel>
+                      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="4">
+                        <Button Classes="chip-btn" Content="全选" Command="{Binding SelectAllProposalsCommand}" />
+                        <Button Classes="chip-btn" Content="全不选" Command="{Binding DeselectAllProposalsCommand}" />
+                      </StackPanel>
+                      <TextBlock Text="变更提案 Diff 审核" FontSize="13" FontWeight="Bold" VerticalAlignment="Center" />
+                    </DockPanel>
+
+                    <TextBlock Text="{Binding CurrentPlanSummary}"
+                               FontSize="12"
+                               Foreground="{DynamicResource TextSecondaryBrush}"
+                               TextWrapping="Wrap" />
+
+                    <ItemsControl ItemsSource="{Binding ProposedActions}">
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="vm:ProposedActionItemViewModel">
+                          <Border Background="{DynamicResource CardBgBrush}"
+                                  BorderBrush="{DynamicResource HairlineBorderBrush}"
+                                  BorderThickness="1"
+                                  CornerRadius="8"
+                                  Padding="10,8"
+                                  Margin="0,0,0,8">
+                            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8">
+                              <CheckBox Grid.Column="0"
+                                        IsChecked="{Binding IsSelected}"
+                                        VerticalAlignment="Top" />
+
+                              <StackPanel Grid.Column="1" Spacing="4">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                  <Border Background="{DynamicResource AccentSoftBrush}"
+                                          CornerRadius="4"
+                                          Padding="6,2">
+                                    <TextBlock Text="{Binding BadgeText}"
+                                               FontSize="10"
+                                               FontWeight="Bold"
+                                               Foreground="{DynamicResource AccentBrush}" />
+                                  </Border>
+                                </StackPanel>
+
+                                <TextBlock Text="{Binding HeaderTitle}"
+                                           FontSize="13"
+                                           FontWeight="SemiBold"
+                                           TextWrapping="Wrap" />
+
+                                <ItemsControl ItemsSource="{Binding DiffLines}">
+                                  <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="x:String">
+                                      <TextBlock Text="{Binding}"
+                                                 FontSize="11"
+                                                 Foreground="{DynamicResource SuccessBrush}"
+                                                 TextWrapping="Wrap"
+                                                 Margin="0,1" />
+                                    </DataTemplate>
+                                  </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+
+                                <TextBlock Text="{Binding Rationale}"
+                                           IsVisible="{Binding HasRationale}"
+                                           FontSize="11"
+                                           Foreground="{DynamicResource TextSecondaryBrush}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,2,0,0" />
+                              </StackPanel>
+                            </Grid>
+                          </Border>
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                      <Button Grid.Column="0"
+                              Classes="primary-btn"
+                              HorizontalAlignment="Stretch"
+                              HorizontalContentAlignment="Center"
+                              Content="{Binding ApplyProposalButtonText}"
+                              IsEnabled="{Binding CanApplyProposal}"
+                              Command="{Binding ApplySelectedProposalsCommand}" />
+                      <Button Grid.Column="1"
+                              Classes="chip-btn"
+                              Content="放弃"
+                              Command="{Binding DismissProposalCommand}" />
+                    </Grid>
+                  </StackPanel>
+                </Border>
+
+                <!-- Collapsible Trace Diagnostic Panel -->
+                <Expander IsVisible="{Binding HasTrace}"
+                          HorizontalAlignment="Stretch"
+                          IsExpanded="False">
+                  <Expander.Header>
+                    <StackPanel Spacing="2">
+                      <TextBlock Text="🔍 Trace 诊断面板" FontSize="12" FontWeight="SemiBold" />
+                      <TextBlock Text="{Binding TraceSummaryLine}"
+                                 FontSize="11"
+                                 Foreground="{DynamicResource TextSecondaryBrush}"
+                                 TextWrapping="Wrap" />
+                    </StackPanel>
+                  </Expander.Header>
+
+                  <ItemsControl ItemsSource="{Binding TraceSteps}" Margin="0,8,0,0">
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate x:DataType="vm:TraceStepViewModel">
+                        <Border Background="{DynamicResource SubtleSurfaceBrush}"
+                                BorderBrush="{DynamicResource HairlineBorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="6"
+                                Padding="8,6"
+                                Margin="0,0,0,6">
+                          <StackPanel Spacing="3">
+                            <DockPanel>
+                              <TextBlock DockPanel.Dock="Right"
+                                         Text="{Binding DurationDisplay}"
+                                         FontSize="10"
+                                         Foreground="{DynamicResource TextSecondaryBrush}" />
+                              <StackPanel Orientation="Horizontal" Spacing="6">
+                                <TextBlock Text="{Binding StatusMark}" FontSize="11" FontWeight="Bold" />
+                                <Border Background="{DynamicResource AccentSoftBrush}" CornerRadius="3" Padding="4,1">
+                                  <TextBlock Text="{Binding KindBadge}" FontSize="9" FontWeight="Bold"
+                                             Foreground="{DynamicResource AccentBrush}" />
+                                </Border>
+                                <TextBlock Text="{Binding Name}" FontSize="11" FontWeight="SemiBold" />
+                              </StackPanel>
+                            </DockPanel>
+                            <TextBlock Text="{Binding InputSummary}" FontSize="10"
+                                       Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" />
+                            <TextBlock Text="{Binding OutputSummary}" FontSize="11" TextWrapping="Wrap" />
+                          </StackPanel>
+                        </Border>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </Expander>
+              </StackPanel>
+            </ScrollViewer>
+          </TabItem>
+        </TabControl>
+      </Border>
+    </Grid>
+
+    <!-- Bottom Status Bar -->
+    <Border Grid.Row="1"
+            Background="{DynamicResource SidebarBgBrush}"
+            BorderBrush="{DynamicResource HairlineBorderBrush}"
+            BorderThickness="0,1,0,0"
+            Padding="16,6">
+      <DockPanel>
+        <TextBlock DockPanel.Dock="Right"
+                   Text="{Binding ModeBadgeText}"
+                   FontSize="11"
+                   Foreground="{DynamicResource TextSecondaryBrush}" />
+        <TextBlock Text="{Binding StatusMessage}"
+                   FontSize="11"
+                   Foreground="{DynamicResource TextSecondaryBrush}" />
+      </DockPanel>
+    </Border>
+  </Grid>
 </Window>

@@ -1,13 +1,27 @@
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
+using Avalonia.Styling;
+using Serilog;
+using Serilog.Core;
+using TodoAgent.Desktop.Services;
 using TodoAgent.Desktop.ViewModels;
 using TodoAgent.Desktop.Views;
+using TodoAgent.Domain.Undo;
+using TodoAgent.Infrastructure.Logging;
+using TodoAgent.Infrastructure.Persistence;
+using TodoAgent.Infrastructure.Settings;
 
 namespace TodoAgent.Desktop;
 
 public sealed partial class App : Application
 {
+    private Logger? _logger;
+    private SqliteTodoRepository? _repository;
+    private UndoService? _undoService;
+    private AgentRunnerFactory? _agentRunnerFactory;
+    private MainWindowViewModel? _mainViewModel;
+
     public override void Initialize()
     {
         AvaloniaXamlLoader.Load(this);
@@ -17,12 +31,66 @@ public sealed partial class App : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            desktop.MainWindow = new MainWindow
+            var paths = new AppDataPaths();
+            paths.EnsureDirectoriesExist();
+
+            _logger = AppLoggerFactory.CreateLogger(paths.LogsDirectory);
+            Log.Logger = _logger;
+            _logger.Information("TodoAgent Desktop starting up. DataDirectory={Dir}", paths.BaseDirectory);
+
+            AppDomain.CurrentDomain.UnhandledException += (_, args) =>
             {
-                DataContext = new MainWindowViewModel(),
+                if (args.ExceptionObject is Exception ex)
+                {
+                    _logger?.Fatal(ex, "Unhandled AppDomain exception (IsTerminating={IsTerminating})", args.IsTerminating);
+                }
             };
+
+            TaskScheduler.UnobservedTaskException += (_, args) =>
+            {
+                _logger?.Error(args.Exception, "Unobserved task exception");
+                args.SetObserved();
+            };
+
+            _repository = SqliteTodoRepository.FromDatabasePath(paths.DatabasePath, _logger);
+            _undoService = new UndoService(_repository);
+            var settingsStore = new AppSettingsStore(paths.SettingsPath, logger: _logger);
+            _agentRunnerFactory = new AgentRunnerFactory(_repository, settingsStore, TimeProvider.System);
+
+            _mainViewModel = new MainWindowViewModel(
+                _repository,
+                _undoService,
+                settingsStore,
+                _agentRunnerFactory,
+                TimeProvider.System,
+                _logger);
+
+            _mainViewModel.ThemeChanged += (_, preference) => ApplyTheme(preference);
+
+            desktop.MainWindow = new MainWindow(_mainViewModel);
+            desktop.Exit += (_, _) => DisposeServices();
         }
 
         base.OnFrameworkInitializationCompleted();
+    }
+
+    private void ApplyTheme(AppThemePreference preference)
+    {
+        RequestedThemeVariant = preference switch
+        {
+            AppThemePreference.Light => ThemeVariant.Light,
+            AppThemePreference.Dark => ThemeVariant.Dark,
+            _ => ThemeVariant.Default,
+        };
+    }
+
+    private void DisposeServices()
+    {
+        _logger?.Information("TodoAgent Desktop shutting down.");
+        _mainViewModel?.Dispose();
+        _agentRunnerFactory?.Dispose();
+        _undoService?.Dispose();
+        _repository?.Dispose();
+        _logger?.Dispose();
     }
 }
