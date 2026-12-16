@@ -2,33 +2,194 @@
 
 [![CI](https://github.com/aneigeer/TodoAgent/actions/workflows/ci.yml/badge.svg)](https://github.com/aneigeer/TodoAgent/actions/workflows/ci.yml)
 
-A local-first desktop Todo application built with **Avalonia 11**, **SQLite + FTS5**, and a **guarded, human-in-the-loop AI planning agent**.
+一个基于 **Avalonia 11 + .NET 8 + SQLite FTS5** 构建的 **Local-first 桌面端待办应用**，内置**受控的 Human-in-the-loop AI 规划助手**。
 
-> **Status**: Module 1 (Engineering Skeleton & CI) bootstrapped. Full specification, architecture ADRs, and usage guide will be completed in Module 6.
+> **零配置即可完整体验**：默认内置 `DemoLlmClient` 本地引擎与首次启动演示数据，**无需任何 API Key**，克隆后一条 `dotnet run` 即可完整走通「只读 Tool Calling → 门禁校验 → Diff 提案勾选 → 单事务落库 → Trace 诊断 → 一键整批撤回」全链路；也随时可在设置中切换为任意 OpenAI 兼容接口（DeepSeek / 通义千问 / OpenAI / 本地 Ollama）。
 
-## Solution Structure
+---
+
+## 1. 产品定位与功能边界
+
+### 1.1 我做了什么（Core Product Scope）
+
+Todo List 是最常见的客户端题型，但真实软件与课堂 CRUD 作业的分水岭在于**高频交互的顺手度、数据安全边界，以及不确定能力的工程可控性**。TodoAgent 聚焦三个核心体验：
+
+1. **安静、克制、像真实桌面软件的日常效率底座**
+   - **智能视图**：收件箱（Inbox）、今日待办（Today）、已逾期（Overdue）、已完成（Completed）、已归档（Archived）与实时角标统计。
+   - **毫秒级全文检索**：SQLite FTS5（`trigram` 分词）+ 触发器实时同步 + 短词回退，支持中/日/英跨标题、备注、标签实时过滤。
+   - **桌面级操作手感**：快捷键（`Ctrl+N` 快速录入、`Ctrl+F` 实时检索、`Ctrl+Z` 智能撤回）、删除与批量变更后底部 **5 秒 Undo Toast**、深浅色双主题切换、自动记忆窗口位置与尺寸、结构化滚动日志（Serilog）。
+2. **把不确定的 LLM 关进确定性工程笼子的 AI 规划助手**
+   - **架构级只读工具**：Agent 只能调用 `search_tasks`、`list_overdue_tasks`、`get_workload_summary` 三个只读工具，从编译期类型系统杜绝静默改库。
+   - **确定性校验门禁（`ActionPlanValidator`）**：拦截畸形 JSON、幻觉 Task ID、非法日期、无效状态流转、空更新及单次超限批量操作，并带结构化错误信息自动重试自修复（最多 2 次）。
+   - **Human-in-the-loop 审核闭环**：所有拟议变更（`Create / Update / Complete / Archive / SplitSubtasks`）以 **Diff 提案卡片**逐条展示，支持用户自由勾选/取消，点击确认后走单 SQLite 事务落库，并支持整批一键 `Ctrl+Z` 撤回。
+   - **可观测性（Trace 诊断面板）**：折叠面板完整呈现每一步的 `LLM / TOOL / GATE / RETRY` 耗时、入出参摘要、重试次数与 Token 估算。
+3. **开箱即验的工程交付标准**
+   - 全 Solution 开启 `Nullable=enable`、`AnalysisLevel=latest`、`EnforceCodeStyleInBuild=true`、`TreatWarningsAsErrors=true`。
+   - 45 项自动化测试覆盖四层架构边界、领域规则、SQLite FTS5 与事务回滚、Agent 门禁与自修复、ViewModel 端到端交互，由 GitHub Actions 在 **Ubuntu + Windows** 双平台自动守护。
+
+### 1.2 刻意不做什么（Non-Goals）
+
+| Non-Goal | 为什么刻意不做 |
+| :--- | :--- |
+| **账号系统与云端多端同步** | 引入账号与同步会带来鉴权、冲突合并（CRDT/LWW）和离线队列复杂度，容易把单机桌面工具做散。本项目明确采用 **Local-first** 定位，数据完整存储在本地 SQLite。 |
+| **自由聊天框 / Agent 直接写库** | 聊天式待办助手往往“回答很热闹、操作不可控”。本项目刻意去掉闲聊态与直写工具，强制走 `Read Tools -> Structured Plan -> Validator Gate -> Human Diff Approval`。 |
+| **多人协作、甘特图、提醒推送服务** | 聚焦个人高密度任务整理与 AI 辅助拆解的核心主路径，避免界面堆砌低频功能导致视觉噪音。 |
+
+---
+
+## 2. 系统架构与依赖边界
+
+### 2.1 清洁分层与单向依赖
+
+依赖方向严格收敛到零外部依赖的 `TodoAgent.Domain`，且通过单元测试（`DomainArchitectureTests` / `InfrastructureArchitectureTests` / `AgentArchitectureTests`）在 CI 中持续守护，防止反向耦合。
+
+```mermaid
+flowchart TD
+    Desktop["TodoAgent.Desktop<br/>Avalonia 11 UI + CommunityToolkit.Mvvm<br/>Composition Root"]
+    Agent["TodoAgent.Agent<br/>TaskPlanningAgent + TodoReadTools<br/>ActionPlanValidator + ILlmClient"]
+    Infra["TodoAgent.Infrastructure<br/>SqliteTodoRepository (FTS5)<br/>AppSettingsStore + Serilog"]
+    Domain["TodoAgent.Domain<br/>Pure C# (Zero External Deps)<br/>TodoItem · AgentActionPlan · UndoBatch<br/>ITodoReadRepository · ITodoRepository"]
+
+    Desktop --> Agent
+    Desktop --> Infra
+    Desktop --> Domain
+    Agent -->|"Only ITodoReadRepository (Compile-time Read-Only)"| Domain
+    Infra --> Domain
+```
+
+> **编译期只读防线**：仓储契约拆分为 `ITodoReadRepository`（只读查询与统计）与 `ITodoRepository : ITodoReadRepository`（增删改、单事务 `ApplyPlanAsync`、原子 `RestoreUndoBatchAsync`）。`TodoReadTools` 与 `ActionPlanValidator` 仅注入 `ITodoReadRepository`，确保 Agent 层在**类型系统层面**就无法调用任何写操作。
+
+### 2.2 AI 规划状态机与门禁闭环
+
+```mermaid
+flowchart LR
+    U["用户指令 / 一键示例"] --> S["TaskPlanningAgent<br/>组装 System Prompt + 当地日期"]
+    S --> L["ILlmClient<br/>Demo / OpenAI-Compatible"]
+    L -->|"Tool Calls (最多 4 轮)"| T["TodoReadTools (只读)<br/>search / overdue / summary"]
+    T -->|"真实 SQLite JSON 结果"| L
+    L -->|"ActionPlan JSON"| V["ActionPlanValidator<br/>Schema · 真ID · 日期 · 批量上限"]
+    V -->|"不通过 & 重试 < 2"| R["回传结构化错误<br/>请求自修复"]
+    R --> L
+    V -->|"校验通过"| D["UI Diff 审核卡片 + Trace 面板"]
+    D -->|"用户勾选并确认"| TX["SQLite 单事务 ApplyPlanAsync<br/>含 ExpectedUpdatedAt 乐观并发校验"]
+    TX -->|"生成 UndoBatch 快照"| UNDO["IUndoService + 5s Undo Toast<br/>支持整批 Ctrl+Z 原子撤回"]
+```
+
+---
+
+## 3. 关键技术选型（ADR）
+
+### ADR-01：SQLite + FTS5（`trigram`）+ 短词回退
+- **背景**：桌面 Todo 应用需要离线可靠持久化、原子批量写入，以及中/日/英混合关键词的实时检索。
+- **决策**：使用 `Microsoft.Data.Sqlite`（启用 `WAL` 模式与 `foreign_keys = ON`），主表 `todo_items` 与独立子任务表 `todo_subtasks` 级联关联；建立 `todo_items_fts`（`tokenize='trigram'`）虚拟表及 `AFTER INSERT / UPDATE / DELETE` 同步触发器。
+- **细节取舍**：SQLite 默认 `unicode61` 对中文/日文不切词，而 `trigram` 原生支持中日英 ≥3 字符的任意子串索引；对于 1–2 字符的短搜索词（如 `"周报"`、`"AI"`），仓储层透明回退至参数化 `LIKE ... ESCAPE '\'` 查询，兼顾中文体验与索引性能。
+
+### ADR-02：Avalonia 11 + `CommunityToolkit.Mvvm` + 全量 Compiled Bindings
+- **背景**：需要在 Windows / macOS / Linux 下提供原生质感、深浅色双主题切换与可单元测试的 MVVM 架构。
+- **决策**：选用 Avalonia `11.3.23`（开启 `<AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>`）配合 `CommunityToolkit.Mvvm 8.4.2`。所有视图严格标注 `x:DataType`，绑定错误在编译期暴露；ViewModel 不依赖任何 Avalonia 视觉对象，可直接用 xUnit 快速覆盖交互流程。
+
+### ADR-03：确定性校验门禁 + 乐观并发检查（Human-in-the-loop）
+- **背景**：LLM 存在输出非法 JSON、编造不存在的 Task ID、越权批量归档等不确定性风险；同时用户可能在“生成提案”与“点击确认”之间手动编辑任务。
+- **决策**：
+  1. `ActionPlanValidator` 统一解析 JSON（兼容 Markdown code fence）、批量回查 SQLite 验证目标 ID 真实性、拦截越界日期/空更新/非法状态流转，以及单批上限（默认最多 10 条操作、最多 5 条归档）。
+  2. 校验通过时，从数据库回填 `TargetTaskTitleSnapshot` 与 `ExpectedUpdatedAt`；最终 `ApplyPlanAsync` 在单事务内校验 `ExpectedUpdatedAt`，若任务已被修改则整批回滚并提示 `STALE_TASK_CONFLICT`。
+  3. 默认 `DemoLlmClient` 严格走完同一套 Tool Calling 协议（读真实 SQLite 任务并动态生成合法 ID 提案），而非返回写死的假数据。
+
+### ADR-04：快照式原子 `UndoBatch`
+- **背景**：同时支持「撤回单条删除」与「撤回包含新增/更新/完成/归档/拆分子任务的整批 Agent 变更」。
+- **决策**：采用 Memento 快照模型 `UndoBatch(PreviousStates, CreatedTaskIds)`，而非脆弱的逆操作推算。每次 `ApplyPlanAsync` 在修改同一任务前仅捕获一次深拷贝快照，撤回时在单 SQLite 事务中删除新建项并恢复全部旧快照（含子任务列表），且恢复失败时不弹出撤回栈。
+
+### ADR-05：`.NET 8 TimeProvider` + `DateOnly`
+- **背景**：任务截止日期本质是用户本地日历日期，直接使用 `DateTime.Now` 容易引发跨时区偏差与不可复现的单元测试。
+- **决策**：`DueDate` 使用 `DateOnly?`，审计时间戳（`CreatedAt / UpdatedAt / CompletedAt`）统一 UTC `DateTimeOffset` 存储；所有逾期与今日判定注入 `.NET 8` 原生 `TimeProvider`，单元测试可精确模拟 JST/UTC 等时区边界。
+
+---
+
+## 4. 快速开始与体验指南
+
+### 4.1 环境要求
+- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)（Windows / macOS / Linux 均可）
+
+### 4.2 一键克隆、测试与运行
+
+```bash
+git clone https://github.com/aneigeer/TodoAgent.git
+cd TodoAgent
+
+dotnet restore TodoAgent.sln
+dotnet build TodoAgent.sln --configuration Release --no-restore -warnaserror
+dotnet test TodoAgent.sln --configuration Release --no-build
+dotnet run --project src/TodoAgent.Desktop
+```
+
+### 4.3 推荐 60 秒体验路径（无需 API Key）
+
+1. **查看预置场景**：首次启动会自动写入 6 条贴近真实工作流的演示任务（含逾期、今日、无子任务的复杂任务和已完成项）。
+2. **体验快速交互**：
+   - 按 `Ctrl+N` 输入标题回车快速添加；按 `Ctrl+F` 搜索 `"周报"` 或 `"SQLite"` 验证实时检索；
+   - 点击某条任务右侧 `🗑` 删除，观察底部 **5 秒 Undo Toast**，点击撤回或按 `Ctrl+Z` 恢复。
+3. **体验受控 AI 规划闭环**：
+   - 切换右侧标签到 **「✨ AI 规划助手」**；
+   - 点击 **「⚡ 示例 1：整理逾期任务并重排今日优先级」** 或 **「🧩 示例 2：把最复杂的任务拆解为可执行子任务」**；
+   - 在生成的 **Diff 审核卡片**中勾选/取消任意条目，点击 **「确认应用所选变更」**；
+   - 展开下方 **「🔍 Trace 诊断面板」** 查看本次执行的每步 Tool Call、门禁校验耗时与 Token 估算；
+   - 点击 Toast 或按 `Ctrl+Z`，验证整批 Agent 变更可一键原子撤回。
+4. **接入真实 LLM（可选）**：
+   - 推荐通过环境变量注入 API Key（优先级：`TODOAGENT_API_KEY` > `OPENAI_API_KEY` > 本地设置文件）：
+     ```powershell
+     $env:TODOAGENT_API_KEY = "sk-your-key"
+     dotnet run --project src/TodoAgent.Desktop
+     ```
+   - 点击左下角 **「⚙ 设置」**，取消勾选 Demo 模式，填写任意 OpenAI 兼容端点（如 OpenAI、DeepSeek `https://api.deepseek.com/v1`、通义千问或本地 Ollama `http://localhost:11434/v1`）与模型名即可生效。
+
+### 4.4 快捷键与本地数据路径
+
+| 快捷键 | 行为 |
+| :--- | :--- |
+| `Ctrl+N` / `Cmd+N` | 聚焦顶部快速录入输入框（回车直接保存） |
+| `Ctrl+F` / `Cmd+F` | 聚焦顶部实时搜索框 |
+| `Ctrl+Z` / `Cmd+Z` | 撤回最近一次删除或整批 AI 提案（在文本框内输入时保留原生文本撤回） |
+
+本地数据统一存放在用户应用数据目录（`LocalApplicationData/TodoAgent/`）：
+- 数据库：`todoagent.db`（WAL 模式）
+- 配置文件：`settings.json`（原子替换写入）
+- 滚动日志：`logs/todoagent-YYYYMMDD.log`（保留最近 14 天）
+
+---
+
+## 5. 项目结构与测试策略
 
 ```text
 TodoAgent/
-├── Directory.Build.props             # Unified Nullable, latest analyzers, warnings as errors
+├── Directory.Build.props                 # 统一 Nullable、latest 分析规则、WarningsAsErrors
 ├── TodoAgent.sln
-├── .github/workflows/ci.yml          # Cross-platform CI (Ubuntu + Windows)
+├── .github/workflows/ci.yml              # Ubuntu + Windows 双平台自动构建与测试门禁
 ├── src/
-│   ├── TodoAgent.Domain/             # Pure C# domain models, business rules, interfaces (zero external deps)
-│   ├── TodoAgent.Infrastructure/     # SQLite + FTS5 repository, settings store, Serilog
-│   ├── TodoAgent.Agent/              # Planning agent state machine, read-only tools, validator gate, LLM clients
-│   └── TodoAgent.Desktop/            # Avalonia 11 desktop UI + CommunityToolkit.Mvvm
+│   ├── TodoAgent.Domain/                 # 纯 C# 聚合根、规则、提案与撤回契约、只读/读写仓储接口
+│   ├── TodoAgent.Infrastructure/         # SQLite + FTS5 仓储、种子数据、原子配置读写、Serilog
+│   ├── TodoAgent.Agent/                  # 只读 Tools、ActionPlanValidator、状态机、双实现 LLM 客户端
+│   └── TodoAgent.Desktop/                # Avalonia 11 视图、深浅色主题、MVVM ViewModels、设置弹窗
 └── tests/
-    └── TodoAgent.Tests/              # xUnit tests grouped by Domain / Infrastructure / Agent / ViewModels
+    └── TodoAgent.Tests/
+        ├── Domain/                       # 零依赖守卫、状态流转、TimeProvider 时区逾期、撤回栈测试
+        ├── Infrastructure/               # CRUD、FTS5 中英检索与触发器同步、事务失败回滚、配置优先级测试
+        ├── Agent/                        # 坏 JSON 自修复、幻觉 ID 拦截、批量超限、超时、Demo 端到端测试
+        └── ViewModels/                   # 智能视图筛选、快速录入、删除撤回、Diff 部分勾选与整批撤回测试
 ```
 
-## Quick Start
+当前共 **45 项自动化测试**，全部在 CI 每次 Push / PR 时自动执行并强制 0 编译警告。
 
-Requires [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0).
+---
 
-```bash
-dotnet restore TodoAgent.sln
-dotnet build TodoAgent.sln
-dotnet test TodoAgent.sln
-dotnet run --project src/TodoAgent.Desktop
-```
+## 6. 已知局限与演进方向
+
+1. **API Key 本地存储安全边界**：当前强烈建议通过环境变量 `TODOAGENT_API_KEY` / `OPENAI_API_KEY` 注入密钥；若用户选择在设置弹窗中持久化保存，目前仍以本地用户目录 JSON 文件存放。后续可按平台接入 Windows DPAPI / macOS Keychain / Linux Secret Service 加密存储。
+2. **超大规模任务的短词检索与列表虚拟化**：当本地任务超过数万条时，1–2 字短词回退 `LIKE` 查询可进一步结合分词预处理或内存前缀索引优化。
+3. **演进为 MCP Server**：由于 `TodoReadTools`（只读工具）与 `ActionPlanValidator`（强类型提案门禁）已完全脱离 UI 封装在 `TodoAgent.Agent` 中，后续可以极低成本增加 `TodoAgent.McpServer` 宿主项目，将同一套“只读查询 + 提案待审核队列”能力暴露给外部 IDE / AI Agent 客户端安全调用。
+4. **端到端 UI Headless 测试与流式输出**：后续可引入 `Avalonia.Headless.XUnit` 覆盖窗口快捷键与对话框交互，并支持真实 LLM 规划阶段的 SSE 进度流式反馈。
+
+---
+
+## License
+
+MIT License — 详见 [LICENSE](LICENSE)。
