@@ -33,6 +33,11 @@ public sealed partial class TodoItemRowViewModel : ObservableObject
 
     public string Notes { get; }
 
+    public string NotesPreview => Notes.ReplaceLineEndings(" ").Trim();
+
+    public string UpdatedDisplay => Model.UpdatedAt.ToLocalTime()
+        .ToString("yyyy年M月d日  HH:mm", CultureInfo.InvariantCulture);
+
     public TodoStatus Status { get; }
 
     public TodoPriority Priority { get; }
@@ -59,7 +64,7 @@ public sealed partial class TodoItemRowViewModel : ObservableObject
 
     public bool HasTags => Tags.Count > 0;
 
-    public string SubTaskProgressDisplay => HasSubTasks ? $"☑ {SubTaskCompleted}/{SubTaskTotal}" : string.Empty;
+    public string SubTaskProgressDisplay => HasSubTasks ? $"{SubTaskCompleted}/{SubTaskTotal}" : string.Empty;
 
     public string TagsSummary => HasTags ? string.Join("  ", Tags.Select(t => $"#{t}")) : string.Empty;
 
@@ -75,6 +80,8 @@ public sealed partial class TodoItemRowViewModel : ObservableObject
 
     public bool IsHighPriority => Priority == TodoPriority.High;
 
+    public bool IsLowPriority => Priority == TodoPriority.Low;
+
     public string DueDateDisplay
     {
         get
@@ -86,7 +93,7 @@ public sealed partial class TodoItemRowViewModel : ObservableObject
 
             if (IsOverdue)
             {
-                return $"逾期 · {d.ToString("MM-dd", CultureInfo.InvariantCulture)}";
+                return $"逾期 {d:M月d日}";
             }
 
             if (IsDueToday)
@@ -94,7 +101,7 @@ public sealed partial class TodoItemRowViewModel : ObservableObject
                 return "今天";
             }
 
-            return d.ToString("MM-dd", CultureInfo.InvariantCulture);
+            return d.ToString("M月d日", CultureInfo.InvariantCulture);
         }
     }
 }

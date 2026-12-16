@@ -3,6 +3,7 @@ using System.Globalization;
 using TodoAgent.Agent.Llm;
 using TodoAgent.Agent.Tools;
 using TodoAgent.Agent.Validation;
+using TodoAgent.Domain.Models;
 using TodoAgent.Domain.Validation;
 
 namespace TodoAgent.Agent.Orchestration;
@@ -41,6 +42,9 @@ public sealed class TaskPlanningAgent
         _timeProvider = timeProvider ?? TimeProvider.System;
         _options = options ?? new TaskPlanningAgentOptions();
     }
+
+    public Task<AgentRunResult> PlanNoteAsync(TodoItem task, string text, CancellationToken cancellationToken = default)
+        => NoteChecklistPlanner.PlanAsync(_llmClient, _validator, task, text, cancellationToken);
 
     public async Task<AgentRunResult> PlanAsync(
         string userPrompt,

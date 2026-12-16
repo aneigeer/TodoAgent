@@ -193,6 +193,48 @@ public sealed class TaskPlanningAgentTests
         Assert.Equal(splitAction.SubTaskTitles.Count, updatedTask.SubTasks.Count);
     }
 
+    [Fact]
+    public async Task PlanNote_ShouldOnlySendSelectionAndConstrainModelToCurrentChecklist()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+        var task = TodoItem.Create("Private title", Now, notes: "Private intro\nCall Alice");
+        await repo.AddAsync(task);
+        var mock = new ScriptedLlmClient(request =>
+        {
+            Assert.Empty(request.Tools);
+            Assert.Equal("Call Alice", Assert.Single(request.Messages, m => m.Role == LlmRole.User).Content);
+            Assert.DoesNotContain(request.Messages, m => m.Content?.Contains("Private", StringComparison.Ordinal) == true);
+            return Task.FromResult(new LlmCompletionResponse(
+                """{"items":["Call Alice","call alice"],"actions":[{"type":"Archive"}]}""", [], "mock"));
+        });
+        var agent = new TaskPlanningAgent(mock, new TodoReadTools(repo), new ActionPlanValidator(repo));
+        var result = await agent.PlanNoteAsync(task, "Call Alice");
+        Assert.True(result.Succeeded);
+        var action = Assert.Single(result.Plan!.Actions);
+        Assert.Equal(ProposedActionType.SplitSubtasks, action.Type);
+        Assert.Equal(task.Id, action.TargetTaskId);
+        Assert.Equal("Call Alice", Assert.Single(action.SubTaskTitles!));
+        Assert.Empty((await repo.GetByIdAsync(task.Id))!.SubTasks);
+    }
+
+    [Theory]
+    [InlineData("not JSON")]
+    [InlineData("""{"items":[5]}""")]
+    [InlineData("""{"actions":[{"type":"Archive"}]}""")]
+    public async Task PlanNote_ShouldRejectInvalidResponses(string content)
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+        var task = TodoItem.Create("Test", Now);
+        await repo.AddAsync(task);
+        var mock = new ScriptedLlmClient(_ => Task.FromResult(new LlmCompletionResponse(content, [], "mock")));
+        var agent = new TaskPlanningAgent(mock, new TodoReadTools(repo), new ActionPlanValidator(repo));
+        var result = await agent.PlanNoteAsync(task, "Call Alice");
+        Assert.False(result.Succeeded);
+        Assert.Null(result.Plan);
+    }
+
     private sealed class ScriptedLlmClient(params Func<LlmCompletionRequest, Task<LlmCompletionResponse>>[] handlers)
         : ILlmClient
     {

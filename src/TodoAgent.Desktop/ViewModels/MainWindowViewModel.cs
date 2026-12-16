@@ -33,6 +33,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private CancellationTokenSource? _agentCts;
     private CancellationTokenSource? _toastCts;
     private bool _suppressSearchReload;
+    private int _refreshVersion;
+    private readonly Dictionary<Guid, NoteDraft> _noteDrafts = [];
+
+    private sealed record NoteDraft(string OriginalTitle, string OriginalNotes, string Title, string Notes);
 
     [ObservableProperty]
     private string _title = "TodoAgent";
@@ -53,10 +57,41 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private int _quickAddPriorityIndex = (int)TodoPriority.Medium;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasUnsavedText))]
     private TodoItemRowViewModel? _selectedTask;
 
     [ObservableProperty]
-    private int _selectedRightTabIndex;
+    [NotifyPropertyChangedFor(nameof(IsLibraryVisible))]
+    private bool _isAgentSelected;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsLibraryVisible))]
+    private bool _isCompact;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsLibraryVisible))]
+    private bool _isLibraryOpen = true;
+
+    [ObservableProperty]
+    private bool _isPropertiesOpen;
+
+    [ObservableProperty]
+    private bool _isWritingNote;
+
+    [ObservableProperty]
+    private string _newNoteTitle = string.Empty;
+
+    [ObservableProperty]
+    private string _newNoteBody = string.Empty;
+
+    [ObservableProperty]
+    private string? _newNoteError;
+
+    [ObservableProperty]
+    private bool _isChecklistPlan;
+
+    private Guid? _checklistTarget;
+    private string? _checklistSource;
 
     // Smart view badge counts
     [ObservableProperty]
@@ -76,18 +111,24 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     // Task detail editor fields
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasUnsavedText))]
     private string _editTitle = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(NoteCharacterCount))]
+    [NotifyPropertyChangedFor(nameof(HasUnsavedText))]
     private string _editNotes = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PropertySummary))]
     private int _editStatusIndex;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PropertySummary))]
     private int _editPriorityIndex = (int)TodoPriority.Medium;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PropertySummary))]
     private string _editDueDateText = string.Empty;
 
     [ObservableProperty]
@@ -181,6 +222,113 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     public bool HasSelectedTask => SelectedTask is not null;
 
+    public bool HasUnsavedText => SelectedTask is { } task && (EditTitle != task.Title || EditNotes != task.Notes);
+
+    public bool IsLibraryVisible => IsLibraryOpen && (!IsCompact || !IsAgentSelected);
+
+    public int NoteCharacterCount => (EditNotes ?? string.Empty).EnumerateRunes()
+        .Count(r => !System.Text.Rune.IsWhiteSpace(r));
+
+    public string PropertySummary
+    {
+        get
+        {
+            var status = (TodoStatus)EditStatusIndex switch
+            {
+                TodoStatus.InProgress => "进行中",
+                TodoStatus.Completed => "已完成",
+                TodoStatus.Archived => "已归档",
+                _ => "待处理",
+            };
+            var priority = (TodoPriority)EditPriorityIndex switch
+            {
+                TodoPriority.Low => "低优先级",
+                TodoPriority.High => "高优先级",
+                TodoPriority.Urgent => "紧急",
+                _ => "中优先级",
+            };
+            var date = string.IsNullOrWhiteSpace(EditDueDateText) ? "无截止日期" : $"{EditDueDateText} 截止";
+            return $"{status}   ·   {priority}   ·   {date}";
+        }
+    }
+
+    [RelayCommand]
+    private void ToggleProperties() => IsPropertiesOpen = !IsPropertiesOpen;
+
+    [RelayCommand]
+    private void ToggleAgent() => IsAgentSelected = !IsAgentSelected;
+
+    [RelayCommand]
+    private void ToggleLibrary()
+    {
+        if (IsLibraryVisible)
+        {
+            IsLibraryOpen = false;
+        }
+        else
+        {
+            ShowLibrary();
+        }
+    }
+
+    public void ShowLibrary()
+    {
+        IsLibraryOpen = true;
+        if (IsCompact)
+        {
+            IsAgentSelected = false;
+        }
+    }
+
+    [RelayCommand]
+    private async Task SaveNewNoteAsync()
+    {
+        NewNoteError = null;
+        if (string.IsNullOrWhiteSpace(NewNoteBody) && string.IsNullOrWhiteSpace(NewNoteTitle))
+        {
+            NewNoteError = "写下标题或正文即可保存。";
+            return;
+        }
+
+        var title = NewNoteTitle;
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            var firstLine = NewNoteBody.Trim().Split(['\r', '\n'], 2)[0];
+            var starts = StringInfo.ParseCombiningCharacters(firstLine);
+            title = starts.Length > 36 ? firstLine[..starts[36]] + "…" : firstLine;
+        }
+
+        try
+        {
+            var today = DomainRules.GetLocalToday(_timeProvider);
+            var item = TodoItem.Create(title, _timeProvider.GetUtcNow(), notes: NewNoteBody,
+                dueDate: IsTodaySelected ? today : null);
+            await _repository.AddAsync(item).ConfigureAwait(true);
+            NewNoteTitle = NewNoteBody = string.Empty;
+            SetSearchTextWithoutAutoRefresh(string.Empty);
+            if (!IsTodaySelected)
+            {
+                SelectedView = TodoViewFilter.Inbox;
+            }
+
+            IsWritingNote = false;
+            IsAgentSelected = false;
+            await RefreshTasksAsync(item.Id).ConfigureAwait(true);
+            StatusMessage = "便签已保存";
+        }
+        catch (DomainException ex)
+        {
+            NewNoteError = ex.Message;
+        }
+    }
+
+    public bool HasVisibleTags => Tasks.Any(t => t.HasTags);
+
+    public IReadOnlyList<string> VisibleTags => Tasks.SelectMany(t => t.Tags)
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .Order(StringComparer.OrdinalIgnoreCase)
+        .ToArray();
+
     public bool IsTaskListEmpty => Tasks.Count == 0;
 
     public bool CanApplyProposal => HasPendingPlan && SelectedProposalCount > 0 && !IsAgentRunning;
@@ -205,9 +353,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         _ => "全部任务",
     };
 
-    public string ApplyProposalButtonText => $"确认应用所选变更 ({SelectedProposalCount})";
+    public string ApplyProposalButtonText => IsChecklistPlan
+        ? $"添加到清单 ({SelectedProposalCount})"
+        : $"确认应用所选变更 ({SelectedProposalCount})";
 
-    public string ThemeToggleLabel => IsDarkTheme ? "☀ 浅色主题" : "🌙 深色主题";
+    public string ThemeToggleLabel => IsDarkTheme ? "切换到浅色模式" : "切换到深色模式";
 
     public async Task InitializeAsync(bool seedIfEmpty = true, CancellationToken cancellationToken = default)
     {
@@ -223,22 +373,31 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 .ConfigureAwait(true);
             if (seeded)
             {
-                StatusMessage = "已加载首次启动演示任务，可直接在右侧体验 AI 规划助手";
+                StatusMessage = "已载入示例任务";
             }
         }
 
         await RefreshTasksAsync(preserveSelectionId: null, cancellationToken).ConfigureAwait(true);
     }
 
-    public async Task RefreshTasksAsync(Guid? preserveSelectionId = null, CancellationToken cancellationToken = default)
+    public Task RefreshTasksAsync(Guid? preserveSelectionId = null, CancellationToken cancellationToken = default)
+        => ReloadTasksAsync(preserveSelectionId, keepDraft: false, cancellationToken);
+
+    private async Task ReloadTasksAsync(Guid? preserveSelectionId, bool keepDraft, CancellationToken cancellationToken)
     {
+        var version = ++_refreshVersion;
         var today = DomainRules.GetLocalToday(_timeProvider);
-        var query = new TodoQuery(
-            view: SelectedView,
-            searchText: string.IsNullOrWhiteSpace(SearchText) ? null : SearchText);
+        var search = SearchText?.Trim() ?? string.Empty;
+        var query = search.StartsWith('#') && search.Length > 1
+            ? new TodoQuery(view: SelectedView, tag: search)
+            : new TodoQuery(view: SelectedView, searchText: search);
 
         var items = await _repository.QueryAsync(query, today, cancellationToken).ConfigureAwait(true);
         var summary = await _repository.GetWorkloadSummaryAsync(today, cancellationToken).ConfigureAwait(true);
+        if (version != _refreshVersion)
+        {
+            return;
+        }
 
         InboxCount = summary.TotalActiveCount;
         TodayCount = summary.DueTodayCount;
@@ -246,7 +405,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         CompletedCount = summary.CompletedCount;
         ArchivedCount = summary.ArchivedCount;
 
-        var targetSelectId = preserveSelectionId ?? SelectedTask?.Id;
+        // Clearing the bound list can also clear SelectedTask and its editor synchronously.
+        var previousId = SelectedTask?.Id;
+        var targetSelectId = preserveSelectionId ?? previousId;
+        var draft = (EditTitle, EditNotes, EditPriorityIndex, EditStatusIndex, EditDueDateText, EditTagsText, NewSubTaskTitle);
 
         Tasks.Clear();
         foreach (var item in items)
@@ -255,14 +417,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         }
 
         OnPropertyChanged(nameof(IsTaskListEmpty));
+        OnPropertyChanged(nameof(VisibleTags));
+        OnPropertyChanged(nameof(HasVisibleTags));
 
-        if (targetSelectId is { } id)
+        SelectedTask = Tasks.FirstOrDefault(t => t.Id == targetSelectId) ?? Tasks.FirstOrDefault();
+        if (keepDraft && previousId.HasValue && previousId == SelectedTask?.Id)
         {
-            SelectedTask = Tasks.FirstOrDefault(t => t.Id == id) ?? Tasks.FirstOrDefault();
-        }
-        else
-        {
-            SelectedTask = Tasks.FirstOrDefault();
+            (EditTitle, EditNotes, EditPriorityIndex, EditStatusIndex, EditDueDateText, EditTagsText, NewSubTaskTitle) = draft;
         }
     }
 
@@ -277,6 +438,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private void ClearSearch()
     {
         SearchText = string.Empty;
+    }
+
+    [RelayCommand]
+    private Task FilterByTagAsync(string tag)
+    {
+        var filter = $"#{tag}";
+        SetSearchTextWithoutAutoRefresh(SearchText == filter ? string.Empty : filter);
+        return RefreshTasksAsync();
     }
 
     [RelayCommand]
@@ -303,6 +472,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
             await _repository.AddAsync(item).ConfigureAwait(true);
             QuickAddTitle = string.Empty;
+            SetSearchTextWithoutAutoRefresh(string.Empty);
+            IsAgentSelected = false;
 
             if (SelectedView is TodoViewFilter.Completed or TodoViewFilter.Archived or TodoViewFilter.Overdue)
             {
@@ -444,9 +615,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         {
             var item = SelectedTask.Model.Clone();
             item.AddSubTask(NewSubTaskTitle, _timeProvider.GetUtcNow());
-            await _repository.UpdateAsync(item).ConfigureAwait(true);
-            NewSubTaskTitle = string.Empty;
-            await RefreshTasksAsync(preserveSelectionId: item.Id).ConfigureAwait(true);
+            await SaveChecklistAsync(item, addedTitle: NewSubTaskTitle).ConfigureAwait(true);
         }
         catch (DomainException ex)
         {
@@ -464,8 +633,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
         var item = SelectedTask.Model.Clone();
         item.ToggleSubTask(subTask.Id, _timeProvider.GetUtcNow());
-        await _repository.UpdateAsync(item).ConfigureAwait(true);
-        await RefreshTasksAsync(preserveSelectionId: item.Id).ConfigureAwait(true);
+        await SaveChecklistAsync(item).ConfigureAwait(true);
     }
 
     [RelayCommand]
@@ -478,8 +646,18 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
         var item = SelectedTask.Model.Clone();
         item.RemoveSubTask(subTask.Id, _timeProvider.GetUtcNow());
+        await SaveChecklistAsync(item).ConfigureAwait(true);
+    }
+
+    private async Task SaveChecklistAsync(TodoItem item, string? addedTitle = null)
+    {
         await _repository.UpdateAsync(item).ConfigureAwait(true);
-        await RefreshTasksAsync(preserveSelectionId: item.Id).ConfigureAwait(true);
+        if (SelectedTask?.Id == item.Id && addedTitle == NewSubTaskTitle)
+        {
+            NewSubTaskTitle = string.Empty;
+        }
+
+        await ReloadTasksAsync(null, keepDraft: true, CancellationToken.None).ConfigureAwait(true);
     }
 
     [RelayCommand]
@@ -516,7 +694,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
         DismissUndoToast();
         await RefreshTasksAsync().ConfigureAwait(true);
-        StatusMessage = $"已撤回：{undone.Description}";
+        StatusMessage = "已撤回上次操作";
     }
 
     [RelayCommand]
@@ -536,7 +714,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private Task RunSampleOverdueTriageAsync()
     {
-        SelectedRightTabIndex = 1;
+        IsAgentSelected = true;
         AgentPrompt = SamplePromptOverdueTriage;
         return RunAgentPlanAsync();
     }
@@ -544,22 +722,38 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private Task RunSampleSplitComplexTaskAsync()
     {
-        SelectedRightTabIndex = 1;
+        IsAgentSelected = true;
         AgentPrompt = SamplePromptSplitComplex;
         return RunAgentPlanAsync();
     }
 
     [RelayCommand]
-    private async Task RunAgentPlanAsync()
+    private Task RunAgentPlanAsync() => RunPlanAsync(null, null);
+
+    [RelayCommand]
+    private Task ExtractChecklistAsync(string? selectedText)
+    {
+        IsAgentSelected = true;
+        if (SelectedTask is null || HasPendingPlan)
+        {
+            AgentErrorMessage = HasPendingPlan ? "请先处理下方的提案。" : "请先选择便签。";
+            return Task.CompletedTask;
+        }
+
+        var source = string.IsNullOrEmpty(selectedText) ? EditNotes : selectedText;
+        return RunPlanAsync(SelectedTask.Model, source);
+    }
+
+    private async Task RunPlanAsync(TodoItem? note, string? source)
     {
         if (IsAgentRunning)
         {
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(AgentPrompt))
+        if (note is null && string.IsNullOrWhiteSpace(AgentPrompt))
         {
-            AgentErrorMessage = "请输入规划需求，或点击上方「一键试用示例」。";
+            AgentErrorMessage = "请输入规划需求，或选择上方的示例。";
             return;
         }
 
@@ -570,34 +764,42 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         IsAgentRunning = true;
         AgentErrorMessage = null;
         ClearPendingProposal();
-        StatusMessage = "AI 规划助手正在通过只读工具分析当前任务...";
+        var snapshot = EditNotes;
+        StatusMessage = note is null ? "正在分析待办…" : "正在从便签提取待办…";
 
         try
         {
             var agent = _agentRunnerFactory.Create(_currentSettings);
-            var result = await agent.PlanAsync(AgentPrompt, _agentCts.Token).ConfigureAwait(true);
+            var result = note is null
+                ? await agent.PlanAsync(AgentPrompt, _agentCts.Token).ConfigureAwait(true)
+                : await agent.PlanNoteAsync(note, source ?? string.Empty, _agentCts.Token).ConfigureAwait(true);
 
             PopulateTrace(result.Trace);
 
             if (!result.Succeeded || result.Plan is null)
             {
                 AgentErrorMessage = result.ErrorMessage ?? "生成提案失败。";
-                StatusMessage = "AI 规划未能通过校验门禁（未修改任何任务）";
+                StatusMessage = "本次未修改任何任务";
                 _logger?.Warning("Agent planning failed: {Error}", AgentErrorMessage);
                 return;
             }
 
+            _checklistTarget = note?.Id;
+            _checklistSource = note is null ? null : snapshot;
+            IsChecklistPlan = note is not null;
             _pendingPlan = result.Plan;
             CurrentPlanSummary = result.Plan.Summary;
             ProposedActions.Clear();
             foreach (var action in result.Plan.Actions)
             {
-                ProposedActions.Add(new ProposedActionItemViewModel(action, RecalculateProposalSelection));
+                ProposedActions.Add(new ProposedActionItemViewModel(action, RecalculateProposalSelection, IsChecklistPlan));
             }
 
             HasPendingPlan = true;
             RecalculateProposalSelection();
-            StatusMessage = $"AI 已生成 {result.Plan.Actions.Count} 项变更提案，请审核后点击「确认应用」";
+            StatusMessage = note is null
+                ? $"有 {result.Plan.Actions.Count} 项变更待确认"
+                : $"提取到 {result.Plan.Actions.Count} 条待办，请勾选后添加";
         }
         catch (Exception ex)
         {
@@ -644,6 +846,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             return;
         }
 
+        if (IsChecklistPlan && (SelectedTask?.Id != _checklistTarget || EditNotes != _checklistSource))
+        {
+            AgentErrorMessage = "便签或正文已变化，请返回原便签，或放弃后重新提取。";
+            return;
+        }
+
         var selectedIds = ProposedActions
             .Where(p => p.IsSelected)
             .Select(p => p.ActionId)
@@ -667,10 +875,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 _undoService.Push(result.UndoBatch);
             }
 
+            var keepDraft = IsChecklistPlan;
             ClearPendingProposal();
-            await RefreshTasksAsync().ConfigureAwait(true);
+            await ReloadTasksAsync(null, keepDraft, CancellationToken.None).ConfigureAwait(true);
 
-            var msg = $"已应用 AI 提案（{result.AppliedCount} 项变更）";
+            var msg = keepDraft ? $"已添加 {result.AppliedCount} 条待办" : $"已应用 AI 提案（{result.AppliedCount} 项变更）";
             ShowUndoToast(msg);
             StatusMessage = $"{msg} · 可按 Ctrl+Z 一键整批撤回";
         }
@@ -750,6 +959,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         _ = RefreshTasksAsync();
     }
 
+    partial void OnSelectedTaskChanging(TodoItemRowViewModel? value)
+    {
+        if (HasUnsavedText && SelectedTask is { } previous)
+        {
+            _noteDrafts[previous.Id] = new(previous.Title, previous.Notes, EditTitle, EditNotes);
+        }
+    }
+
     partial void OnSelectedTaskChanged(TodoItemRowViewModel? value)
     {
         OnPropertyChanged(nameof(HasSelectedTask));
@@ -769,8 +986,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         }
 
         var item = value.Model;
-        EditTitle = item.Title;
-        EditNotes = item.Notes;
+        // Never overlay a stale draft on text changed by another operation.
+        _noteDrafts.Remove(item.Id, out var draft);
+        EditTitle = draft?.OriginalTitle == item.Title ? draft.Title : item.Title;
+        EditNotes = draft?.OriginalNotes == item.Notes ? draft.Notes : item.Notes;
         EditStatusIndex = (int)item.Status;
         EditPriorityIndex = (int)item.Priority;
         EditDueDateText = item.DueDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? string.Empty;
@@ -782,7 +1001,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         }
     }
 
-    partial void OnHasPendingPlanChanged(bool value) => OnPropertyChanged(nameof(CanApplyProposal));
+    partial void OnHasPendingPlanChanged(bool value)
+    {
+        OnPropertyChanged(nameof(CanApplyProposal));
+        OnPropertyChanged(nameof(ApplyProposalButtonText));
+    }
 
     partial void OnSelectedProposalCountChanged(int value)
     {
@@ -829,6 +1052,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private void ClearPendingProposal()
     {
         _pendingPlan = null;
+        IsChecklistPlan = false;
+        _checklistSource = null;
+        _checklistTarget = null;
+        AgentErrorMessage = null;
         CurrentPlanSummary = string.Empty;
         ProposedActions.Clear();
         HasPendingPlan = false;

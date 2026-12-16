@@ -8,6 +8,10 @@
 
 ---
 
+![TodoAgent 浅色模式下的任务列表和编辑区](docs/screenshots/tasks-light.png)
+
+[查看深色模式](docs/screenshots/tasks-dark.png)
+
 ## 1. 产品定位与功能边界
 
 ### 1.1 我做了什么（Core Product Scope）
@@ -17,7 +21,7 @@ Todo List 是最常见的客户端题型，但真实软件与课堂 CRUD 作业�
 1. **安静、克制、像真实桌面软件的日常效率底座**
    - **智能视图**：收件箱（Inbox）、今日待办（Today）、已逾期（Overdue）、已完成（Completed）、已归档（Archived）与实时角标统计。
    - **毫秒级全文检索**：SQLite FTS5（`trigram` 分词）+ 触发器实时同步 + 短词回退，支持中/日/英跨标题、备注、标签实时过滤。
-   - **桌面级操作手感**：快捷键（`Ctrl+N` 快速录入、`Ctrl+F` 实时检索、`Ctrl+Z` 智能撤回）、删除与批量变更后底部 **5 秒 Undo Toast**、深浅色双主题切换、自动记忆窗口位置与尺寸、结构化滚动日志（Serilog）。
+   - **桌面级操作手感**：快捷键（`Ctrl+N` 快速录入、`Ctrl+F` 实时检索、`Ctrl+S` 保存详情、`Ctrl+Z` 智能撤回）、删除与批量变更后底部 **5 秒 Undo Toast**、深浅色双主题切换、自动记忆窗口位置与尺寸、结构化滚动日志（Serilog）。
 2. **把不确定的 LLM 关进确定性工程笼子的 AI 规划助手**
    - **架构级只读工具**：Agent 只能调用 `search_tasks`、`list_overdue_tasks`、`get_workload_summary` 三个只读工具，从编译期类型系统杜绝静默改库。
    - **确定性校验门禁（`ActionPlanValidator`）**：拦截畸形 JSON、幻觉 Task ID、非法日期、无效状态流转、空更新及单次超限批量操作，并带结构化错误信息自动重试自修复（最多 2 次）。
@@ -25,7 +29,7 @@ Todo List 是最常见的客户端题型，但真实软件与课堂 CRUD 作业�
    - **可观测性（Trace 诊断面板）**：折叠面板完整呈现每一步的 `LLM / TOOL / GATE / RETRY` 耗时、入出参摘要、重试次数与 Token 估算。
 3. **开箱即验的工程交付标准**
    - 全 Solution 开启 `Nullable=enable`、`AnalysisLevel=latest`、`EnforceCodeStyleInBuild=true`、`TreatWarningsAsErrors=true`。
-   - 45 项自动化测试覆盖四层架构边界、领域规则、SQLite FTS5 与事务回滚、Agent 门禁与自修复、ViewModel 端到端交互，由 GitHub Actions 在 **Ubuntu + Windows** 双平台自动守护。
+   - 57 项自动化测试覆盖四层架构边界、领域规则、SQLite FTS5 与事务回滚、Agent 门禁与自修复、ViewModel 端到端交互，由 GitHub Actions 在 **Ubuntu + Windows** 双平台自动守护。
 
 ### 1.2 刻意不做什么（Non-Goals）
 
@@ -127,12 +131,16 @@ dotnet run --project src/TodoAgent.Desktop
 1. **查看预置场景**：首次启动会自动写入 6 条贴近真实工作流的演示任务（含逾期、今日、无子任务的复杂任务和已完成项）。
 2. **体验快速交互**：
    - 按 `Ctrl+N` 输入标题回车快速添加；按 `Ctrl+F` 搜索 `"周报"` 或 `"SQLite"` 验证实时检索；
-   - 点击某条任务右侧 `🗑` 删除，观察底部 **5 秒 Undo Toast**，点击撤回或按 `Ctrl+Z` 恢复。
+   - 点击侧栏标签，或在搜索框输入 `#work` 精确筛选。再次点击相同标签即可取消筛选。
+   - 点击「新建便签」写下内容，按 `Ctrl+S` 保存。再次编辑时，未保存的标题和正文仅在本次运行中保留。
+   - 选中正文中的几行，点击「提取待办」，勾选后点击「添加到清单」。无选区时使用整篇正文。默认本地模式按行和标点拆分，启用 API 模式后会将选区或正文发给配置的模型。一次最多建议 8 条待办。
+   - 展开清单下方的属性栏即可设置状态、优先级、截止日期和标签。按 `Ctrl+S` 保存属性，子任务的增删和勾选即时生效。
+   - 将鼠标移到任务行上，点击右侧的垃圾桶图标删除。可在 5 秒内点击提示中的「撤回」，也可以按 `Ctrl+Z` 恢复。
 3. **体验受控 AI 规划闭环**：
-   - 切换右侧标签到 **「✨ AI 规划助手」**；
-   - 点击 **「⚡ 示例 1：整理逾期任务并重排今日优先级」** 或 **「🧩 示例 2：把最复杂的任务拆解为可执行子任务」**；
+   - 点击右上方的 **「AI 助手」**；
+   - 点击 **「整理逾期任务，重排今日优先级」** 或 **「把最复杂的任务拆成可执行的子任务」**；
    - 在生成的 **Diff 审核卡片**中勾选/取消任意条目，点击 **「确认应用所选变更」**；
-   - 展开下方 **「🔍 Trace 诊断面板」** 查看本次执行的每步 Tool Call、门禁校验耗时与 Token 估算；
+   - 展开下方 **「运行详情」** 查看本次执行的每步 Tool Call、门禁校验耗时与 Token 估算；
    - 点击 Toast 或按 `Ctrl+Z`，验证整批 Agent 变更可一键原子撤回。
 4. **接入真实 LLM（可选）**：
    - 推荐通过环境变量注入 API Key（优先级：`TODOAGENT_API_KEY` > `OPENAI_API_KEY` > 本地设置文件）：
@@ -140,14 +148,19 @@ dotnet run --project src/TodoAgent.Desktop
      $env:TODOAGENT_API_KEY = "sk-your-key"
      dotnet run --project src/TodoAgent.Desktop
      ```
-   - 点击左下角 **「⚙ 设置」**，取消勾选 Demo 模式，填写任意 OpenAI 兼容端点（如 OpenAI、DeepSeek `https://api.deepseek.com/v1`、通义千问或本地 Ollama `http://localhost:11434/v1`）与模型名即可生效。
+   - 点击左下角 **「设置」**，取消勾选「使用本地演示引擎」，填写任意 OpenAI 兼容端点（如 OpenAI、DeepSeek `https://api.deepseek.com/v1`、通义千问或本地 Ollama `http://localhost:11434/v1`）与模型名即可生效。
 
 ### 4.4 快捷键与本地数据路径
 
 | 快捷键 | 行为 |
 | :--- | :--- |
-| `Ctrl+N` / `Cmd+N` | 聚焦顶部快速录入输入框（回车直接保存） |
-| `Ctrl+F` / `Cmd+F` | 聚焦顶部实时搜索框 |
+| `Ctrl+Shift+N` / `Cmd+Shift+N` | 新建便签，标题留空时使用正文首行。返回后草稿仅在本次运行中保留 |
+| `Ctrl+1` / `Cmd+1` | 展开或收起列表 |
+| `Ctrl+2` / `Cmd+2` | 展开或收起 AI 助手 |
+| `Ctrl+Shift+Enter` / `Cmd+Shift+Enter` | 在已保存便签的正文中从选区或全文提取待办，勾选后添加到清单 |
+| `Ctrl+N` / `Cmd+N` | 聚焦列表底部的快速录入框（回车直接保存） |
+| `Ctrl+F` / `Cmd+F` | 聚焦列表搜索框 |
+| `Ctrl+S` / `Cmd+S` | 保存任务详情 |
 | `Ctrl+Z` / `Cmd+Z` | 撤回最近一次删除或整批 AI 提案（在文本框内输入时保留原生文本撤回） |
 
 本地数据统一存放在用户应用数据目录（`LocalApplicationData/TodoAgent/`）：
@@ -177,7 +190,7 @@ TodoAgent/
         └── ViewModels/                   # 智能视图筛选、快速录入、删除撤回、Diff 部分勾选与整批撤回测试
 ```
 
-当前共 **45 项自动化测试**，全部在 CI 每次 Push / PR 时自动执行并强制 0 编译警告。
+当前共 **57 项自动化测试**，全部在 CI 每次 Push / PR 时自动执行并强制 0 编译警告。
 
 ---
 

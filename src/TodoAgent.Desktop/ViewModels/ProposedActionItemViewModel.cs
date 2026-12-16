@@ -11,12 +11,13 @@ public sealed partial class ProposedActionItemViewModel : ObservableObject
     [ObservableProperty]
     private bool _isSelected = true;
 
-    public ProposedActionItemViewModel(ProposedAction action, Action onSelectionChanged)
+    public ProposedActionItemViewModel(ProposedAction action, Action onSelectionChanged, bool isChecklistPlan = false)
     {
         ArgumentNullException.ThrowIfNull(action);
         ArgumentNullException.ThrowIfNull(onSelectionChanged);
 
         Action = action;
+        IsSingleStep = isChecklistPlan && action.Type == ProposedActionType.SplitSubtasks && action.SubTaskTitles?.Count == 1;
         _onSelectionChanged = onSelectionChanged;
         DiffLines = BuildDiffLines(action);
     }
@@ -37,7 +38,11 @@ public sealed partial class ProposedActionItemViewModel : ObservableObject
         _ => Type.ToString(),
     };
 
-    public string HeaderTitle => Type == ProposedActionType.Create
+    public bool IsSingleStep { get; }
+
+    public string HeaderTitle => IsSingleStep
+        ? Action.SubTaskTitles![0]
+        : Type == ProposedActionType.Create
         ? Action.Title ?? "(未命名任务)"
         : Action.TargetTaskTitleSnapshot ?? Action.TargetTaskId?.ToString("D") ?? "(未知任务)";
 

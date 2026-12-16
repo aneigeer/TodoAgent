@@ -6,134 +6,227 @@
     <ResourceDictionary>
       <ResourceDictionary.ThemeDictionaries>
         <ResourceDictionary x:Key="Light">
-          <SolidColorBrush x:Key="AppBgBrush" Color="#F4F5F7" />
-          <SolidColorBrush x:Key="SidebarBgBrush" Color="#ECEEF2" />
+          <SolidColorBrush x:Key="AppBgBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="SidebarBgBrush" Color="#EEEEEF" />
           <SolidColorBrush x:Key="CardBgBrush" Color="#FFFFFF" />
-          <SolidColorBrush x:Key="SubtleSurfaceBrush" Color="#F8F9FB" />
-          <SolidColorBrush x:Key="HairlineBorderBrush" Color="#E2E5EC" />
-          <SolidColorBrush x:Key="TextPrimaryBrush" Color="#111827" />
-          <SolidColorBrush x:Key="TextSecondaryBrush" Color="#6B7280" />
-          <SolidColorBrush x:Key="AccentBrush" Color="#4F46E5" />
-          <SolidColorBrush x:Key="AccentSoftBrush" Color="#EEF2FF" />
-          <SolidColorBrush x:Key="DangerBrush" Color="#DC2626" />
-          <SolidColorBrush x:Key="DangerSoftBrush" Color="#FEF2F2" />
-          <SolidColorBrush x:Key="WarningBrush" Color="#D97706" />
-          <SolidColorBrush x:Key="WarningSoftBrush" Color="#FFFBEB" />
-          <SolidColorBrush x:Key="SuccessBrush" Color="#059669" />
-          <SolidColorBrush x:Key="SuccessSoftBrush" Color="#ECFDF5" />
-          <SolidColorBrush x:Key="ToastBgBrush" Color="#18181B" />
-          <SolidColorBrush x:Key="ToastFgBrush" Color="#FAFAFA" />
+          <SolidColorBrush x:Key="SubtleSurfaceBrush" Color="#F3F3F5" />
+          <SolidColorBrush x:Key="HoverBrush" Color="#0D000000" />
+          <SolidColorBrush x:Key="HairlineBorderBrush" Color="#E4E5E7" />
+          <SolidColorBrush x:Key="TextPrimaryBrush" Color="#222224" />
+          <SolidColorBrush x:Key="TextSecondaryBrush" Color="#69696E" />
+          <SolidColorBrush x:Key="IconBrush" Color="#66666C" />
+          <SolidColorBrush x:Key="MutedIconBrush" Color="#ACACB1" />
+          <SolidColorBrush x:Key="AccentBrush" Color="#326E8D" />
+          <SolidColorBrush x:Key="GoldBrush" Color="#D89400" />
+          <SolidColorBrush x:Key="AccentSoftBrush" Color="#DFEEF6" />
+          <SolidColorBrush x:Key="SelectionBrush" Color="#DEDFE2" />
+          <SolidColorBrush x:Key="ActionBrush" Color="#FFCA36" />
+          <SolidColorBrush x:Key="DangerBrush" Color="#C4362C" />
+          <SolidColorBrush x:Key="DangerSoftBrush" Color="#FFECEB" />
+          <SolidColorBrush x:Key="SuccessBrush" Color="#23724C" />
+          <SolidColorBrush x:Key="ToastBgBrush" Color="#303032" />
+          <SolidColorBrush x:Key="ToastFgBrush" Color="#FFFFFF" />
         </ResourceDictionary>
-
         <ResourceDictionary x:Key="Dark">
-          <SolidColorBrush x:Key="AppBgBrush" Color="#111318" />
-          <SolidColorBrush x:Key="SidebarBgBrush" Color="#161920" />
-          <SolidColorBrush x:Key="CardBgBrush" Color="#1D212B" />
-          <SolidColorBrush x:Key="SubtleSurfaceBrush" Color="#242936" />
-          <SolidColorBrush x:Key="HairlineBorderBrush" Color="#2D3342" />
-          <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F3F4F6" />
-          <SolidColorBrush x:Key="TextSecondaryBrush" Color="#9CA3AF" />
-          <SolidColorBrush x:Key="AccentBrush" Color="#818CF8" />
-          <SolidColorBrush x:Key="AccentSoftBrush" Color="#262947" />
-          <SolidColorBrush x:Key="DangerBrush" Color="#F87171" />
-          <SolidColorBrush x:Key="DangerSoftBrush" Color="#3B1D22" />
-          <SolidColorBrush x:Key="WarningBrush" Color="#FBBF24" />
-          <SolidColorBrush x:Key="WarningSoftBrush" Color="#3B2E17" />
-          <SolidColorBrush x:Key="SuccessBrush" Color="#34D399" />
-          <SolidColorBrush x:Key="SuccessSoftBrush" Color="#16352B" />
-          <SolidColorBrush x:Key="ToastBgBrush" Color="#27272A" />
-          <SolidColorBrush x:Key="ToastFgBrush" Color="#FAFAFA" />
+          <SolidColorBrush x:Key="AppBgBrush" Color="#1D1D1F" />
+          <SolidColorBrush x:Key="SidebarBgBrush" Color="#242426" />
+          <SolidColorBrush x:Key="CardBgBrush" Color="#242426" />
+          <SolidColorBrush x:Key="SubtleSurfaceBrush" Color="#323235" />
+          <SolidColorBrush x:Key="HoverBrush" Color="#12FFFFFF" />
+          <SolidColorBrush x:Key="HairlineBorderBrush" Color="#3B3B3D" />
+          <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F4F4F5" />
+          <SolidColorBrush x:Key="TextSecondaryBrush" Color="#B5B5BA" />
+          <SolidColorBrush x:Key="IconBrush" Color="#C7C7CC" />
+          <SolidColorBrush x:Key="MutedIconBrush" Color="#898990" />
+          <SolidColorBrush x:Key="AccentBrush" Color="#86C8E9" />
+          <SolidColorBrush x:Key="GoldBrush" Color="#FFCB42" />
+          <SolidColorBrush x:Key="AccentSoftBrush" Color="#263F4D" />
+          <SolidColorBrush x:Key="SelectionBrush" Color="#404246" />
+          <SolidColorBrush x:Key="ActionBrush" Color="#FFCA36" />
+          <SolidColorBrush x:Key="DangerBrush" Color="#FF887E" />
+          <SolidColorBrush x:Key="DangerSoftBrush" Color="#502B29" />
+          <SolidColorBrush x:Key="SuccessBrush" Color="#77DCA7" />
+          <SolidColorBrush x:Key="ToastBgBrush" Color="#454548" />
+          <SolidColorBrush x:Key="ToastFgBrush" Color="#FFFFFF" />
         </ResourceDictionary>
       </ResourceDictionary.ThemeDictionaries>
     </ResourceDictionary>
   </Application.Resources>
 
   <Application.Styles>
-    <FluentTheme />
+    <FluentTheme>
+      <FluentTheme.Palettes>
+        <ColorPaletteResources x:Key="Light" Accent="#D89400" />
+        <ColorPaletteResources x:Key="Dark" Accent="#FFCA36" />
+      </FluentTheme.Palettes>
+    </FluentTheme>
 
-    <Style Selector="Button.nav-item">
-      <Setter Property="Background" Value="Transparent" />
+    <Style Selector="Window">
+      <Setter Property="Background" Value="{DynamicResource AppBgBrush}" />
       <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+      <Setter Property="FontSize" Value="14" />
+    </Style>
+    <Style Selector="TextBlock.muted">
+      <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <Style Selector="TextBlock.heading">
+      <Setter Property="FontSize" Value="17" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <Style Selector="Border.rule">
+      <Setter Property="Height" Value="1" />
+      <Setter Property="Background" Value="{DynamicResource HairlineBorderBrush}" />
+    </Style>
+    <Style Selector="Path.glyph">
+      <Setter Property="Width" Value="24" />
+      <Setter Property="Height" Value="24" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+      <Setter Property="Stroke" Value="{DynamicResource IconBrush}" />
+      <Setter Property="StrokeThickness" Value="1.85" />
+      <Setter Property="StrokeLineCap" Value="Round" />
+      <Setter Property="StrokeJoin" Value="Round" />
+      <Setter Property="RenderTransform" Value="scale(0.82)" />
+      <Setter Property="IsHitTestVisible" Value="False" />
+    </Style>
+    <Style Selector="Path.gold">
+      <Setter Property="Stroke" Value="{DynamicResource GoldBrush}" />
+    </Style>
+    <Style Selector="Path.small">
+      <Setter Property="RenderTransform" Value="scale(0.68)" />
+    </Style>
+
+    <!-- Shared button states keep selected items legible when hovered. -->
+    <Style Selector="Button">
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Padding" Value="8,5" />
+      <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+    <Style Selector="Button:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource HoverBrush}" />
+    </Style>
+    <Style Selector="Button.nav-item">
       <Setter Property="HorizontalAlignment" Value="Stretch" />
       <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-      <Setter Property="Padding" Value="12,9" />
-      <Setter Property="CornerRadius" Value="8" />
-      <Setter Property="BorderThickness" Value="0" />
-    </Style>
-    <Style Selector="Button.nav-item:pointerover /template/ ContentPresenter">
-      <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
+      <Setter Property="Padding" Value="8,5" />
     </Style>
     <Style Selector="Button.nav-item.active">
-      <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
-      <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+      <Setter Property="Background" Value="{DynamicResource SelectionBrush}" />
       <Setter Property="FontWeight" Value="SemiBold" />
     </Style>
-
+    <Style Selector="Button.nav-item.active:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource SelectionBrush}" />
+    </Style>
+    <Style Selector="Button.nav-item.active Path.glyph">
+      <Setter Property="Stroke" Value="{DynamicResource TextPrimaryBrush}" />
+    </Style>
     <Style Selector="Button.primary-btn">
-      <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
-      <Setter Property="Foreground" Value="White" />
-      <Setter Property="CornerRadius" Value="7" />
-      <Setter Property="Padding" Value="14,7" />
+      <Setter Property="Background" Value="{DynamicResource ActionBrush}" />
+      <Setter Property="Foreground" Value="#332300" />
       <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="Padding" Value="16,7" />
     </Style>
-
+    <Style Selector="Button.primary-btn:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#FFDA64" />
+    </Style>
+    <Style Selector="Button.selected">
+      <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+    </Style>
+    <Style Selector="Button.selected Path.glyph">
+      <Setter Property="Stroke" Value="{DynamicResource AccentBrush}" />
+    </Style>
     <Style Selector="Button.chip-btn">
       <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
-      <Setter Property="BorderBrush" Value="{DynamicResource HairlineBorderBrush}" />
-      <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="Padding" Value="10,5" />
+    </Style>
+    <Style Selector="Button.icon">
+      <Setter Property="Padding" Value="4" />
+    </Style>
+    <Style Selector="Button.remove:pointerover Path">
+      <Setter Property="Stroke" Value="{DynamicResource DangerBrush}" />
+    </Style>
+    <Style Selector="Button.tag">
       <Setter Property="Padding" Value="8,4" />
+      <Setter Property="CornerRadius" Value="7" />
+      <Setter Property="Background" Value="{DynamicResource HoverBrush}" />
       <Setter Property="FontSize" Value="12" />
+      <Setter Property="MaxWidth" Value="164" />
+      <Setter Property="Margin" Value="0,0,5,6" />
+    </Style>
+    <Style Selector="Button.tag:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource SelectionBrush}" />
     </Style>
 
-    <Style Selector="Button.danger-ghost">
-      <Setter Property="Background" Value="Transparent" />
-      <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+    <Style Selector="TextBox, ComboBox">
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
       <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="Padding" Value="8,5" />
-      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+    </Style>
+    <Style Selector="TextBox">
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+    <Style Selector="TextBox:focus /template/ Border#PART_BorderElement">
+      <Setter Property="BorderBrush" Value="{DynamicResource GoldBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+    </Style>
+    <Style Selector="TextBox.paper">
+      <Setter Property="Padding" Value="0,3" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="MinHeight" Value="30" />
+    </Style>
+    <Style Selector="TextBox.paper /template/ Border#PART_BorderElement">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+    </Style>
+    <Style Selector="TextBox.paper:pointerover /template/ Border#PART_BorderElement,
+                     TextBox.paper:focus /template/ Border#PART_BorderElement">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
     </Style>
 
+    <!-- The same circle is used for tasks and checklist entries. -->
+    <Style Selector="CheckBox.round">
+      <Setter Property="MinWidth" Value="26" />
+      <Setter Property="MinHeight" Value="28" />
+      <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Grid Background="Transparent">
+            <Border x:Name="Ring" CornerRadius="11" Width="20" Height="20"
+                    BorderThickness="1.6" BorderBrush="{DynamicResource MutedIconBrush}">
+              <Path x:Name="Tick" Data="M1 6 L5 10 L12 2"
+                    Stroke="#3A2700" StrokeLineCap="Round" StrokeJoin="Round" StrokeThickness="2"
+                    Width="13" Height="12" HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Border>
+          </Grid>
+        </ControlTemplate>
+      </Setter>
+    </Style>
+    <Style Selector="CheckBox.round:pointerover /template/ Border#Ring">
+      <Setter Property="BorderBrush" Value="{DynamicResource GoldBrush}" />
+    </Style>
+    <Style Selector="CheckBox.round:checked /template/ Border#Ring">
+      <Setter Property="Background" Value="{DynamicResource ActionBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource ActionBrush}" />
+    </Style>
+    <Style Selector="CheckBox.round:unchecked /template/ Path#Tick">
+      <Setter Property="IsVisible" Value="False" />
+    </Style>
+    <Style Selector="CheckBox.round:checked /template/ Path#Tick">
+      <Setter Property="IsVisible" Value="True" />
+    </Style>
     <Style Selector="TextBlock.task-title.completed">
       <Setter Property="TextDecorations" Value="Strikethrough" />
-      <Setter Property="Opacity" Value="0.55" />
-    </Style>
-
-    <Style Selector="Border.due-pill">
-      <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
-      <Setter Property="CornerRadius" Value="4" />
-      <Setter Property="Padding" Value="6,2" />
-    </Style>
-    <Style Selector="Border.due-pill.overdue">
-      <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}" />
-    </Style>
-    <Style Selector="Border.due-pill.today">
-      <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
-    </Style>
-
-    <Style Selector="TextBlock.due-text">
       <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
-      <Setter Property="FontSize" Value="11" />
-    </Style>
-    <Style Selector="TextBlock.due-text.overdue">
-      <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
-      <Setter Property="FontWeight" Value="SemiBold" />
-    </Style>
-    <Style Selector="TextBlock.due-text.today">
-      <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
-      <Setter Property="FontWeight" Value="SemiBold" />
-    </Style>
-
-    <Style Selector="Border.priority-pill">
-      <Setter Property="Background" Value="{DynamicResource SubtleSurfaceBrush}" />
-      <Setter Property="CornerRadius" Value="4" />
-      <Setter Property="Padding" Value="6,2" />
-    </Style>
-    <Style Selector="Border.priority-pill.urgent">
-      <Setter Property="Background" Value="{DynamicResource DangerSoftBrush}" />
-    </Style>
-    <Style Selector="Border.priority-pill.high">
-      <Setter Property="Background" Value="{DynamicResource WarningSoftBrush}" />
     </Style>
   </Application.Styles>
 </Application>

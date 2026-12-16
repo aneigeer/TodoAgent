@@ -4,72 +4,46 @@
         x:Class="TodoAgent.Desktop.Views.SettingsWindow"
         x:DataType="vm:SettingsDialogViewModel"
         Title="设置 · TodoAgent"
-        Background="{DynamicResource AppBgBrush}"
-        Foreground="{DynamicResource TextPrimaryBrush}"
-        Width="520"
-        Height="520"
-        CanResize="False"
+        Width="516" Height="546" CanResize="False"
         WindowStartupLocation="CenterOwner">
-
-  <DockPanel Margin="22">
-    <StackPanel DockPanel.Dock="Bottom"
-                Orientation="Horizontal"
-                HorizontalAlignment="Right"
-                Spacing="10"
-                Margin="0,16,0,0">
-      <Button Classes="chip-btn" Content="取消" Padding="16,7" Click="OnCancelClick" />
-      <Button Classes="primary-btn" Content="保存设置" Padding="18,7" Click="OnSaveClick" />
-    </StackPanel>
-
-    <ScrollViewer VerticalScrollBarVisibility="Auto">
-      <StackPanel Spacing="14">
-        <TextBlock Text="外观与 AI 规划引擎配置" FontSize="17" FontWeight="Bold" />
-
-        <StackPanel Spacing="5">
-          <TextBlock Text="界面主题" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
-          <ComboBox SelectedIndex="{Binding SelectedThemeIndex}" HorizontalAlignment="Stretch">
-            <ComboBoxItem Content="跟随系统 (System)" />
-            <ComboBoxItem Content="浅色模式 (Light)" />
-            <ComboBoxItem Content="深色模式 (Dark)" />
-          </ComboBox>
-        </StackPanel>
-
-        <Border Height="1" Background="{DynamicResource HairlineBorderBrush}" />
-
-        <CheckBox IsChecked="{Binding UseDemoMode}"
-                  Content="启用 Demo 本地演示引擎（零 API Key，走真实 Tool Calling 与门禁校验）" />
-
-        <Border Background="{DynamicResource AccentSoftBrush}" CornerRadius="8" Padding="10,8">
-          <TextBlock Text="{Binding ApiKeySourceHint}"
-                     FontSize="11"
-                     Foreground="{DynamicResource TextSecondaryBrush}"
-                     TextWrapping="Wrap" />
+  <Grid RowDefinitions="Auto,*,Auto" Margin="26,20">
+    <Grid ColumnDefinitions="*,180">
+      <TextBlock Text="外观" Classes="heading" />
+      <ComboBox Grid.Column="1" SelectedIndex="{Binding SelectedThemeIndex}"
+                HorizontalAlignment="Stretch" AutomationProperties.Name="界面主题">
+        <ComboBoxItem Content="跟随系统" />
+        <ComboBoxItem Content="浅色模式" />
+        <ComboBoxItem Content="深色模式" />
+      </ComboBox>
+    </Grid>
+    <ScrollViewer Grid.Row="1" Margin="0,18,0,0">
+      <StackPanel Spacing="13">
+        <Border Classes="rule" />
+        <TextBlock Text="AI 规划助手" Classes="heading" Margin="0,4,0,0" />
+        <CheckBox IsChecked="{Binding UseDemoMode}" Content="使用本地演示引擎，无需 API 密钥" />
+        <Border Background="{DynamicResource AccentSoftBrush}" CornerRadius="9" Padding="12,10">
+          <TextBlock Text="{Binding ApiKeySourceHint}" Classes="muted" TextWrapping="Wrap" />
         </Border>
-
-        <StackPanel Spacing="10" IsEnabled="{Binding IsApiConfigEnabled}">
-          <StackPanel Spacing="4">
-            <TextBlock Text="OpenAI 兼容 Base URL（支持 OpenAI / DeepSeek / 通义 / Ollama）"
-                       FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
-            <TextBox Text="{Binding BaseUrl}" Watermark="https://api.openai.com/v1" />
-          </StackPanel>
-
-          <StackPanel Spacing="4">
-            <TextBlock Text="Model 名称" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
-            <TextBox Text="{Binding Model}" Watermark="gpt-4o-mini / deepseek-chat / qwen-plus / llama3.1" />
-          </StackPanel>
-
-          <StackPanel Spacing="4">
-            <TextBlock Text="API Key（可选；推荐通过环境变量 TODOAGENT_API_KEY 注入）"
-                       FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
-            <TextBox Text="{Binding ApiKey}" PasswordChar="•" Watermark="sk-...（Ollama 本地可留空）" />
-          </StackPanel>
-
-          <StackPanel Spacing="4">
-            <TextBlock Text="请求超时（秒，5~180）" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}" />
-            <NumericUpDown Value="{Binding TimeoutSeconds}" Minimum="5" Maximum="180" Increment="5" />
-          </StackPanel>
-        </StackPanel>
+        <Grid ColumnDefinitions="100,*" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="12"
+              IsEnabled="{Binding IsApiConfigEnabled}" Margin="0,4,0,0">
+          <TextBlock Classes="muted" Text="接口地址" />
+          <TextBox Grid.Column="1" Text="{Binding BaseUrl}" Watermark="https://api.openai.com/v1"
+                   AutomationProperties.Name="接口地址" ToolTip.Tip="使用兼容 OpenAI 的接口地址" />
+          <TextBlock Grid.Row="1" Classes="muted" Text="模型名称" />
+          <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Model}" Watermark="例如 deepseek-chat"
+                   AutomationProperties.Name="模型名称" />
+          <TextBlock Grid.Row="2" Classes="muted" Text="API 密钥" />
+          <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding ApiKey}" PasswordChar="•"
+                   Watermark="可选，建议通过环境变量配置" AutomationProperties.Name="API 密钥" />
+          <TextBlock Grid.Row="3" Classes="muted" Text="超时（秒）" />
+          <NumericUpDown Grid.Row="3" Grid.Column="1" Value="{Binding TimeoutSeconds}" Minimum="5" Maximum="180"
+                         Increment="5" Width="120" HorizontalAlignment="Left" AutomationProperties.Name="请求超时秒数" />
+        </Grid>
       </StackPanel>
     </ScrollViewer>
-  </DockPanel>
+    <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="10" Margin="0,16,0,0">
+      <Button Classes="chip-btn" Content="取消" Padding="18,7" Click="OnCancelClick" />
+      <Button Classes="primary-btn" Content="保存设置" Click="OnSaveClick" />
+    </StackPanel>
+  </Grid>
 </Window>

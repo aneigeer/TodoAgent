@@ -27,6 +27,9 @@ public sealed partial class MainWindow : Window
         Opened += OnWindowOpened;
         Closing += OnWindowClosing;
         KeyDown += OnWindowKeyDown;
+        NoteBody.AddHandler(KeyDownEvent, OnNoteKeyDown, Avalonia.Interactivity.RoutingStrategies.Tunnel);
+        SizeChanged += (_, e) => _viewModel.IsCompact = e.NewSize.Width < 1320;
+        _viewModel.IsCompact = Width < 1320;
     }
 
     private async void OnWindowOpened(object? sender, EventArgs e)
@@ -92,20 +95,74 @@ public sealed partial class MainWindow : Window
 
         var isPrimaryModifier = e.KeyModifiers.HasFlag(KeyModifiers.Control)
                                 || e.KeyModifiers.HasFlag(KeyModifiers.Meta);
+        if (e.Key == Key.Escape && !isPrimaryModifier)
+        {
+            if (_viewModel.IsWritingNote)
+            {
+                _viewModel.IsWritingNote = false;
+            }
+            else if (_viewModel.IsAgentSelected)
+            {
+                _viewModel.IsAgentSelected = false;
+            }
+            else
+            {
+                _viewModel.ShowLibrary();
+            }
+
+            e.Handled = true;
+            return;
+        }
+
         if (!isPrimaryModifier)
         {
             return;
         }
 
+        if (_viewModel.IsWritingNote)
+        {
+            if (e.Key == Key.S && _viewModel.SaveNewNoteCommand.CanExecute(null))
+            {
+                _viewModel.SaveNewNoteCommand.Execute(null);
+                e.Handled = true;
+            }
+            return;
+        }
+
         switch (e.Key)
         {
+            case Key.D1:
+                _viewModel.ToggleLibraryCommand.Execute(null);
+                e.Handled = true;
+                break;
+
+            case Key.D2:
+                _viewModel.ToggleAgentCommand.Execute(null);
+                e.Handled = true;
+                break;
+
+            case Key.S when _viewModel.HasSelectedTask:
+                if (_viewModel.SaveSelectedTaskCommand.CanExecute(null))
+                {
+                    _viewModel.SaveSelectedTaskCommand.Execute(null);
+                }
+                e.Handled = true;
+                break;
+
+            case Key.N when e.KeyModifiers.HasFlag(KeyModifiers.Shift):
+                ComposeNote();
+                e.Handled = true;
+                break;
+
             case Key.N:
+                _viewModel.ShowLibrary();
                 QuickAddTextBox.Focus();
                 QuickAddTextBox.SelectAll();
                 e.Handled = true;
                 break;
 
             case Key.F:
+                _viewModel.ShowLibrary();
                 SearchTextBox.Focus();
                 SearchTextBox.SelectAll();
                 e.Handled = true;
@@ -121,6 +178,52 @@ public sealed partial class MainWindow : Window
                 }
 
                 break;
+        }
+    }
+
+    private void OnComposeClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        ComposeNote();
+    }
+
+    private void OnNoteKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && e.KeyModifiers.HasFlag(KeyModifiers.Shift)
+            && (e.KeyModifiers.HasFlag(KeyModifiers.Control) || e.KeyModifiers.HasFlag(KeyModifiers.Meta)))
+        {
+            ExtractChecklist();
+            e.Handled = true;
+        }
+    }
+
+    private void ComposeNote()
+    {
+        _viewModel.IsWritingNote = true;
+        NewNoteEditor.Focus();
+    }
+
+    private void OnReturnClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+        => _viewModel.IsWritingNote = false;
+
+    private void OnExtractClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+        => ExtractChecklist();
+
+    private void ExtractChecklist()
+    {
+        var selected = NoteBody.SelectedText;
+        if (_viewModel.ExtractChecklistCommand.CanExecute(selected))
+        {
+            AgentScroll.ScrollToHome();
+            _viewModel.ExtractChecklistCommand.Execute(selected);
+        }
+    }
+
+    private void OnAddClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        QuickAddTextBox.Focus();
+        if (_viewModel.QuickAddTaskCommand.CanExecute(null))
+        {
+            _viewModel.QuickAddTaskCommand.Execute(null);
         }
     }
 

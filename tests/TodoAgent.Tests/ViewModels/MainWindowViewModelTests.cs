@@ -49,6 +49,186 @@ public sealed class MainWindowViewModelTests
     }
 
     [Fact]
+    public async Task TagShortcuts_ShouldUseExactTagsAndToggleOff()
+    {
+        using var harness = await TestHarness.CreateAsync();
+        var vm = harness.ViewModel;
+        Assert.Contains("work", vm.VisibleTags);
+
+        await vm.FilterByTagCommand.ExecuteAsync("work");
+        Assert.Equal("#work", vm.SearchText);
+        Assert.Contains("work", Assert.Single(vm.Tasks).Tags);
+        Assert.DoesNotContain("release", vm.VisibleTags);
+
+        await vm.FilterByTagCommand.ExecuteAsync("work");
+        Assert.Empty(vm.SearchText);
+        Assert.Equal(vm.InboxCount, vm.Tasks.Count);
+
+        await vm.FilterByTagCommand.ExecuteAsync("wor");
+        Assert.Empty(vm.Tasks);
+        Assert.False(vm.HasVisibleTags);
+    }
+
+    [Fact]
+    public async Task QuickAdd_ShouldShowNewTaskEvenFromFilteredAssistantView()
+    {
+        using var harness = await TestHarness.CreateAsync();
+        var vm = harness.ViewModel;
+        await vm.FilterByTagCommand.ExecuteAsync("release");
+        vm.IsAgentSelected = true;
+        vm.QuickAddTitle = "新的记录";
+        await vm.QuickAddTaskCommand.ExecuteAsync(null);
+
+        Assert.Empty(vm.SearchText);
+        Assert.False(vm.IsAgentSelected);
+        Assert.Equal("新的记录", vm.SelectedTask?.Title);
+    }
+
+    [Fact]
+    public async Task ChecklistChanges_ShouldPreserveDraftWithoutSavingIt()
+    {
+        using var harness = await TestHarness.CreateAsync();
+        var vm = harness.ViewModel;
+        await vm.SelectViewCommand.ExecuteAsync(TodoViewFilter.Today);
+        var original = Assert.Single(vm.Tasks);
+        vm.EditTitle = "待保存的标题";
+        vm.EditNotes = "第一段\n第二段";
+        vm.EditTagsText = "draft, test";
+        vm.EditDueDateText = "2026-12-18";
+        vm.EditPriorityIndex = (int)TodoPriority.Low;
+        vm.EditStatusIndex = (int)TodoStatus.InProgress;
+
+        vm.NewSubTaskTitle = "新增步骤";
+        await vm.AddSubTaskCommand.ExecuteAsync(null);
+        Assert.Empty(vm.NewSubTaskTitle);
+        vm.NewSubTaskTitle = "尚未添加";
+        await vm.ToggleSubTaskCommand.ExecuteAsync(vm.EditSubTasks.Last());
+        Assert.True(vm.EditSubTasks.Last().IsCompleted);
+        await vm.RemoveSubTaskCommand.ExecuteAsync(vm.EditSubTasks.Last());
+
+        Assert.Equal(original.SubTaskTotal, vm.EditSubTasks.Count);
+        Assert.Equal("尚未添加", vm.NewSubTaskTitle);
+        Assert.Equal("待保存的标题", vm.EditTitle);
+        Assert.Equal("第一段\n第二段", vm.EditNotes);
+        Assert.Equal("draft, test", vm.EditTagsText);
+        Assert.Equal("2026-12-18", vm.EditDueDateText);
+        Assert.Equal((int)TodoPriority.Low, vm.EditPriorityIndex);
+        Assert.Equal((int)TodoStatus.InProgress, vm.EditStatusIndex);
+        var persisted = await harness.Repository.GetByIdAsync(original.Id);
+        Assert.Equal(original.Notes, persisted?.Notes);
+        Assert.Equal(original.Title, persisted?.Title);
+    }
+
+    [Fact]
+    public async Task NoteText_ShouldSurviveSwitchUntilExplicitSave()
+    {
+        using var harness = await TestHarness.CreateAsync();
+        var vm = harness.ViewModel;
+        var original = vm.Tasks[0];
+        vm.EditNotes = "未保存的正文";
+        vm.EditTitle = "草稿标题";
+        vm.SelectedTask = vm.Tasks[1];
+        Assert.False(vm.HasUnsavedText);
+        vm.SelectedTask = original;
+        Assert.True(vm.HasUnsavedText);
+        Assert.Equal("未保存的正文", vm.EditNotes);
+        Assert.Equal(original.Notes, (await harness.Repository.GetByIdAsync(original.Id))!.Notes);
+        await vm.SaveSelectedTaskCommand.ExecuteAsync(null);
+        Assert.False(vm.HasUnsavedText);
+        Assert.Equal("未保存的正文", (await harness.Repository.GetByIdAsync(original.Id))!.Notes);
+    }
+
+    [Fact]
+    public async Task NoteEditor_ShouldSaveOnlyOnRequestAndDeriveOptionalTitle()
+    {
+        using var harness = await TestHarness.CreateAsync();
+        var vm = harness.ViewModel;
+        var before = vm.InboxCount;
+        vm.IsWritingNote = true;
+        await vm.SaveNewNoteCommand.ExecuteAsync(null);
+        Assert.NotNull(vm.NewNoteError);
+        Assert.Equal(before, vm.InboxCount);
+
+        await vm.SelectViewCommand.ExecuteAsync(TodoViewFilter.Today);
+        vm.NewNoteBody = "  会议纪要\n\n核对排期\n通知同事";
+        await vm.SaveNewNoteCommand.ExecuteAsync(null);
+        Assert.False(vm.IsWritingNote);
+        Assert.Equal("会议纪要", vm.EditTitle);
+        Assert.Contains("通知同事", vm.EditNotes, StringComparison.Ordinal);
+        Assert.True(vm.SelectedTask?.IsDueToday);
+        Assert.Equal(before + 1, vm.InboxCount);
+        Assert.Empty(vm.NewNoteBody);
+    }
+
+    [Fact]
+    public async Task ExtractChecklist_ShouldDeduplicateReviewApplyAndUndoWithoutChangingNotes()
+    {
+        using var harness = await TestHarness.CreateAsync();
+        var vm = harness.ViewModel;
+        vm.NewNoteTitle = "周会";
+        vm.NewNoteBody = "本周安排：\n- [x] 预订会议室\n- [ ] 确认时间\n1. 准备材料\n确认时间\n✓ 记录结论";
+        await vm.SaveNewNoteCommand.ExecuteAsync(null);
+        var note = Assert.Single(vm.Tasks, task => task.Title == "周会");
+        await vm.ExtractChecklistCommand.ExecuteAsync(null);
+        Assert.True(vm.IsAgentSelected);
+        Assert.True(vm.HasPendingPlan);
+        Assert.Equal(new[] { "确认时间", "准备材料" }, vm.ProposedActions.Select(a => a.HeaderTitle));
+        Assert.Empty((await harness.Repository.GetByIdAsync(note.Id))!.SubTasks);
+
+        vm.ProposedActions[1].IsSelected = false;
+        await vm.ApplySelectedProposalsCommand.ExecuteAsync(null);
+        var saved = await harness.Repository.GetByIdAsync(note.Id);
+        Assert.Equal(note.Notes, saved!.Notes);
+        Assert.Equal("确认时间", Assert.Single(saved.SubTasks).Title);
+        await vm.ExtractChecklistCommand.ExecuteAsync(null);
+        Assert.Equal("准备材料", Assert.Single(vm.ProposedActions).HeaderTitle);
+        vm.DismissProposalCommand.Execute(null);
+        vm.EditNotes += "\n未保存的补充";
+        await vm.UndoLatestCommand.ExecuteAsync(null);
+        Assert.Empty(vm.EditSubTasks);
+        Assert.EndsWith("未保存的补充", vm.EditNotes, StringComparison.Ordinal);
+        Assert.Equal(note.Notes, (await harness.Repository.GetByIdAsync(note.Id))!.Notes);
+    }
+
+    [Fact]
+    public async Task ExtractChecklist_ShouldRejectChangedSelectionAndChangedSource()
+    {
+        using var harness = await TestHarness.CreateAsync();
+        var vm = harness.ViewModel;
+        var original = vm.Tasks[0];
+        vm.EditNotes = "原文\n只提取这一行";
+        await vm.ExtractChecklistCommand.ExecuteAsync("只提取这一行");
+        Assert.Equal("只提取这一行", Assert.Single(vm.ProposedActions).HeaderTitle);
+        vm.EditNotes = "修改后的便签";
+        await vm.ApplySelectedProposalsCommand.ExecuteAsync(null);
+        Assert.NotNull(vm.AgentErrorMessage);
+        Assert.True(vm.HasPendingPlan);
+        vm.SelectedTask = vm.Tasks[1];
+        await vm.ApplySelectedProposalsCommand.ExecuteAsync(null);
+        Assert.True(vm.HasPendingPlan);
+        Assert.Equal(original.SubTaskTotal, (await harness.Repository.GetByIdAsync(original.Id))!.SubTasks.Count);
+    }
+
+    [Fact]
+    public async Task CompactLayout_ShouldKeepEditorVisibleAndRestorePreviousLibraryState()
+    {
+        using var harness = await TestHarness.CreateAsync();
+        var vm = harness.ViewModel;
+        vm.IsCompact = true;
+        vm.ToggleAgentCommand.Execute(null);
+        Assert.False(vm.IsLibraryVisible);
+        vm.IsCompact = false;
+        Assert.True(vm.IsLibraryVisible);
+        vm.IsCompact = true;
+        vm.ToggleAgentCommand.Execute(null);
+        Assert.True(vm.IsLibraryVisible);
+        vm.ToggleLibraryCommand.Execute(null);
+        vm.ToggleAgentCommand.Execute(null);
+        vm.ToggleAgentCommand.Execute(null);
+        Assert.False(vm.IsLibraryVisible);
+    }
+
+    [Fact]
     public async Task DeleteAndUndo_ShouldShowToastAndRestoreDeletedTask()
     {
         using var harness = await TestHarness.CreateAsync();

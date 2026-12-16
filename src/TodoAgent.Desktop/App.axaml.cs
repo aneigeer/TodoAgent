@@ -66,6 +66,7 @@ public sealed partial class App : Application
                 _logger);
 
             _mainViewModel.ThemeChanged += (_, preference) => ApplyTheme(preference);
+            ActualThemeVariantChanged += (_, _) => SyncThemeToggle();
 
             desktop.MainWindow = new MainWindow(_mainViewModel);
             desktop.Exit += (_, _) => DisposeServices();
@@ -82,6 +83,15 @@ public sealed partial class App : Application
             AppThemePreference.Dark => ThemeVariant.Dark,
             _ => ThemeVariant.Default,
         };
+        SyncThemeToggle();
+    }
+
+    private void SyncThemeToggle()
+    {
+        if (_mainViewModel is not null)
+        {
+            _mainViewModel.IsDarkTheme = ActualThemeVariant == ThemeVariant.Dark;
+        }
     }
 
     private void DisposeServices()
