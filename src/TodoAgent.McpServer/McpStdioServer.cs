@@ -10,21 +10,32 @@ namespace TodoAgent.McpServer;
 /// Headless Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
 /// Exposes TodoAgent's compile-time read-only tools (including Hybrid RRF Search) and
 /// deterministic <see cref="ActionPlanValidator"/> guardrail to external IDE / AI Agent clients.
+/// Validates JSON-RPC 2.0 framing, applies per-request timeouts, and catches runtime faults
+/// into structured -32603 responses without crashing the stdio host.
 /// </summary>
 public sealed class McpStdioServer
 {
     public const string ProtocolVersion = "2024-11-05";
+    private static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly TodoReadTools _readTools;
     private readonly ActionPlanValidator _validator;
+    private readonly TextWriter _errorLog;
+    private readonly TimeSpan _requestTimeout;
 
-    public McpStdioServer(TodoReadTools readTools, ActionPlanValidator validator)
+    public McpStdioServer(
+        TodoReadTools readTools,
+        ActionPlanValidator validator,
+        TextWriter? errorLog = null,
+        TimeSpan? requestTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(readTools);
         ArgumentNullException.ThrowIfNull(validator);
         _readTools = readTools;
         _validator = validator;
+        _errorLog = errorLog ?? TextWriter.Null;
+        _requestTimeout = requestTimeout is { } t && t > TimeSpan.Zero ? t : DefaultRequestTimeout;
     }
 
     public async Task RunAsync(TextReader input, TextWriter output, CancellationToken cancellationToken = default)
@@ -34,7 +45,16 @@ public sealed class McpStdioServer
 
         while (!cancellationToken.IsCancellationRequested)
         {
-            var line = await input.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            string? line;
+            try
+            {
+                line = await input.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+
             if (line is null)
             {
                 break;
@@ -71,6 +91,13 @@ public sealed class McpStdioServer
                 idNode = JsonNode.Parse(idEl.GetRawText());
             }
 
+            if (!root.TryGetProperty("jsonrpc", out var rpcEl)
+                || rpcEl.ValueKind != JsonValueKind.String
+                || !string.Equals(rpcEl.GetString(), "2.0", StringComparison.Ordinal))
+            {
+                return BuildError(idNode, -32600, "Invalid Request: 'jsonrpc' must be '2.0'.");
+            }
+
             if (!root.TryGetProperty("method", out var methodEl) || methodEl.ValueKind != JsonValueKind.String)
             {
                 return BuildError(idNode, -32600, "Invalid Request: missing 'method'.");
@@ -78,6 +105,9 @@ public sealed class McpStdioServer
 
             var method = methodEl.GetString() ?? string.Empty;
             var hasParams = root.TryGetProperty("params", out var paramsEl) && paramsEl.ValueKind == JsonValueKind.Object;
+
+            using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            requestCts.CancelAfter(_requestTimeout);
 
             return method switch
             {
@@ -91,14 +121,18 @@ public sealed class McpStdioServer
                     ["serverInfo"] = new JsonObject
                     {
                         ["name"] = "todoagent-mcp",
-                        ["version"] = "2.0.0",
+                        ["version"] = "2.1.0",
                     },
                 }),
                 "notifications/initialized" => null,
-                "ping" => BuildResult(idNode, new JsonObject()),
+                "ping" => BuildResult(idNode, new JsonObject
+                {
+                    ["status"] = "ok",
+                    ["protocolVersion"] = ProtocolVersion,
+                }),
                 "tools/list" => BuildToolsList(idNode),
                 "tools/call" => hasParams
-                    ? await HandleToolCallAsync(idNode, paramsEl, cancellationToken).ConfigureAwait(false)
+                    ? await HandleToolCallAsync(idNode, paramsEl, requestCts.Token).ConfigureAwait(false)
                     : BuildError(idNode, -32602, "Invalid params for tools/call."),
                 _ => idNode is null ? null : BuildError(idNode, -32601, $"Method not found: {method}"),
             };
@@ -106,6 +140,20 @@ public sealed class McpStdioServer
         catch (JsonException ex)
         {
             return BuildError(idNode, -32700, $"Parse error: {ex.Message}");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            LogError("MCP request timed out after " + _requestTimeout.TotalSeconds + "s.");
+            return BuildError(idNode, -32603, $"Internal error: request timed out after {_requestTimeout.TotalSeconds:F0}s.");
+        }
+        catch (Exception ex)
+        {
+            LogError($"Unhandled MCP exception ({ex.GetType().Name}): {ex.Message}");
+            return BuildError(idNode, -32603, $"Internal error: {ex.Message}");
         }
     }
 
@@ -183,6 +231,19 @@ public sealed class McpStdioServer
             .ConfigureAwait(false);
 
         return BuildToolContentResult(idNode, result.JsonPayload, isError: !result.Succeeded);
+    }
+
+    private void LogError(string message)
+    {
+        try
+        {
+            _errorLog.WriteLine($"[{DateTimeOffset.UtcNow:O}] [todoagent-mcp] {message}");
+            _errorLog.Flush();
+        }
+        catch
+        {
+            // Never let stderr logging break request handling.
+        }
     }
 
     private static string BuildToolContentResult(JsonNode? idNode, string text, bool isError) =>

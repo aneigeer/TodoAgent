@@ -72,7 +72,7 @@ jobs:
               print(f"Coverage {line_rate:.2%} is below minimum 60% gate", file=sys.stderr)
               sys.exit(1)
 
-      - name: Run Python Hybrid Search & Agent Golden Dataset Evals
+      - name: Run Real C# Hybrid Search & Agent Golden Dataset Evals
         run: |
           python evals/eval_search.py
-          python evals/eval_agent.py --model gpt-4o-mini
+          python evals/eval_agent.py

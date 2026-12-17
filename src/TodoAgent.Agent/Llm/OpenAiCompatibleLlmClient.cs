@@ -8,9 +8,10 @@ namespace TodoAgent.Agent.Llm;
 
 /// <summary>
 /// Production-hardened OpenAI-compatible Chat Completions HTTP client supporting OpenAI, DeepSeek, Qwen, and Ollama.
-/// Supports jittered exponential backoff retries on 429/408/5xx and transient network I/O errors,
-/// safe TryGetProperty JSON parsing, finish_reason checks, optional json_object response_format with 400 fallback,
-/// and Server-Sent Events (SSE) streaming when <see cref="LlmCompletionRequest.OnStreamChunk"/> is provided.
+/// Supports jittered exponential backoff retries on 429/408/5xx, single-attempt timeouts, and transient I/O errors;
+/// safe TryGetProperty JSON parsing; finish_reason checks; optional json_object response_format with 400 fallback;
+/// stream_options 400 fallback; DeepSeek reasoning_content round-tripping; and Server-Sent Events (SSE) streaming
+/// for both text responses and incremental tool_calls deltas.
 /// </summary>
 public sealed class OpenAiCompatibleLlmClient : ILlmClient
 {
@@ -50,12 +51,14 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
         var endpoint = BuildEndpoint(_options.BaseUrl);
         var maxRetries = Math.Clamp(_options.MaxTransientRetries, 0, 5);
         var useJsonResponseFormat = request.ResponseFormatJsonObject && request.Tools.Count == 0;
-        var useStreaming = request.OnStreamChunk is not null && request.Tools.Count == 0;
+        var useStreaming = request.OnStreamChunk is not null;
+        var useStreamOptions = useStreaming;
         var retriedWithoutResponseFormat = false;
+        var retriedWithoutStreamOptions = false;
 
         for (var attempt = 0; ; attempt++)
         {
-            var payload = BuildPayload(request, useJsonResponseFormat, useStreaming);
+            var payload = BuildPayload(request, useJsonResponseFormat, useStreaming, useStreamOptions);
             using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint)
             {
                 Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json"),
@@ -72,7 +75,7 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
             }
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(_options.TimeoutSeconds, 5, 180)));
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(_options.TimeoutSeconds, 1, 180)));
 
             HttpResponseMessage response;
             try
@@ -84,6 +87,13 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
+                if (attempt < maxRetries)
+                {
+                    var delay = ComputeRetryDelay(retryAfter: null, attempt);
+                    await _delayAsync(delay, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
                 throw new TimeoutException($"LLM request timed out after {_options.TimeoutSeconds}s.");
             }
             catch (Exception ex) when (attempt < maxRetries && IsTransientNetworkException(ex))
@@ -99,8 +109,17 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
                 {
                     if (useStreaming && IsEventStreamResponse(response))
                     {
-                        return await ParseSseStreamAsync(response, _options.Model, request.OnStreamChunk!, timeoutCts.Token, cancellationToken)
-                            .ConfigureAwait(false);
+                        try
+                        {
+                            return await ParseSseStreamAsync(response, _options.Model, request.OnStreamChunk!, timeoutCts.Token, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+                        catch (TimeoutException) when (attempt < maxRetries && !cancellationToken.IsCancellationRequested)
+                        {
+                            var delay = ComputeRetryDelay(retryAfter: null, attempt);
+                            await _delayAsync(delay, cancellationToken).ConfigureAwait(false);
+                            continue;
+                        }
                     }
 
                     string okBody;
@@ -110,6 +129,13 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
                     }
                     catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                     {
+                        if (attempt < maxRetries)
+                        {
+                            var delay = ComputeRetryDelay(retryAfter: null, attempt);
+                            await _delayAsync(delay, cancellationToken).ConfigureAwait(false);
+                            continue;
+                        }
+
                         throw new TimeoutException($"LLM response body timed out after {_options.TimeoutSeconds}s.");
                     }
 
@@ -129,7 +155,27 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
+                    if (attempt < maxRetries)
+                    {
+                        var delay = ComputeRetryDelay(retryAfter: null, attempt);
+                        await _delayAsync(delay, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+
                     throw new TimeoutException($"LLM error response timed out after {_options.TimeoutSeconds}s.");
+                }
+
+                // Gracefully downgrade if a third-party OpenAI-compatible gateway rejects stream_options.
+                if (useStreamOptions
+                    && !retriedWithoutStreamOptions
+                    && response.StatusCode == HttpStatusCode.BadRequest
+                    && (errorBody.Contains("stream_options", StringComparison.OrdinalIgnoreCase)
+                        || errorBody.Contains("include_usage", StringComparison.OrdinalIgnoreCase)))
+                {
+                    useStreamOptions = false;
+                    retriedWithoutStreamOptions = true;
+                    attempt--;
+                    continue;
                 }
 
                 // Gracefully downgrade if a third-party OpenAI-compatible gateway rejects response_format.
@@ -210,7 +256,11 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
         return new Uri(fullUrl, UriKind.Absolute);
     }
 
-    private JsonObject BuildPayload(LlmCompletionRequest request, bool useJsonResponseFormat, bool useStreaming)
+    private JsonObject BuildPayload(
+        LlmCompletionRequest request,
+        bool useJsonResponseFormat,
+        bool useStreaming,
+        bool useStreamOptions)
     {
         var messagesArray = new JsonArray();
         foreach (var message in request.Messages)
@@ -234,6 +284,11 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
             else if (message.Role == LlmRole.Assistant)
             {
                 node["content"] = null;
+            }
+
+            if (message.Role == LlmRole.Assistant && !string.IsNullOrEmpty(message.ReasoningContent))
+            {
+                node["reasoning_content"] = message.ReasoningContent;
             }
 
             if (message.ToolCalls is { Count: > 0 })
@@ -307,7 +362,10 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
         if (useStreaming)
         {
             root["stream"] = true;
-            root["stream_options"] = new JsonObject { ["include_usage"] = true };
+            if (useStreamOptions)
+            {
+                root["stream_options"] = new JsonObject { ["include_usage"] = true };
+            }
         }
 
         return root;
@@ -324,6 +382,8 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
         string? finishReason = null;
         LlmUsage? usage = null;
         var contentBuilder = new StringBuilder();
+        var reasoningBuilder = new StringBuilder();
+        var toolAccumulators = new SortedDictionary<int, StreamToolCallAccumulator>();
 
         try
         {
@@ -378,16 +438,69 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
                         finishReason = frEl.GetString();
                     }
 
-                    if (first.TryGetProperty("delta", out var deltaEl)
-                        && deltaEl.ValueKind == JsonValueKind.Object
-                        && deltaEl.TryGetProperty("content", out var chunkEl)
-                        && chunkEl.ValueKind == JsonValueKind.String)
+                    if (first.TryGetProperty("delta", out var deltaEl) && deltaEl.ValueKind == JsonValueKind.Object)
                     {
-                        var chunk = chunkEl.GetString();
-                        if (!string.IsNullOrEmpty(chunk))
+                        if (deltaEl.TryGetProperty("content", out var chunkEl) && chunkEl.ValueKind == JsonValueKind.String)
                         {
-                            contentBuilder.Append(chunk);
-                            onStreamChunk.Report(chunk);
+                            var chunk = chunkEl.GetString();
+                            if (!string.IsNullOrEmpty(chunk))
+                            {
+                                contentBuilder.Append(chunk);
+                                onStreamChunk.Report(chunk);
+                            }
+                        }
+
+                        if (deltaEl.TryGetProperty("reasoning_content", out var reasonEl) && reasonEl.ValueKind == JsonValueKind.String)
+                        {
+                            var rChunk = reasonEl.GetString();
+                            if (!string.IsNullOrEmpty(rChunk))
+                            {
+                                reasoningBuilder.Append(rChunk);
+                            }
+                        }
+
+                        if (deltaEl.TryGetProperty("tool_calls", out var tcArray) && tcArray.ValueKind == JsonValueKind.Array)
+                        {
+                            var fallbackIdx = 0;
+                            foreach (var tcDelta in tcArray.EnumerateArray())
+                            {
+                                if (tcDelta.ValueKind != JsonValueKind.Object)
+                                {
+                                    continue;
+                                }
+
+                                var index = tcDelta.TryGetProperty("index", out var idxEl) && idxEl.TryGetInt32(out var parsedIdx)
+                                    ? parsedIdx
+                                    : fallbackIdx++;
+
+                                if (!toolAccumulators.TryGetValue(index, out var acc))
+                                {
+                                    acc = new StreamToolCallAccumulator();
+                                    toolAccumulators[index] = acc;
+                                }
+
+                                if (tcDelta.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String)
+                                {
+                                    var idPart = idEl.GetString();
+                                    if (!string.IsNullOrEmpty(idPart))
+                                    {
+                                        acc.Id = idPart;
+                                    }
+                                }
+
+                                if (tcDelta.TryGetProperty("function", out var fnEl) && fnEl.ValueKind == JsonValueKind.Object)
+                                {
+                                    if (fnEl.TryGetProperty("name", out var nameEl) && nameEl.ValueKind == JsonValueKind.String)
+                                    {
+                                        acc.Name.Append(nameEl.GetString());
+                                    }
+
+                                    if (fnEl.TryGetProperty("arguments", out var argsEl) && argsEl.ValueKind == JsonValueKind.String)
+                                    {
+                                        acc.Arguments.Append(argsEl.GetString());
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -399,7 +512,23 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
         }
 
         ValidateFinishReason(finishReason);
-        return new LlmCompletionResponse(contentBuilder.ToString(), [], model, usage, finishReason);
+
+        var toolCalls = new List<LlmToolCall>(toolAccumulators.Count);
+        foreach (var (_, acc) in toolAccumulators)
+        {
+            var name = acc.Name.ToString();
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                continue;
+            }
+
+            var id = string.IsNullOrWhiteSpace(acc.Id) ? Guid.NewGuid().ToString("N") : acc.Id;
+            var args = acc.Arguments.Length == 0 ? "{}" : acc.Arguments.ToString();
+            toolCalls.Add(new LlmToolCall(id, name, args));
+        }
+
+        var reasoning = reasoningBuilder.Length > 0 ? reasoningBuilder.ToString() : null;
+        return new LlmCompletionResponse(contentBuilder.ToString(), toolCalls, model, usage, finishReason, reasoning);
     }
 
     private static LlmCompletionResponse ParseResponse(string body, string fallbackModel)
@@ -455,6 +584,12 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
             content = contentEl.GetString();
         }
 
+        string? reasoningContent = null;
+        if (messageEl.TryGetProperty("reasoning_content", out var reasoningEl) && reasoningEl.ValueKind == JsonValueKind.String)
+        {
+            reasoningContent = reasoningEl.GetString();
+        }
+
         var toolCalls = new List<LlmToolCall>();
         if (messageEl.TryGetProperty("tool_calls", out var toolCallsEl) && toolCallsEl.ValueKind == JsonValueKind.Array)
         {
@@ -487,7 +622,7 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
             }
         }
 
-        return new LlmCompletionResponse(content, toolCalls, model, usage, finishReason);
+        return new LlmCompletionResponse(content, toolCalls, model, usage, finishReason, reasoningContent);
     }
 
     private static void ValidateFinishReason(string? finishReason)
@@ -501,5 +636,12 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
         {
             throw new InvalidOperationException("LLM output was blocked by provider content filter (finish_reason=content_filter).");
         }
+    }
+
+    private sealed class StreamToolCallAccumulator
+    {
+        public string? Id { get; set; }
+        public StringBuilder Name { get; } = new();
+        public StringBuilder Arguments { get; } = new();
     }
 }

@@ -127,7 +127,7 @@ internal static class AgentLoopRunner
                     Tools: tools,
                     Temperature: config.Temperature,
                     ResponseFormatJsonObject: tools.Count == 0,
-                    OnStreamChunk: tools.Count == 0 ? config.OnStreamChunk : null);
+                    OnStreamChunk: config.OnStreamChunk);
 
                 using var llmActivity = AgentTelemetry.ActivitySource.StartActivity("agent.llm_call");
                 var llmSw = Stopwatch.StartNew();
@@ -178,7 +178,11 @@ internal static class AgentLoopRunner
                             : $"Requested {response.ToolCalls.Count} tool call(s), capped at {maxToolCallsPerRound}",
                         Succeeded: true));
 
-                    config.Messages.Add(new LlmMessage(LlmRole.Assistant, response.Content, response.ToolCalls));
+                    config.Messages.Add(new LlmMessage(
+                        LlmRole.Assistant,
+                        response.Content,
+                        response.ToolCalls,
+                        ReasoningContent: response.ReasoningContent));
 
                     // Execute all accepted read-only tools concurrently via Task.WhenAll.
                     var toolTasks = acceptedCalls.Select(async toolCall =>
@@ -374,22 +378,94 @@ internal static class AgentLoopRunner
 
     internal static int TrimContextWindowIfNeeded(List<LlmMessage> messages, int maxContextChars)
     {
-        var totalChars = messages.Sum(m => m.Content?.Length ?? 0);
-        if (totalChars <= maxContextChars || messages.Count <= 4)
+        var totalChars = messages.Sum(MeasureMessageChars);
+        if (totalChars <= maxContextChars || messages.Count <= 3)
         {
             return 0;
         }
 
-        // Preserve messages[0] (System), messages[1] (initial User), and the last 2 messages.
-        var removed = 0;
-        while (totalChars > maxContextChars && messages.Count > 4)
+        // Partition messages[2..] into protocol-atomic groups so Assistant(tool_calls) and its paired
+        // Tool(tool_call_id) responses are NEVER split apart (which causes HTTP 400 on OpenAI/DeepSeek/Qwen).
+        var groups = BuildAtomicGroups(messages, startIndex: 2);
+        if (groups.Count <= 1)
         {
-            totalChars -= messages[2].Content?.Length ?? 0;
-            messages.RemoveAt(2);
-            removed++;
+            return 0;
+        }
+
+        var removed = 0;
+        var groupIndex = 0;
+        // Always keep messages[0] (System), messages[1] (initial User), and the most recent atomic group.
+        while (totalChars > maxContextChars && groupIndex < groups.Count - 1)
+        {
+            var group = groups[groupIndex++];
+            totalChars -= group.CharCount;
+            removed += group.Length;
+        }
+
+        if (removed > 0)
+        {
+            messages.RemoveRange(2, removed);
         }
 
         return removed;
+    }
+
+    internal static int MeasureMessageChars(LlmMessage message)
+    {
+        var len = (message.Content?.Length ?? 0)
+            + (message.ToolCallId?.Length ?? 0)
+            + (message.ToolName?.Length ?? 0)
+            + (message.ReasoningContent?.Length ?? 0);
+
+        if (message.ToolCalls is { Count: > 0 })
+        {
+            foreach (var tc in message.ToolCalls)
+            {
+                len += (tc.Id?.Length ?? 0) + (tc.Name?.Length ?? 0) + (tc.ArgumentsJson?.Length ?? 0) + 16;
+            }
+        }
+
+        return len;
+    }
+
+    private static List<(int StartIndex, int Length, int CharCount)> BuildAtomicGroups(
+        List<LlmMessage> messages,
+        int startIndex)
+    {
+        var groups = new List<(int StartIndex, int Length, int CharCount)>();
+        var i = startIndex;
+        while (i < messages.Count)
+        {
+            var current = messages[i];
+            if (current.Role == LlmRole.Assistant && current.ToolCalls is { Count: > 0 })
+            {
+                var groupStart = i;
+                var chars = MeasureMessageChars(current);
+                i++;
+                while (i < messages.Count && messages[i].Role == LlmRole.Tool)
+                {
+                    chars += MeasureMessageChars(messages[i]);
+                    i++;
+                }
+
+                groups.Add((groupStart, i - groupStart, chars));
+            }
+            else if (current.Role == LlmRole.Assistant
+                     && i + 1 < messages.Count
+                     && messages[i + 1].Role == LlmRole.User)
+            {
+                var chars = MeasureMessageChars(current) + MeasureMessageChars(messages[i + 1]);
+                groups.Add((i, 2, chars));
+                i += 2;
+            }
+            else
+            {
+                groups.Add((i, 1, MeasureMessageChars(current)));
+                i++;
+            }
+        }
+
+        return groups;
     }
 
     private static string BuildDefaultRepairPrompt(IReadOnlyList<string> errors) =>
@@ -399,7 +475,7 @@ internal static class AgentLoopRunner
 
     private static int EstimateMessageTokens(List<LlmMessage> messages)
     {
-        var chars = messages.Sum(m => m.Content?.Length ?? 0);
+        var chars = messages.Sum(MeasureMessageChars);
         return Math.Max(1, (int)Math.Ceiling(chars / 3.5));
     }
 

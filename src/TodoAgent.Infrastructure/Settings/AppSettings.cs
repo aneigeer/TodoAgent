@@ -49,6 +49,10 @@ public sealed record LlmProviderSettings
 
     public string ApiKey { get; init; } = string.Empty;
 
+    public string EmbeddingBaseUrl { get; init; } = string.Empty;
+
+    public string EmbeddingModel { get; init; } = string.Empty;
+
     public int TimeoutSeconds { get; init; } = 45;
 }
 

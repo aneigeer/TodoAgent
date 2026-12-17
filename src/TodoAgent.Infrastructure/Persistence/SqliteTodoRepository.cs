@@ -14,7 +14,7 @@ namespace TodoAgent.Infrastructure.Persistence;
 /// delegating to focused domain stores (<see cref="SqliteTodoTaskStore"/>, <see cref="SqliteTeamMemberStore"/>,
 /// and <see cref="SqlitePlanTransactionStore"/>).
 /// </summary>
-public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStore, IUndoHistoryStore, IDisposable
+public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStore, IUndoHistoryStore, IAgentRunStore, IDisposable
 {
     private readonly SqliteConnectionContext _context;
     private readonly SqliteTodoTaskStore _tasks;
@@ -89,6 +89,12 @@ public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStor
         Guid assigneeId,
         CancellationToken cancellationToken = default) =>
         _tasks.ListTasksByAssigneeAsync(assigneeId, cancellationToken);
+
+    internal Task<IReadOnlyList<TodoItem>> ListSearchCandidatesAsync(
+        bool includeArchived,
+        int maxCount = 500,
+        CancellationToken cancellationToken = default) =>
+        _tasks.ListSearchCandidatesAsync(includeArchived, maxCount, cancellationToken);
 
     public Task<WorkloadSummary> GetWorkloadSummaryAsync(
         DateOnly today,

@@ -1,12 +1,31 @@
-# TodoAgent RAG & Agent Evaluation Suite (Python)
+# TodoAgent Evaluation Suite (`evals/`)
 
-Zero-dependency Python 3.10+ regression benchmarks integrated into CI:
+All evaluations invoke the **real compiled C# production code** via `TodoAgent.McpServer` (`--eval-search` / `--eval-agent`) against an isolated SQLite database seeded from `golden_dataset.json` (36 tasks, 24 search queries, 8 validator guardrail cases, 3 end-to-end agent scenarios).
 
+There are **zero Python reimplementations** of search or validation logic and **zero hardcoded latency or token numbers**.
+
+## Run Locally
+
+Build first:
 ```bash
-python evals/eval_search.py
-python evals/eval_agent.py --model gpt-4o-mini
+dotnet build TodoAgent.sln --configuration Release -warnaserror
 ```
 
-- **`golden_dataset.json`**: 16 bilingual CN/EN tasks, 12 annotated retrieval queries (including 2-char Chinese short queries and special characters like `C++`), and 6 agent guardrail cases.
-- **`eval_search.py`**: Compares **Lexical FTS5 BM25**, **Vector Cosine (256d)**, and **Hybrid RRF + Rerank** on `Hit@1`, `Hit@3`, `Hit@5`, `Recall@5`, `MRR`, and `p50`/`p95` latency, failing CI if Hybrid RRF drops below thresholds.
-- **`eval_agent.py`**: Evaluates ActionPlan schema & guardrail accuracy, hallucination detection, `p50`/`p95` latency, and USD/token cost accounting.
+### 1. Real C# Hybrid Search Benchmark (BM25 vs Vector vs Hybrid RRF)
+```bash
+python evals/eval_search.py
+```
+Optional — evaluate with a real OpenAI-compatible embedding model:
+```bash
+TODOAGENT_EMBEDDING_MODEL=text-embedding-3-small TODOAGENT_API_KEY=sk-... python evals/eval_search.py
+```
+
+### 2. Real C# Guardrail + End-to-End Agent Eval (Offline CI Mode)
+```bash
+python evals/eval_agent.py
+```
+
+### 3. Real C# End-to-End Agent Eval against Live LLM (e.g. DeepSeek)
+```bash
+TODOAGENT_API_KEY=sk-... python evals/eval_agent.py --live --base-url https://api.deepseek.com/v1 --model deepseek-flash
+```

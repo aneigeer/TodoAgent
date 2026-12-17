@@ -10,7 +10,7 @@ namespace TodoAgent.Infrastructure.Persistence;
 /// </summary>
 internal sealed class SqliteConnectionContext : IDisposable
 {
-    public const int CurrentSchemaVersion = 3;
+    public const int CurrentSchemaVersion = 4;
 
     private readonly string _connectionString;
     private readonly bool _isInMemory;
@@ -62,6 +62,13 @@ internal sealed class SqliteConnectionContext : IDisposable
             {
                 await ApplyMigrationV3Async(connection, cancellationToken).ConfigureAwait(false);
                 await SetUserVersionAsync(connection, 3, cancellationToken).ConfigureAwait(false);
+                currentVersion = 3;
+            }
+
+            if (currentVersion < 4)
+            {
+                await ApplyMigrationV4Async(connection, cancellationToken).ConfigureAwait(false);
+                await SetUserVersionAsync(connection, 4, cancellationToken).ConfigureAwait(false);
             }
         }, cancellationToken).ConfigureAwait(false);
 
@@ -309,6 +316,49 @@ internal sealed class SqliteConnectionContext : IDisposable
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = v3Sql;
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task ApplyMigrationV4Async(SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        // Upgrade todo_embeddings to composite primary key (task_id, model) so multiple embedding models coexist cleanly.
+        await using var transaction = BeginImmediateTransaction(connection);
+        try
+        {
+            const string v4Sql = """
+                CREATE TABLE IF NOT EXISTS todo_embeddings_v4 (
+                    task_id TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    dimensions INTEGER NOT NULL,
+                    vector_blob BLOB NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (task_id, model),
+                    FOREIGN KEY (task_id) REFERENCES todo_items(id) ON DELETE CASCADE
+                );
+
+                INSERT OR REPLACE INTO todo_embeddings_v4 (task_id, model, content_hash, dimensions, vector_blob, updated_at)
+                SELECT task_id, model, content_hash, dimensions, vector_blob, updated_at
+                FROM todo_embeddings;
+
+                DROP TABLE todo_embeddings;
+                ALTER TABLE todo_embeddings_v4 RENAME TO todo_embeddings;
+
+                CREATE INDEX IF NOT EXISTS idx_todo_embeddings_model
+                    ON todo_embeddings (model);
+                """;
+
+            await using var cmd = connection.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.CommandText = v4Sql;
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
     }
 
     private static async Task EnsureColumnExistsAsync(

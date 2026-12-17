@@ -13,6 +13,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\TodoAgent.Domain\TodoAgent.Domain.csproj" />
+    <InternalsVisibleTo Include="TodoAgent.Tests" />
   </ItemGroup>
 
   <ItemGroup>

@@ -25,6 +25,8 @@ public interface IUndoService
 
     Task<UndoBatch?> RedoLatestAsync(CancellationToken cancellationToken = default);
 
+    Task LoadPersistedHistoryAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
     void Clear();
 }
 

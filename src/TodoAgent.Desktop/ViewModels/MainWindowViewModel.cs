@@ -34,6 +34,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     public const string SamplePromptTeamDelegation = "本周完成 TodoAgent 正式发布：包括 Avalonia 前端深浅色走查、SQLite FTS5 性能压测与 AI Agent 回归测试";
 
     private readonly ITodoRepository _repository;
+    private readonly IAgentRunStore? _agentRunStore;
     private readonly IUndoService _undoService;
     private readonly AppSettingsStore _settingsStore;
     private readonly IAgentRunnerFactory _agentRunnerFactory;
@@ -99,7 +100,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         LanTeamSyncHost? syncHost = null,
         LanTeamSyncClient? syncClient = null,
         Action<Action>? uiDispatcher = null,
-        IMessenger? messenger = null)
+        IMessenger? messenger = null,
+        IAgentRunStore? agentRunStore = null)
     {
         ArgumentNullException.ThrowIfNull(repository);
         ArgumentNullException.ThrowIfNull(undoService);
@@ -107,6 +109,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         ArgumentNullException.ThrowIfNull(agentRunnerFactory);
 
         _repository = repository;
+        _agentRunStore = agentRunStore ?? repository as IAgentRunStore;
         _undoService = undoService;
         _settingsStore = settingsStore;
         _agentRunnerFactory = agentRunnerFactory;
@@ -172,14 +175,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         SyncSettingsToUi(_currentSettings);
 
         await _repository.InitializeAsync(cancellationToken).ConfigureAwait(true);
-        if (_undoService is UndoService concreteUndo)
-        {
-            await concreteUndo.LoadPersistedHistoryAsync(cancellationToken).ConfigureAwait(true);
-        }
+        await _undoService.LoadPersistedHistoryAsync(cancellationToken).ConfigureAwait(true);
 
-        if (_repository is SqliteTodoRepository sqliteRepo)
+        if (_agentRunStore is not null)
         {
-            await RestorePersistedPendingPlanAsync(sqliteRepo, cancellationToken).ConfigureAwait(true);
+            await RestorePersistedPendingPlanAsync(_agentRunStore, cancellationToken).ConfigureAwait(true);
         }
         if (seedIfEmpty)
         {
@@ -1239,7 +1239,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     private async Task PersistPendingPlanAsync(AgentActionPlan plan, AgentTrace trace)
     {
-        if (_repository is not SqliteTodoRepository sqliteRepo)
+        if (_agentRunStore is null)
         {
             return;
         }
@@ -1247,7 +1247,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         try
         {
             var opts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
-            await sqliteRepo.SavePendingAgentRunAsync(
+            await _agentRunStore.SavePendingAgentRunAsync(
                 plan.PlanId,
                 JsonSerializer.Serialize(plan, opts),
                 JsonSerializer.Serialize(trace, opts),
@@ -1261,14 +1261,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     private async Task ClearPersistedPendingPlanAsync()
     {
-        if (_repository is not SqliteTodoRepository sqliteRepo)
+        if (_agentRunStore is null)
         {
             return;
         }
 
         try
         {
-            await sqliteRepo.ClearPendingAgentRunsAsync().ConfigureAwait(true);
+            await _agentRunStore.ClearPendingAgentRunsAsync().ConfigureAwait(true);
         }
         catch (Exception ex)
         {
@@ -1276,11 +1276,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task RestorePersistedPendingPlanAsync(SqliteTodoRepository sqliteRepo, CancellationToken cancellationToken)
+    private async Task RestorePersistedPendingPlanAsync(IAgentRunStore runStore, CancellationToken cancellationToken)
     {
         try
         {
-            var persisted = await sqliteRepo.LoadLatestPendingAgentRunAsync(cancellationToken).ConfigureAwait(true);
+            var persisted = await runStore.LoadLatestPendingAgentRunAsync(cancellationToken).ConfigureAwait(true);
             if (persisted is null)
             {
                 return;

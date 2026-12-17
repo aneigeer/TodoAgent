@@ -3,7 +3,8 @@ using TodoAgent.Domain.Models;
 namespace TodoAgent.Domain.Search;
 
 /// <summary>
-/// Produces dense L2-normalized text embeddings for semantic vector retrieval.
+/// Produces L2-normalized dense text vectors (either via a remote neural embedding API
+/// or via the offline char/word n-gram feature-hashing fallback).
 /// </summary>
 public interface IEmbeddingProvider
 {
@@ -12,6 +13,27 @@ public interface IEmbeddingProvider
     int Dimensions { get; }
 
     Task<float[]> EmbedAsync(string text, CancellationToken cancellationToken = default);
+
+    async Task<IReadOnlyList<float[]>> EmbedBatchAsync(
+        IReadOnlyList<string> texts,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(texts);
+        var results = new float[texts.Count][];
+        for (var i = 0; i < texts.Count; i++)
+        {
+            results[i] = await EmbedAsync(texts[i], cancellationToken).ConfigureAwait(false);
+        }
+
+        return results;
+    }
+}
+
+public enum HybridSearchMode
+{
+    Hybrid = 0,
+    LexicalOnly = 1,
+    VectorOnly = 2,
 }
 
 public sealed record HybridSearchHit(
@@ -31,4 +53,12 @@ public interface IHybridSearchService
         int limit = 10,
         bool includeArchived = false,
         CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<HybridSearchHit>> SearchAsync(
+        string query,
+        HybridSearchMode mode,
+        int limit = 10,
+        bool includeArchived = false,
+        CancellationToken cancellationToken = default) =>
+        SearchHybridAsync(query, limit, includeArchived, cancellationToken);
 }

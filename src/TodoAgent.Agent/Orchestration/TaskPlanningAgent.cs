@@ -84,7 +84,8 @@ public sealed class TaskPlanningAgent
 
     public Task<AgentRunResult> PlanAsync(
         string userPrompt,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IProgress<string>? onStreamChunk = null)
     {
         if (string.IsNullOrWhiteSpace(userPrompt))
         {
@@ -116,7 +117,8 @@ public sealed class TaskPlanningAgent
                 Options: _options,
                 Messages: messages,
                 Temperature: 0.2,
-                ReadTools: _readTools),
+                ReadTools: _readTools,
+                OnStreamChunk: onStreamChunk),
             cancellationToken);
     }
 

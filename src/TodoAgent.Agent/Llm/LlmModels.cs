@@ -18,7 +18,8 @@ public sealed record LlmMessage(
     string? Content,
     IReadOnlyList<LlmToolCall>? ToolCalls = null,
     string? ToolCallId = null,
-    string? ToolName = null);
+    string? ToolName = null,
+    string? ReasoningContent = null);
 
 public sealed record LlmToolDefinition(
     string Name,
@@ -42,7 +43,8 @@ public sealed record LlmCompletionResponse(
     IReadOnlyList<LlmToolCall> ToolCalls,
     string ModelName,
     LlmUsage? Usage = null,
-    string? FinishReason = null)
+    string? FinishReason = null,
+    string? ReasoningContent = null)
 {
     public bool HasToolCalls => ToolCalls.Count > 0;
 }

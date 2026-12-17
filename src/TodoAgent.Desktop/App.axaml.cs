@@ -7,6 +7,7 @@ using CommunityToolkit.Mvvm.Messaging;
 using Microsoft.Extensions.DependencyInjection;
 using Serilog;
 using Serilog.Core;
+using TodoAgent.Agent.Observability;
 using TodoAgent.Desktop.Services;
 using TodoAgent.Desktop.ViewModels;
 using TodoAgent.Desktop.Views;
@@ -66,6 +67,8 @@ public sealed partial class App : Application
             var services = new ServiceCollection();
             ConfigureServices(services, paths, _logger);
             _serviceProvider = services.BuildServiceProvider();
+            // Activate OpenTelemetry ActivityListener + MeterListener immediately so StartActivity() is never a no-op.
+            _ = _serviceProvider.GetRequiredService<AgentTelemetryExporter>();
 
             _mainViewModel = _serviceProvider.GetRequiredService<MainWindowViewModel>();
             if (!string.IsNullOrWhiteSpace(AppLaunchContext.ProfileName))
@@ -85,6 +88,7 @@ public sealed partial class App : Application
 
     private static void ConfigureServices(IServiceCollection services, AppDataPaths paths, Logger logger)
     {
+        services.AddSingleton(_ => new AgentTelemetryExporter(paths.LogsDirectory));
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton<Serilog.ILogger>(logger);
         services.AddSingleton<IMessenger>(new WeakReferenceMessenger());
@@ -94,16 +98,25 @@ public sealed partial class App : Application
         services.AddSingleton<ITodoReadRepository>(sp => sp.GetRequiredService<SqliteTodoRepository>());
         services.AddSingleton<ITeamSyncSessionStore>(sp => sp.GetRequiredService<SqliteTodoRepository>());
         services.AddSingleton<IUndoHistoryStore>(sp => sp.GetRequiredService<SqliteTodoRepository>());
+        services.AddSingleton<IAgentRunStore>(sp => sp.GetRequiredService<SqliteTodoRepository>());
 
-        services.AddSingleton<IEmbeddingProvider, LocalHashEmbeddingProvider>();
-        services.AddSingleton<IHybridSearchService, SqliteHybridSearchService>();
+        services.AddSingleton(_ => new AppSettingsStore(paths.SettingsPath, logger: logger));
+        services.AddSingleton<IEmbeddingProvider>(sp =>
+        {
+            var settingsStore = sp.GetRequiredService<AppSettingsStore>();
+            return new ConfigurableEmbeddingProvider(() => settingsStore.CurrentSnapshot);
+        });
+        services.AddSingleton<IHybridSearchService>(sp => new SqliteHybridSearchService(
+            sp.GetRequiredService<SqliteTodoRepository>(),
+            sp.GetRequiredService<IEmbeddingProvider>(),
+            sp.GetRequiredService<TimeProvider>(),
+            logger));
 
         services.AddSingleton<UndoService>(sp => new UndoService(
             sp.GetRequiredService<ITodoRepository>(),
             historyStore: sp.GetRequiredService<IUndoHistoryStore>()));
         services.AddSingleton<IUndoService>(sp => sp.GetRequiredService<UndoService>());
 
-        services.AddSingleton(_ => new AppSettingsStore(paths.SettingsPath, logger: logger));
         services.AddSingleton<IAgentRunnerFactory>(sp => new AgentRunnerFactory(
             sp.GetRequiredService<ITodoReadRepository>(),
             sp.GetRequiredService<AppSettingsStore>(),
@@ -121,7 +134,8 @@ public sealed partial class App : Application
             sp.GetRequiredService<ITodoRepository>(),
             sp.GetRequiredService<TimeProvider>(),
             logger,
-            sp.GetRequiredService<ITeamSyncSessionStore>()));
+            sp.GetRequiredService<ITeamSyncSessionStore>(),
+            certificatePath: Path.Combine(paths.BaseDirectory, "lan-sync-cert.pfx")));
 
         services.AddSingleton(sp => new LanTeamSyncClient(
             sp.GetRequiredService<ITodoRepository>(),
@@ -140,7 +154,8 @@ public sealed partial class App : Application
             syncHost: sp.GetRequiredService<LanTeamSyncHost>(),
             syncClient: sp.GetRequiredService<LanTeamSyncClient>(),
             uiDispatcher: action => Dispatcher.UIThread.Post(action),
-            messenger: sp.GetRequiredService<IMessenger>()));
+            messenger: sp.GetRequiredService<IMessenger>(),
+            agentRunStore: sp.GetRequiredService<IAgentRunStore>()));
 
         services.AddSingleton<MainWindow>();
     }

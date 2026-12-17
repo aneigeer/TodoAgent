@@ -28,6 +28,8 @@ public sealed class AppSettingsStore : IDisposable
     private readonly SemaphoreSlim _saveGate = new(1, 1);
     private bool _disposed;
 
+    public AppSettings CurrentSnapshot { get; private set; } = new();
+
     public AppSettingsStore(
         string settingsPath,
         Func<string, string?>? environmentReader = null,
@@ -58,16 +60,19 @@ public sealed class AppSettingsStore : IDisposable
                 if (recovered is not null)
                 {
                     _logger?.Warning("Recovered settings from backup file {BackupPath}", _backupPath);
+                    CurrentSnapshot = recovered;
                     return recovered;
                 }
             }
 
-            return new AppSettings();
+            CurrentSnapshot = new AppSettings();
+            return CurrentSnapshot;
         }
 
         var primary = await TryLoadFileAsync(_settingsPath, cancellationToken).ConfigureAwait(false);
         if (primary is not null)
         {
+            CurrentSnapshot = primary;
             return primary;
         }
 
@@ -80,11 +85,13 @@ public sealed class AppSettingsStore : IDisposable
             if (recovered is not null)
             {
                 _logger?.Warning("Settings file {Path} was corrupted; restored from backup {Backup}.", _settingsPath, _backupPath);
+                CurrentSnapshot = recovered;
                 return recovered;
             }
         }
 
-        return new AppSettings();
+        CurrentSnapshot = new AppSettings();
+        return CurrentSnapshot;
     }
 
     public async Task SaveAsync(AppSettings settings, CancellationToken cancellationToken = default)
@@ -120,6 +127,7 @@ public sealed class AppSettingsStore : IDisposable
             var json = JsonSerializer.Serialize(protectedForDisk, JsonOptions);
             await File.WriteAllTextAsync(tempPath, json, cancellationToken).ConfigureAwait(false);
             File.Move(tempPath, _settingsPath, overwrite: true);
+            CurrentSnapshot = sanitized;
         }
         finally
         {
@@ -130,22 +138,31 @@ public sealed class AppSettingsStore : IDisposable
     public (string ApiKey, ApiKeySource Source) ResolveApiKey(AppSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
+        return ResolveEffectiveApiKey(settings.Llm, _environmentReader);
+    }
 
-        var primary = _environmentReader(PrimaryApiKeyEnvVar);
+    public static (string ApiKey, ApiKeySource Source) ResolveEffectiveApiKey(
+        LlmProviderSettings llm,
+        Func<string, string?>? environmentReader = null)
+    {
+        ArgumentNullException.ThrowIfNull(llm);
+        var readEnv = environmentReader ?? Environment.GetEnvironmentVariable;
+
+        var primary = readEnv(PrimaryApiKeyEnvVar);
         if (!string.IsNullOrWhiteSpace(primary))
         {
             return (primary.Trim(), ApiKeySource.Environment);
         }
 
-        var fallback = _environmentReader(FallbackApiKeyEnvVar);
+        var fallback = readEnv(FallbackApiKeyEnvVar);
         if (!string.IsNullOrWhiteSpace(fallback))
         {
             return (fallback.Trim(), ApiKeySource.Environment);
         }
 
-        if (!string.IsNullOrWhiteSpace(settings.Llm.ApiKey))
+        if (!string.IsNullOrWhiteSpace(llm.ApiKey))
         {
-            return (settings.Llm.ApiKey.Trim(), ApiKeySource.SavedSettings);
+            return (llm.ApiKey.Trim(), ApiKeySource.SavedSettings);
         }
 
         return (string.Empty, ApiKeySource.None);

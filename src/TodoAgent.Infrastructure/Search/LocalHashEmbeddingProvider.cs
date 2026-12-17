@@ -5,9 +5,10 @@ using TodoAgent.Domain.Search;
 namespace TodoAgent.Infrastructure.Search;
 
 /// <summary>
-/// Zero-dependency offline multilingual embedding provider using signed feature hashing
-/// over Unicode character bigrams/trigrams and word tokens, producing 256-dim L2-normalized vectors.
-/// Supports CJK (Chinese/Japanese) and Latin languages without external model weights.
+/// Zero-dependency offline lexical-vector fallback using signed FNV-1a feature hashing
+/// over Unicode character bigrams/trigrams and word tokens (256-dim L2-normalized vectors).
+/// This is NOT a neural semantic model; configure <see cref="OpenAiCompatibleEmbeddingProvider"/>
+/// when true cross-lingual / semantic embeddings are required.
 /// </summary>
 public sealed class LocalHashEmbeddingProvider : IEmbeddingProvider
 {
@@ -21,6 +22,21 @@ public sealed class LocalHashEmbeddingProvider : IEmbeddingProvider
     {
         cancellationToken.ThrowIfCancellationRequested();
         return Task.FromResult(ComputeEmbedding(text));
+    }
+
+    public Task<IReadOnlyList<float[]>> EmbedBatchAsync(
+        IReadOnlyList<string> texts,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(texts);
+        cancellationToken.ThrowIfCancellationRequested();
+        var results = new float[texts.Count][];
+        for (var i = 0; i < texts.Count; i++)
+        {
+            results[i] = ComputeEmbedding(texts[i]);
+        }
+
+        return Task.FromResult<IReadOnlyList<float[]>>(results);
     }
 
     public static float[] ComputeEmbedding(string? text)

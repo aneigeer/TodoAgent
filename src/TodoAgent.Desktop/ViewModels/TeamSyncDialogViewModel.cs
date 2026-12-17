@@ -279,7 +279,7 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
     {
         if (_syncHost.IsRunning)
         {
-            _syncHost.Stop();
+            await _syncHost.StopAsync().ConfigureAwait(true);
             SyncHostAndClientState();
         }
 
@@ -378,7 +378,7 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
         {
             if (_syncHost.IsRunning)
             {
-                _syncHost.Stop();
+                await _syncHost.StopAsync().ConfigureAwait(true);
                 SyncHostAndClientState();
                 SyncFeedbackMessage = "已停止领导端局域网主机。";
                 await _onIdentityOrStateChangedAsync(true, _settings.Team.ActiveMemberId).ConfigureAwait(true);
@@ -396,7 +396,7 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
             }
 
             var port = Math.Clamp(HostPort, 1024, 65535);
-            _syncHost.Start(port, HostPairingCode);
+            await _syncHost.StartAsync(port, HostPairingCode).ConfigureAwait(true);
             HostPort = _syncHost.BoundPort;
 
             _settings = _settings with
@@ -442,7 +442,7 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
         {
             if (_syncHost.IsRunning)
             {
-                _syncHost.Stop();
+                await _syncHost.StopAsync().ConfigureAwait(true);
             }
 
             var skills = ParseSkills(JoinMemberSkills);

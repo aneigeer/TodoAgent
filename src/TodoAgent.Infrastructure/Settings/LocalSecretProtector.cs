@@ -6,8 +6,9 @@ namespace TodoAgent.Infrastructure.Settings;
 /// <summary>
 /// Encrypts sensitive local credentials at rest:
 /// - Windows: DPAPI (ProtectedData / DataProtectionScope.CurrentUser)
-/// - Linux / macOS: AES-256-GCM using a per-user 256-bit key file with 0600 permissions
-/// Transparently reads legacy plaintext values so upgrades never lose credentials.
+/// - Linux / macOS: AES-256-GCM using a per-user 256-bit key stored in a dedicated 0700 keyring directory
+///   with atomic 0600 file creation (zero chmod TOCTOU window).
+/// Transparently reads legacy plaintext values and legacy key paths so upgrades never lose credentials.
 /// </summary>
 public sealed class LocalSecretProtector
 {
@@ -15,7 +16,9 @@ public sealed class LocalSecretProtector
     private const string AesGcmPrefix = "enc:aesgcm:v1:";
     private static readonly byte[] DpapiEntropy = Encoding.UTF8.GetBytes("TodoAgent.LocalSecrets.v1");
 
+    private readonly string _keyringDirectory;
     private readonly string _keyFilePath;
+    private readonly string _legacyKeyFilePath;
     private readonly object _keyLock = new();
     private byte[]? _cachedAesKey;
 
@@ -26,7 +29,9 @@ public sealed class LocalSecretProtector
             throw new ArgumentException("Storage directory cannot be empty.", nameof(storageDirectory));
         }
 
-        _keyFilePath = Path.Combine(storageDirectory, ".secret.key");
+        _keyringDirectory = Path.Combine(storageDirectory, ".keyring");
+        _keyFilePath = Path.Combine(_keyringDirectory, "secret.key");
+        _legacyKeyFilePath = Path.Combine(storageDirectory, ".secret.key");
     }
 
     public static bool IsProtectedValue(string? value) =>
@@ -145,29 +150,68 @@ public sealed class LocalSecretProtector
                 }
             }
 
-            var directory = Path.GetDirectoryName(_keyFilePath);
-            if (!string.IsNullOrWhiteSpace(directory))
+            // Seamless migration from legacy .secret.key located next to settings.json.
+            if (File.Exists(_legacyKeyFilePath))
             {
-                Directory.CreateDirectory(directory);
+                var legacyBytes = File.ReadAllBytes(_legacyKeyFilePath);
+                if (legacyBytes.Length == 32)
+                {
+                    WriteKeyAtomically(_keyFilePath, legacyBytes);
+                    try { File.Delete(_legacyKeyFilePath); } catch { /* best-effort */ }
+                    _cachedAesKey = legacyBytes;
+                    return _cachedAesKey;
+                }
             }
 
             var newKey = RandomNumberGenerator.GetBytes(32);
-            File.WriteAllBytes(_keyFilePath, newKey);
-
-            if (!OperatingSystem.IsWindows())
-            {
-                try
-                {
-                    File.SetUnixFileMode(_keyFilePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-                }
-                catch (PlatformNotSupportedException)
-                {
-                    // Ignore on unsupported filesystems.
-                }
-            }
-
+            WriteKeyAtomically(_keyFilePath, newKey);
             _cachedAesKey = newKey;
             return _cachedAesKey;
+        }
+    }
+
+    private void WriteKeyAtomically(string targetPath, byte[] keyBytes)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(_keyringDirectory);
+        }
+        else
+        {
+            Directory.CreateDirectory(
+                _keyringDirectory,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        var tempPath = targetPath + ".tmp." + Guid.NewGuid().ToString("N");
+        try
+        {
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+            };
+            if (!OperatingSystem.IsWindows())
+            {
+                // Atomic 0600 creation at open(O_CREAT, 0600) time: eliminates chmod TOCTOU window.
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            }
+
+            using (var fs = new FileStream(tempPath, options))
+            {
+                fs.Write(keyBytes, 0, keyBytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+
+            File.Move(tempPath, targetPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                try { File.Delete(tempPath); } catch { /* best-effort */ }
+            }
         }
     }
 }

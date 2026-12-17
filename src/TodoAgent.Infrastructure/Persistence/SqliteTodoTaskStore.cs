@@ -211,6 +211,31 @@ internal sealed class SqliteTodoTaskStore
         }, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<IReadOnlyList<TodoItem>> ListSearchCandidatesAsync(
+        bool includeArchived,
+        int maxCount = 500,
+        CancellationToken cancellationToken = default)
+    {
+        var boundedMax = Math.Clamp(maxCount, 1, 5000);
+        return await _context.ExecuteAsync(async connection =>
+        {
+            await using var cmd = connection.CreateCommand();
+            var whereSql = includeArchived ? string.Empty : "WHERE t.status != 3";
+            cmd.CommandText = $"""
+                SELECT {SelectAliasedItemColumns}
+                FROM todo_items t
+                {whereSql}
+                ORDER BY
+                    CASE WHEN t.status IN (0, 1) THEN 0 ELSE 1 END ASC,
+                    t.updated_at DESC
+                LIMIT @limit
+                """;
+            cmd.Parameters.AddWithValue("@limit", boundedMax);
+            var rows = await ReadTodoRowsAsync(cmd, cancellationToken).ConfigureAwait(false);
+            return await HydrateItemsAsync(connection, transaction: null, rows, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<IReadOnlyList<TodoItem>> SearchAsync(
         string searchText,
         int limit = 50,
@@ -509,8 +534,7 @@ internal sealed class SqliteTodoTaskStore
                     cmd.CommandText = """
                         INSERT INTO todo_embeddings (task_id, model, content_hash, dimensions, vector_blob, updated_at)
                         VALUES (@task_id, @model, @content_hash, @dimensions, @vector_blob, @updated_at)
-                        ON CONFLICT(task_id) DO UPDATE SET
-                            model = excluded.model,
+                        ON CONFLICT(task_id, model) DO UPDATE SET
                             content_hash = excluded.content_hash,
                             dimensions = excluded.dimensions,
                             vector_blob = excluded.vector_blob,

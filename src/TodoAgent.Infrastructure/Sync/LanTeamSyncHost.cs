@@ -26,7 +26,7 @@ namespace TodoAgent.Infrastructure.Sync;
 /// optimistic-concurrency task updates (HTTP 409 on stale write), per-member revisions,
 /// bounded IP rate-limiting with periodic eviction, and graceful shutdown draining.
 /// </summary>
-public sealed class LanTeamSyncHost : IDisposable
+public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
 {
     private const long MaxRequestBytes = 2 * 1024 * 1024;
     private const int MinDeviceCredentialLength = 16;
@@ -48,7 +48,8 @@ public sealed class LanTeamSyncHost : IDisposable
     private readonly TimeSpan _sessionTtl;
     private readonly int _maxConcurrentConnections;
     private readonly int _maxPairingFailures;
-    private readonly object _sync = new();
+    private readonly string? _certificatePath;
+    private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
 
     private readonly ConcurrentDictionary<Guid, TeamSyncSessionRecord> _fallbackSessionsByMember = new();
     private readonly ConcurrentDictionary<string, PairingAttemptState> _pairingAttemptsByIp = new(StringComparer.Ordinal);
@@ -60,6 +61,7 @@ public sealed class LanTeamSyncHost : IDisposable
     private long _rosterRevision = 1;
     private string _pairingCode = string.Empty;
     private DateTimeOffset _lastIpEvictionUtc = DateTimeOffset.MinValue;
+    private bool _disposed;
 
     public LanTeamSyncHost(
         ITodoRepository repository,
@@ -69,7 +71,8 @@ public sealed class LanTeamSyncHost : IDisposable
         TimeSpan? requestTimeout = null,
         int maxConcurrentConnections = DefaultMaxConcurrentConnections,
         int maxPairingFailures = DefaultMaxPairingFailures,
-        TimeSpan? sessionTtl = null)
+        TimeSpan? sessionTtl = null,
+        string? certificatePath = null)
     {
         ArgumentNullException.ThrowIfNull(repository);
         _repository = repository;
@@ -80,6 +83,7 @@ public sealed class LanTeamSyncHost : IDisposable
         _sessionTtl = sessionTtl is { } ttl && ttl > TimeSpan.Zero ? ttl : DefaultSessionTtl;
         _maxConcurrentConnections = Math.Max(1, maxConcurrentConnections);
         _maxPairingFailures = Math.Max(1, maxPairingFailures);
+        _certificatePath = string.IsNullOrWhiteSpace(certificatePath) ? null : certificatePath.Trim();
     }
 
     public event EventHandler<RemoteTaskUpdatedEventArgs>? RemoteTaskUpdated;
@@ -98,14 +102,16 @@ public sealed class LanTeamSyncHost : IDisposable
 
     public IReadOnlyList<string> AccessibleUrls => IsRunning ? LanNetworkHelper.GetBindableUrls(BoundPort) : [];
 
-    public void Start(int port, string pairingCode)
+    public async Task StartAsync(int port, string pairingCode, CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         if (string.IsNullOrWhiteSpace(pairingCode))
         {
             throw new ArgumentException("Pairing code cannot be empty.", nameof(pairingCode));
         }
 
-        lock (_sync)
+        await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
             if (IsRunning)
             {
@@ -115,7 +121,9 @@ public sealed class LanTeamSyncHost : IDisposable
             _pairingCode = pairingCode.Trim();
             _pairingAttemptsByIp.Clear();
 
-            var (cert, fingerprint) = LanTlsCertificateHelper.CreateSelfSignedServerCertificate(_timeProvider.GetUtcNow());
+            var (cert, fingerprint) = LanTlsCertificateHelper.LoadOrCreateServerCertificate(
+                _timeProvider.GetUtcNow(),
+                _certificatePath);
             _tlsCertificate = cert;
             CertificateFingerprint = fingerprint;
 
@@ -139,7 +147,7 @@ public sealed class LanTeamSyncHost : IDisposable
 
             try
             {
-                app.StartAsync().GetAwaiter().GetResult();
+                await app.StartAsync(cancellationToken).ConfigureAwait(false);
                 var addresses = app.Services.GetRequiredService<IServer>()
                     .Features.Get<IServerAddressesFeature>()?.Addresses;
                 var boundUri = addresses?.Select(a => new Uri(a.Replace("[::]", "127.0.0.1", StringComparison.Ordinal)))
@@ -150,26 +158,40 @@ public sealed class LanTeamSyncHost : IDisposable
             }
             catch
             {
-                app.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                await app.DisposeAsync().ConfigureAwait(false);
                 _tlsCertificate?.Dispose();
                 _tlsCertificate = null;
                 CertificateFingerprint = string.Empty;
                 throw;
             }
         }
+        finally
+        {
+            _lifecycleGate.Release();
+        }
 
         _logger?.Information(
-            "LAN Team Sync Host (Kestrel HTTPS) started on port {Port} (CertSHA256={Fingerprint})",
+            "LAN Team Sync Host (Kestrel HTTPS) started on port {Port} (CertSHA256={Fingerprint}, Persisted={Persisted})",
             BoundPort,
-            CertificateFingerprint);
+            CertificateFingerprint,
+            _certificatePath is not null);
     }
+
+    public void Start(int port, string pairingCode) =>
+        Task.Run(() => StartAsync(port, pairingCode)).GetAwaiter().GetResult();
 
     public async Task StopAsync(CancellationToken cancellationToken = default)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         WebApplication? appToStop;
         X509Certificate2? certToDispose;
 
-        lock (_sync)
+        await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
             if (!IsRunning)
             {
@@ -182,6 +204,10 @@ public sealed class LanTeamSyncHost : IDisposable
             _app = null;
             _tlsCertificate = null;
             CertificateFingerprint = string.Empty;
+        }
+        finally
+        {
+            _lifecycleGate.Release();
         }
 
         if (appToStop is not null)
@@ -206,7 +232,8 @@ public sealed class LanTeamSyncHost : IDisposable
         _logger?.Information("LAN Team Sync Host stopped cleanly.");
     }
 
-    public void Stop() => StopAsync().GetAwaiter().GetResult();
+    public void Stop() =>
+        Task.Run(() => StopAsync()).GetAwaiter().GetResult();
 
     public long NotifyLocalDataChanged(Guid? affectedAssigneeId = null)
     {
@@ -241,9 +268,28 @@ public sealed class LanTeamSyncHost : IDisposable
         }
     }
 
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        await StopAsync().ConfigureAwait(false);
+        _disposed = true;
+        _lifecycleGate.Dispose();
+    }
+
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         Stop();
+        _disposed = true;
+        _lifecycleGate.Dispose();
     }
 
     private void MapRoutes(WebApplication app)

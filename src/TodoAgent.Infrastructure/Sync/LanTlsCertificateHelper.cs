@@ -5,14 +5,45 @@ using System.Security.Cryptography.X509Certificates;
 namespace TodoAgent.Infrastructure.Sync;
 
 /// <summary>
-/// Generates a self-signed ECDSA P-256 TLS certificate for the embedded Kestrel LAN sync host
-/// and computes its canonical SHA-256 fingerprint for client-side certificate pinning.
+/// Loads or generates a self-signed ECDSA P-256 TLS certificate for the embedded Kestrel LAN sync host,
+/// optionally persisting it to disk (e.g. <c>lan-sync-cert.pfx</c>) so client SHA-256 certificate pinning
+/// survives host restarts.
 /// </summary>
 internal static class LanTlsCertificateHelper
 {
-    public static (X509Certificate2 Certificate, string Sha256Fingerprint) CreateSelfSignedServerCertificate(
-        DateTimeOffset now)
+    public static (X509Certificate2 Certificate, string Sha256Fingerprint) LoadOrCreateServerCertificate(
+        DateTimeOffset now,
+        string? pfxPath = null)
     {
+        var storageFlags = OperatingSystem.IsWindows()
+            ? X509KeyStorageFlags.Exportable | X509KeyStorageFlags.UserKeySet
+            : X509KeyStorageFlags.Exportable;
+
+        if (!string.IsNullOrWhiteSpace(pfxPath) && File.Exists(pfxPath))
+        {
+            try
+            {
+                var existingBytes = File.ReadAllBytes(pfxPath);
+                var existingCert = new X509Certificate2(existingBytes, (string?)null, storageFlags);
+                if (existingCert.HasPrivateKey
+                    && existingCert.NotBefore.ToUniversalTime() <= now.UtcDateTime.AddMinutes(5)
+                    && existingCert.NotAfter.ToUniversalTime() > now.UtcDateTime.AddDays(7))
+                {
+                    return (existingCert, ComputeSha256Fingerprint(existingCert));
+                }
+
+                existingCert.Dispose();
+            }
+            catch (CryptographicException)
+            {
+                // Corrupt or unreadable PFX; regenerate below.
+            }
+            catch (IOException)
+            {
+                // Fallback to regenerating below.
+            }
+        }
+
         using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest(
             "CN=TodoAgent LAN Sync Host",
@@ -45,9 +76,12 @@ internal static class LanTlsCertificateHelper
 
         using var ephemeral = request.CreateSelfSigned(now.AddMinutes(-5), now.AddYears(2));
         var pfxBytes = ephemeral.Export(X509ContentType.Pfx);
-        var storageFlags = OperatingSystem.IsWindows()
-            ? X509KeyStorageFlags.Exportable | X509KeyStorageFlags.UserKeySet
-            : X509KeyStorageFlags.Exportable;
+
+        if (!string.IsNullOrWhiteSpace(pfxPath))
+        {
+            PersistPfxSecurely(pfxPath, pfxBytes);
+        }
+
         var cert = new X509Certificate2(pfxBytes, (string?)null, storageFlags);
         var fingerprint = ComputeSha256Fingerprint(cert);
         return (cert, fingerprint);
@@ -57,5 +91,44 @@ internal static class LanTlsCertificateHelper
     {
         ArgumentNullException.ThrowIfNull(certificate);
         return Convert.ToHexString(certificate.GetCertHash(HashAlgorithmName.SHA256));
+    }
+
+    private static void PersistPfxSecurely(string pfxPath, byte[] pfxBytes)
+    {
+        var directory = Path.GetDirectoryName(pfxPath);
+        if (!string.IsNullOrWhiteSpace(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var tempPath = pfxPath + ".tmp." + Guid.NewGuid().ToString("N");
+        try
+        {
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+            };
+            if (!OperatingSystem.IsWindows())
+            {
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            }
+
+            using (var fs = new FileStream(tempPath, options))
+            {
+                fs.Write(pfxBytes, 0, pfxBytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+
+            File.Move(tempPath, pfxPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                try { File.Delete(tempPath); } catch { /* best-effort */ }
+            }
+        }
     }
 }
