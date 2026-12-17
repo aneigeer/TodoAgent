@@ -1,5 +1,6 @@
 using TodoAgent.Desktop.Services;
 using TodoAgent.Desktop.ViewModels;
+using TodoAgent.Domain.Team;
 using TodoAgent.Domain.Undo;
 using TodoAgent.Infrastructure.Persistence;
 using TodoAgent.Infrastructure.Settings;
@@ -10,6 +11,64 @@ namespace TodoAgent.Tests.ViewModels;
 public sealed class EnterpriseModeViewModelTests
 {
     private static readonly DateTimeOffset FixedUtc = new(2026, 12, 17, 6, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public async Task Member_PersonalNotesStayLocalAndVisible_AndDisablingStopsBothEndpoints()
+    {
+        var directory = Directory.CreateTempSubdirectory("todo-member-");
+        try
+        {
+            using var leader = new SqliteTodoRepository("Data Source=:memory:");
+            await leader.InitializeAsync();
+            await leader.UpsertTeamMemberAsync(TeamMember.Create("组长", TeamRole.Leader, FixedUtc));
+            using var remote = new LanTeamSyncHost(leader);
+            remote.Start(0, "123456");
+            using var repo = new SqliteTodoRepository("Data Source=:memory:");
+            using var undo = new UndoService(repo);
+            var settings = new AppSettingsStore(Path.Combine(directory.FullName, "settings.json"));
+            using var factory = new AgentRunnerFactory(repo, settings, TimeProvider.System);
+            using var host = new LanTeamSyncHost(repo);
+            using var client = new LanTeamSyncClient(repo);
+            using var vm = new MainWindowViewModel(repo, undo, settings, factory, syncHost: host, syncClient: client);
+            await vm.InitializeAsync(seedIfEmpty: false);
+            var (member, _) = await client.JoinAndStartAsync($"http://127.0.0.1:{remote.BoundPort}",
+                "123456", "成员", [], TimeSpan.FromMinutes(5));
+            await vm.ApplySettingsAsync(vm.CurrentSettings with
+            {
+                Team = new TeamSettings { IsEnterpriseModeEnabled = true, ActiveMemberId = member.MemberId },
+            });
+            await vm.RefreshTeamRosterAsync(member.MemberId);
+            Assert.True(vm.IsEnterpriseSubordinate);
+
+            vm.NewNoteBody = "个人记录";
+            await vm.SaveNewNoteCommand.ExecuteAsync(null);
+            Assert.Equal("个人记录", vm.SelectedTask?.Title);
+            vm.EditNotes = "更新的个人记录";
+            await vm.SaveSelectedTaskCommand.ExecuteAsync(null);
+            vm.MeetingTranscript = "私人纪要";
+            await vm.SaveMeetingTranscriptAsNoteCommand.ExecuteAsync(null);
+            Assert.Equal(2, vm.InboxCount);
+            Assert.Equal(2, vm.Tasks.Count);
+            Assert.Equal("私人纪要", vm.EditNotes);
+            Assert.Empty(await leader.ListAllTasksAsync());
+
+            host.Start(0, "654321");
+            await vm.ToggleEnterpriseModeCommand.ExecuteAsync(null);
+            Assert.False(host.IsRunning);
+            Assert.False(client.IsConnected);
+            Assert.False(vm.IsSyncActive);
+            vm.QuickAddTitle = "个人待办";
+            await vm.QuickAddTaskCommand.ExecuteAsync(null);
+            Assert.Empty(await leader.ListAllTasksAsync());
+            await vm.ToggleEnterpriseModeCommand.ExecuteAsync(null);
+            Assert.True(vm.IsEnterpriseSubordinate);
+            Assert.Equal(3, vm.InboxCount);
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
+    }
 
     [Fact]
     public async Task UserDrivenLeaderOnboardingPasscodeLockAndDelegation_ShouldNotSeedFakeMembers()

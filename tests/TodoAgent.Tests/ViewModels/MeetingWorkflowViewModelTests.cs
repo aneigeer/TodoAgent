@@ -1,3 +1,5 @@
+using NAudio.Wave;
+using TodoAgent.Agent.Speech;
 using TodoAgent.Desktop.Services;
 using TodoAgent.Desktop.ViewModels;
 using TodoAgent.Domain.Speech;
@@ -18,7 +20,10 @@ public sealed class MeetingWorkflowViewModelTests
         var tempDir = Path.Combine(Path.GetTempPath(), $"todoagent-meeting-vm-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
         var fakeWavPath = Path.Combine(tempDir, "fake-meeting.wav");
-        await File.WriteAllBytesAsync(fakeWavPath, [1, 2, 3, 4]);
+        using (var writer = new WaveFileWriter(fakeWavPath, new WaveFormat(16000, 16, 1)))
+        {
+            writer.WriteSample(0.5f);
+        }
 
         try
         {
@@ -53,6 +58,12 @@ public sealed class MeetingWorkflowViewModelTests
             await vm.ToggleMeetingRecordingCommand.ExecuteAsync(null);
             Assert.True(vm.IsMeetingRecording);
             Assert.True(fakeRecorder.IsRecording);
+            await vm.RunSampleOverdueTriageCommand.ExecuteAsync(null);
+            await vm.RunSampleMeetingDemoCommand.ExecuteAsync(null);
+            await vm.ExtractChecklistCommand.ExecuteAsync(null);
+            Assert.False(vm.HasPendingPlan);
+            Assert.True(vm.IsMeetingSection);
+            Assert.True(vm.IsMeetingRecording);
 
             // Stop recording -> transcribe -> extract pending Diff plan.
             await vm.ToggleMeetingRecordingCommand.ExecuteAsync(null);
@@ -61,6 +72,8 @@ public sealed class MeetingWorkflowViewModelTests
             Assert.True(vm.HasMeetingTranscript);
             Assert.True(vm.HasPendingPlan);
             Assert.Equal(2, vm.ProposedActions.Count);
+            await vm.ToggleMeetingRecordingCommand.ExecuteAsync(null);
+            Assert.False(fakeRecorder.IsRecording);
 
             // Approve both extracted meeting tasks.
             await vm.ApplySelectedProposalsCommand.ExecuteAsync(null);
@@ -73,9 +86,29 @@ public sealed class MeetingWorkflowViewModelTests
             Assert.Equal(0, vm.InboxCount);
 
             // Save transcript as a permanent meeting note.
+            vm.MeetingTranscript += new string('文', 25_000) + "纪要结尾";
+            vm.SetSearchTextWithoutAutoRefresh("旧筛选");
             await vm.SaveMeetingTranscriptAsNoteCommand.ExecuteAsync(null);
             Assert.Equal(1, vm.InboxCount);
             Assert.Contains("会议纪要", vm.Tasks[0].Title, StringComparison.Ordinal);
+            Assert.Equal(vm.MeetingTranscript, Assert.Single(await repo.ListAllTasksAsync()).Notes);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                new DemoSpeechToTextService().TranscribeAsync(fakeWavPath));
+            using (var writer = new WaveFileWriter(fakeWavPath, new WaveFormat(16000, 16, 1)))
+            {
+                writer.Write(new byte[32000], 0, 32000);
+            }
+
+            var savedTranscript = vm.MeetingTranscript;
+            await vm.ImportMeetingAudioAsync(fakeWavPath);
+            Assert.Equal(savedTranscript, vm.MeetingTranscript);
+            Assert.False(vm.HasPendingPlan);
+            vm.MeetingTranscript = DemoSpeechToTextService.SampleMeetingTranscript;
+            await vm.ImportMeetingAudioAsync(fakeWavPath);
+            Assert.False(vm.HasMeetingTranscript);
+            Assert.False(vm.HasPendingPlan);
+            Assert.Contains("静音", vm.AgentErrorMessage, StringComparison.Ordinal);
         }
         finally
         {

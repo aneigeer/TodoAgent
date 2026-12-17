@@ -59,7 +59,7 @@ public sealed class SpeechServiceFactory : ISpeechServiceFactory, IDisposable
         {
             SpeechEngineMode.LocalWhisper => $"本地 Whisper ({settings.Speech.WhisperModel})",
             SpeechEngineMode.OpenAiCompatibleApi => $"API 转写 ({settings.Speech.ApiTranscriptionModel})",
-            _ => "Demo 示例转写",
+            _ => "未配置转写",
         };
     }
 

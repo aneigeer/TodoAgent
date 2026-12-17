@@ -442,6 +442,10 @@ public sealed class ActionPlanValidator
             try
             {
                 notes = DomainRules.NormalizeAndValidateNotes(notes);
+                if (notes.Length > DomainRules.MaxAgentNotesLength)
+                {
+                    errors.Add($"actions[{index}]: Notes cannot exceed {DomainRules.MaxAgentNotesLength} characters.");
+                }
             }
             catch (DomainException ex)
             {

@@ -107,9 +107,18 @@ public sealed class LanTeamSyncTests
         RemoteTaskUpdatedEventArgs? observedRemoteEvent = null;
         host.RemoteTaskUpdated += (_, args) => observedRemoteEvent = args;
 
+        var nextTask = TodoItem.Create("新增派发", Now, assigneeId: joined.MemberId,
+            assigneeName: joined.MemberName, assignedById: leader.Id, assignedByName: leader.Name);
+        await leaderRepo.AddAsync(nextTask);
+        host.NotifyLocalDataChanged();
+
         syncedTask.Complete(Now.AddMinutes(5));
         await memberRepo.UpdateAsync(syncedTask);
         Assert.True(await client.PushTaskUpdateAsync(syncedTask));
+
+        await client.PullNowAsync();
+        Assert.NotNull(await memberRepo.GetByIdAsync(nextTask.Id));
+        await leaderRepo.DeleteAsync(nextTask.Id);
 
         var leaderView = await leaderRepo.GetByIdAsync(zhouTask.Id);
         Assert.NotNull(leaderView);

@@ -102,7 +102,8 @@ public sealed class LanTeamSyncClient : IDisposable
 
         var interval = pollInterval ?? TimeSpan.FromMilliseconds(1500);
         _pollCts = new CancellationTokenSource();
-        _ = Task.Run(() => PollLoopAsync(interval, _pollCts.Token), CancellationToken.None);
+        var pollToken = _pollCts.Token;
+        _ = Task.Run(() => PollLoopAsync(interval, pollToken), CancellationToken.None);
 
         _logger?.Information(
             "Joined LAN Sync Host {Host} as Member={MemberName} ({MemberId})",
@@ -219,13 +220,8 @@ public sealed class LanTeamSyncClient : IDisposable
 
         var body = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         var result = JsonSerializer.Deserialize<SyncTaskUpdateResponse>(body, JsonOptions);
-        if (result is { Accepted: true })
-        {
-            _lastRevision = Math.Max(_lastRevision, result.Revision);
-            return true;
-        }
-
-        return false;
+        // Only an applied snapshot covers other assignments made before this acknowledgement.
+        return result is { Accepted: true };
     }
 
     public void Dispose()

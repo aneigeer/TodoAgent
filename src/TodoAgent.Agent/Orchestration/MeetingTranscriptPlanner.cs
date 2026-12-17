@@ -70,9 +70,10 @@ internal static partial class MeetingTranscriptPlanner
         }
 
         var trimmedTranscript = transcript.Trim();
-        if (trimmedTranscript.Length > MaxTranscriptChars)
+        if (client is not DemoLlmClient && trimmedTranscript.Length > MaxTranscriptChars)
         {
-            trimmedTranscript = trimmedTranscript[..MaxTranscriptChars];
+            totalSw.Stop();
+            return AgentRunResult.Failure($"单次提取最多支持 {MaxTranscriptChars} 字，请先保存完整纪要，再分段提取。", BuildTrace());
         }
 
         var today = DomainRules.GetLocalToday(timeProvider);
@@ -429,7 +430,6 @@ internal static partial class MeetingTranscriptPlanner
     private static DateOnly? InferDueDate(string text, DateOnly today)
     {
         if (text.Contains("今天", StringComparison.OrdinalIgnoreCase)
-            || text.Contains("下班前", StringComparison.OrdinalIgnoreCase)
             || text.Contains("today", StringComparison.OrdinalIgnoreCase))
         {
             return today;
@@ -446,21 +446,35 @@ internal static partial class MeetingTranscriptPlanner
             return today.AddDays(2);
         }
 
-        if (text.Contains("本周", StringComparison.OrdinalIgnoreCase)
-            || text.Contains("周五", StringComparison.OrdinalIgnoreCase)
-            || text.Contains("this week", StringComparison.OrdinalIgnoreCase))
+        var monday = today.AddDays(-(((int)today.DayOfWeek + 6) % 7));
+        var weekday = ChineseWeekday().Match(text);
+        if (weekday.Success)
         {
-            return today.AddDays(3);
+            var offset = "一二三四五六日".IndexOf(weekday.Groups[2].Value[0]);
+            var date = monday.AddDays(offset < 0 ? 6 : offset);
+            return weekday.Groups[1].Value switch
+            {
+                "下" => date.AddDays(7),
+                "" when date < today => date.AddDays(7),
+                _ => date,
+            };
         }
 
-        if (text.Contains("下周", StringComparison.OrdinalIgnoreCase)
-            || text.Contains("next week", StringComparison.OrdinalIgnoreCase))
+        if (text.Contains("本周") || text.Contains("这周") || text.Contains("this week", StringComparison.OrdinalIgnoreCase))
+        {
+            return monday.AddDays(6);
+        }
+
+        if (text.Contains("下周") || text.Contains("next week", StringComparison.OrdinalIgnoreCase))
         {
             return today.AddDays(7);
         }
 
-        return null;
+        return text.Contains("下班前") ? today : null;
     }
+
+    [GeneratedRegex(@"([本这下]?)(?:周|星期)([一二三四五六日天])")]
+    private static partial Regex ChineseWeekday();
 
     private static string BuildSystemPrompt(DateOnly today)
     {

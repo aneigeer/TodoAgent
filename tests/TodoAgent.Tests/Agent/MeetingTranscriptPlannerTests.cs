@@ -45,6 +45,26 @@ public sealed class MeetingTranscriptPlannerTests
         Assert.Contains(result.Plan.Actions, a => a.DueDate == new DateOnly(2026, 12, 23));
     }
 
+    [Theory]
+    [InlineData("本周五", 18)]
+    [InlineData("下周五", 25)]
+    [InlineData("星期一", 21)]
+    [InlineData("明天下班前", 18)]
+    public async Task LongMeeting_UsesActualWeekdayEvenAtEndOfTranscript(string when, int day)
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+        var clock = new FixedTimeProvider(FixedUtc.AddDays(1));
+        var agent = new TaskPlanningAgent(
+            new DemoLlmClient(clock),
+            new TodoReadTools(repo, clock),
+            new ActionPlanValidator(repo, timeProvider: clock),
+            timeProvider: clock);
+        var result = await agent.PlanMeetingTranscriptAsync(new string('嗯', 17_000) + $"。{when}需要提交测试报告。");
+        Assert.True(result.Succeeded, result.ErrorMessage);
+        Assert.Equal(new DateOnly(2026, 12, day), Assert.Single(result.Plan!.Actions).DueDate);
+    }
+
     [Fact]
     public async Task PlanMeetingTranscript_InLlmMode_ShouldBlockNonCreateActionsAndSelfRepairOnRetry()
     {

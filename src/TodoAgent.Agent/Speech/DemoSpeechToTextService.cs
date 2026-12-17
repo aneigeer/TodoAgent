@@ -1,12 +1,7 @@
-using System.Diagnostics;
 using TodoAgent.Domain.Speech;
 
 namespace TodoAgent.Agent.Speech;
 
-/// <summary>
-/// Zero-dependency demo transcription engine so reviewers without a local Whisper model or cloud API key
-/// can test the full Meeting Audio -> Transcript -> Guarded Todo Extraction flow in one click.
-/// </summary>
 public sealed class DemoSpeechToTextService : ISpeechToTextService
 {
     public const string SampleMeetingTranscript = """
@@ -26,20 +21,6 @@ public sealed class DemoSpeechToTextService : ISpeechToTextService
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var sw = Stopwatch.StartNew();
-
-        var hasRealFile = !string.IsNullOrWhiteSpace(wavFilePath) && File.Exists(wavFilePath);
-        var transcript = hasRealFile
-            ? "[提示：当前为 Demo 转写模式；如需识别真实录音，请在「设置 → 会议语音转写」一键下载本地 Whisper 模型或配置转写 API]\n"
-              + SampleMeetingTranscript
-            : SampleMeetingTranscript;
-
-        sw.Stop();
-        return Task.FromResult(new TranscriptionResult(
-            Transcript: transcript,
-            EngineName: EngineName,
-            AudioDuration: TimeSpan.FromSeconds(52),
-            TranscriptionDurationMs: Math.Max(1, sw.ElapsedMilliseconds),
-            DetectedLanguage: "zh"));
+        throw new InvalidOperationException("请在设置中下载本地 Whisper 模型或配置转写 API，再导入录音。示例会议仅用于演示。");
     }
 }

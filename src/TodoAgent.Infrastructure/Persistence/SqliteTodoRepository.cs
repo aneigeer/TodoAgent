@@ -273,7 +273,9 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
 
             if (query.AssigneeId is { } assigneeId)
             {
-                whereClauses.Add("t.assignee_id = @assigneeId");
+                whereClauses.Add(query.IncludeUnassigned
+                    ? "(t.assignee_id = @assigneeId OR t.assignee_id IS NULL)"
+                    : "t.assignee_id = @assigneeId");
                 cmd.Parameters.AddWithValue("@assigneeId", assigneeId.ToString("D"));
             }
 
@@ -367,7 +369,7 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
     public async Task<WorkloadSummary> GetWorkloadSummaryAsync(
         DateOnly today,
         Guid? assigneeId = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool includeUnassigned = false)
     {
         var todayIso = FormatDateOnly(today);
 
@@ -375,7 +377,9 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
         {
             await using var cmd = connection.CreateCommand();
             var whereSql = assigneeId is { } aid && aid != Guid.Empty
-                ? "WHERE assignee_id = @assigneeId"
+                ? includeUnassigned
+                    ? "WHERE assignee_id = @assigneeId OR assignee_id IS NULL"
+                    : "WHERE assignee_id = @assigneeId"
                 : string.Empty;
 
             cmd.CommandText = $"""

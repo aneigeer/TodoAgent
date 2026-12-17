@@ -4,6 +4,7 @@
         x:Class="TodoAgent.Desktop.Views.SettingsWindow"
         x:DataType="vm:SettingsDialogViewModel"
         Title="设置 · TodoAgent"
+        Icon="/Assets/TodoAgent.png"
         Width="540" Height="660" CanResize="False"
         WindowStartupLocation="CenterOwner">
   <Grid RowDefinitions="Auto,*,Auto" Margin="26,20">
@@ -46,10 +47,10 @@
         <Grid ColumnDefinitions="100,*" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="10">
           <TextBlock Classes="muted" Text="转写引擎" />
           <ComboBox Grid.Column="1" SelectedIndex="{Binding SelectedSpeechEngineIndex}" HorizontalAlignment="Stretch">
-            <ComboBoxItem Content="自动选择（已下 Whisper 优先 → API → Demo）" />
+            <ComboBoxItem Content="自动选择（本地模型优先，其次为已配置的 API）" />
             <ComboBoxItem Content="本地离线 Whisper（无需 API 密钥）" />
             <ComboBoxItem Content="OpenAI 兼容转写 API（/audio/transcriptions）" />
-            <ComboBoxItem Content="Demo 示例会议转写" />
+            <ComboBoxItem Content="仅体验示例会议（不转写音频）" />
           </ComboBox>
 
           <TextBlock Grid.Row="1" Classes="muted" Text="本地模型" />

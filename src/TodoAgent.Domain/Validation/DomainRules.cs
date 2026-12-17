@@ -6,7 +6,8 @@ namespace TodoAgent.Domain.Validation;
 public static class DomainRules
 {
     public const int MaxTitleLength = 200;
-    public const int MaxNotesLength = 4000;
+    public const int MaxNotesLength = 200_000;
+    public const int MaxAgentNotesLength = 4_000;
     public const int MaxSubTaskTitleLength = 160;
     public const int MaxSubTaskCount = 50;
     public const int MaxTagLength = 32;
@@ -46,7 +47,7 @@ public static class DomainRules
         {
             throw new DomainException(
                 "NOTES_TOO_LONG",
-                $"Task notes cannot exceed {MaxNotesLength} characters.");
+                $"正文超过 {MaxNotesLength} 字，请分段保存。");
         }
 
         return normalized;

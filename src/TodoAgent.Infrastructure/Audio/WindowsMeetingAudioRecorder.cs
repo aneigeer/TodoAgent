@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
@@ -18,15 +17,16 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
 
     private readonly string _recordingsDirectory;
     private readonly ILogger? _logger;
+    private readonly Func<AudioCaptureSource, IWaveIn>? _captureFactory;
     private readonly object _sync = new();
 
     private CaptureTrack? _systemTrack;
     private CaptureTrack? _micTrack;
     private AudioCaptureSource _activeSource;
-    private Stopwatch? _recordingStopwatch;
     private bool _isRecording;
 
-    public WindowsMeetingAudioRecorder(string recordingsDirectory, ILogger? logger = null)
+    public WindowsMeetingAudioRecorder(string recordingsDirectory, ILogger? logger = null,
+        Func<AudioCaptureSource, IWaveIn>? captureFactory = null)
     {
         if (string.IsNullOrWhiteSpace(recordingsDirectory))
         {
@@ -35,9 +35,10 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
 
         _recordingsDirectory = recordingsDirectory;
         _logger = logger;
+        _captureFactory = captureFactory;
     }
 
-    public bool IsSupported => OperatingSystem.IsWindows();
+    public bool IsSupported => _captureFactory is not null || OperatingSystem.IsWindows();
 
     public bool IsRecording
     {
@@ -58,7 +59,7 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (!OperatingSystem.IsWindows())
+        if (!IsSupported)
         {
             throw new PlatformNotSupportedException("实时会议录音目前仅支持 Windows（WASAPI），其他平台请导入 .wav 文件。");
         }
@@ -109,7 +110,6 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
                 _systemTrack = sysTrack;
                 _micTrack = micTrack;
                 _activeSource = source;
-                _recordingStopwatch = Stopwatch.StartNew();
                 _isRecording = true;
             }
             catch
@@ -129,7 +129,6 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
         CaptureTrack? sysTrack;
         CaptureTrack? micTrack;
         AudioCaptureSource source;
-        TimeSpan duration;
 
         lock (_sync)
         {
@@ -141,72 +140,78 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
             sysTrack = _systemTrack;
             micTrack = _micTrack;
             source = _activeSource;
-            duration = _recordingStopwatch?.Elapsed ?? TimeSpan.Zero;
 
             _systemTrack = null;
             _micTrack = null;
-            _recordingStopwatch = null;
             _isRecording = false;
         }
 
-        var tempFiles = new List<string>();
+        var tracks = new[] { sysTrack, micTrack }.OfType<CaptureTrack>().ToArray();
+        var finalPath = Path.Combine(_recordingsDirectory, $"meeting-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.wav");
+        var staging = finalPath + ".partial";
         try
         {
-            if (sysTrack is not null)
+            try
             {
-                await sysTrack.StopAsync(cancellationToken).ConfigureAwait(false);
-                tempFiles.Add(sysTrack.FilePath);
+                await Task.WhenAll(tracks.Select(track => track.StopAsync(cancellationToken))).ConfigureAwait(false);
+            }
+            finally
+            {
+                // Close both writers and finalize WAV headers before opening the readers.
+                try { sysTrack?.Dispose(); }
+                finally { micTrack?.Dispose(); }
             }
 
-            if (micTrack is not null)
+            var inputs = tracks.Select(track => track.FilePath).ToList();
+            await Task.Run(() => MixAndNormalizeTo16kMonoWav(inputs, staging), cancellationToken)
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            var duration = GetWavDuration(staging);
+            if (duration <= TimeSpan.Zero)
             {
-                await micTrack.StopAsync(cancellationToken).ConfigureAwait(false);
-                tempFiles.Add(micTrack.FilePath);
+                throw new InvalidDataException("未采集到有效音频，请检查录音设备。");
             }
 
-            var validInputs = tempFiles
-                .Where(path => File.Exists(path) && new FileInfo(path).Length > 128)
-                .ToList();
-
-            var finalPath = Path.Combine(
-                _recordingsDirectory,
-                $"meeting-{DateTime.Now:yyyyMMdd-HHmmss}.wav");
-
-            if (validInputs.Count == 0)
+            var length = new FileInfo(staging).Length;
+            File.Move(staging, finalPath);
+            foreach (var input in inputs)
             {
-                // Write a minimal valid 16kHz mono silent WAV so downstream checks can cleanly report silence.
-                WriteSilentWav(finalPath, TimeSpan.FromSeconds(1));
-            }
-            else
-            {
-                await Task.Run(() => MixAndNormalizeTo16kMonoWav(validInputs, finalPath), cancellationToken)
-                    .ConfigureAwait(false);
+                TryDeleteFile(input);
             }
 
-            var fileInfo = new FileInfo(finalPath);
-            var actualDuration = GetWavDuration(finalPath);
-            if (actualDuration <= TimeSpan.Zero)
-            {
-                actualDuration = duration;
-            }
-
-            _logger?.Information(
-                "Stopped meeting recording: Path={Path} Duration={Duration} Bytes={Bytes}",
-                finalPath,
-                actualDuration,
-                fileInfo.Length);
-
-            return new AudioCaptureResult(finalPath, actualDuration, source, fileInfo.Length);
+            _logger?.Information("Stopped meeting recording: Path={Path} Duration={Duration} Bytes={Bytes}",
+                finalPath, duration, length);
+            return new AudioCaptureResult(finalPath, duration, source, length);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new IOException($"{ex.Message} 原始音轨保留在 {_recordingsDirectory}", ex);
         }
         finally
         {
-            sysTrack?.Dispose();
-            micTrack?.Dispose();
-            foreach (var temp in tempFiles)
+            TryDeleteFile(staging);
+        }
+    }
+
+    public static bool HasAudioSignal(string path, CancellationToken cancellationToken = default)
+    {
+        using var reader = new WaveFileReader(path);
+        var samples = reader.ToSampleProvider();
+        var buffer = new float[4096 * reader.WaveFormat.Channels];
+        int count;
+        while ((count = samples.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            for (var i = 0; i < count; i++)
             {
-                TryDeleteFile(temp);
+                if (float.IsFinite(buffer[i]) && Math.Abs(buffer[i]) > 0.0001f)
+                {
+                    return true;
+                }
             }
         }
+
+        return false;
     }
 
     /// <summary>
@@ -251,7 +256,7 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
     {
         try
         {
-            var capture = new WasapiLoopbackCapture();
+            var capture = _captureFactory?.Invoke(AudioCaptureSource.SystemAudioOnly) ?? new WasapiLoopbackCapture();
             return new CaptureTrack(capture, filePath);
         }
         catch (Exception ex)
@@ -265,7 +270,7 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
     {
         try
         {
-            var capture = new WasapiCapture();
+            var capture = _captureFactory?.Invoke(AudioCaptureSource.MicrophoneOnly) ?? new WasapiCapture();
             return new CaptureTrack(capture, filePath);
         }
         catch (Exception ex)
@@ -312,8 +317,7 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
 
             if (providers.Count == 0)
             {
-                WriteSilentWav(outputPath, TimeSpan.FromSeconds(1));
-                return;
+                throw new InvalidDataException("音轨为空，请检查录音设备。");
             }
 
             ISampleProvider finalProvider = providers.Count == 1
@@ -340,20 +344,6 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
                 reader.Dispose();
             }
         }
-    }
-
-    private static void WriteSilentWav(string outputPath, TimeSpan duration)
-    {
-        var directory = Path.GetDirectoryName(outputPath);
-        if (!string.IsNullOrWhiteSpace(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        var format = new WaveFormat(TargetSampleRate, 16, 1);
-        using var writer = new WaveFileWriter(outputPath, format);
-        var byteCount = (int)(format.AverageBytesPerSecond * duration.TotalSeconds);
-        writer.Write(new byte[Math.Max(byteCount, 3200)], 0, Math.Max(byteCount, 3200));
     }
 
     private static void TryDeleteFile(string path)
@@ -396,21 +386,7 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
         public async Task StopAsync(CancellationToken cancellationToken)
         {
             _capture.StopRecording();
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
-            try
-            {
-                await _stoppedTcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                // Proceed to flush/dispose safely.
-            }
-
-            lock (_writeSync)
-            {
-                _writer.Flush();
-            }
+            await _stoppedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
         }
 
         public void Dispose()
@@ -450,7 +426,14 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
 
         private void OnRecordingStopped(object? sender, StoppedEventArgs e)
         {
-            _stoppedTcs.TrySetResult();
+            if (e.Exception is { } error)
+            {
+                _stoppedTcs.TrySetException(error);
+            }
+            else
+            {
+                _stoppedTcs.TrySetResult();
+            }
         }
     }
 }

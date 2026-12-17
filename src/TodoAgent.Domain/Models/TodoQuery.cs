@@ -34,4 +34,6 @@ public sealed record TodoQuery
     public int Limit { get; init; }
 
     public Guid? AssigneeId { get; init; }
+
+    public bool IncludeUnassigned { get; init; }
 }

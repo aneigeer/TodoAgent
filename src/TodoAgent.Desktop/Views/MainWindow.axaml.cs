@@ -187,6 +187,14 @@ public sealed partial class MainWindow : Window
         ComposeNote();
     }
 
+    private void OnAssistantKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter || !e.KeyModifiers.HasFlag(KeyModifiers.Control)) return;
+        var command = _viewModel.IsTeamSection ? _viewModel.RunTeamDelegationCommand : _viewModel.RunAgentPlanCommand;
+        if (command.CanExecute(null)) command.Execute(null);
+        e.Handled = true;
+    }
+
     private void OnNoteKeyDown(object? sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter && e.KeyModifiers.HasFlag(KeyModifiers.Shift)

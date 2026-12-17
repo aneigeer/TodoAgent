@@ -33,7 +33,7 @@ public interface ITodoReadRepository
     Task<WorkloadSummary> GetWorkloadSummaryAsync(
         DateOnly today,
         Guid? assigneeId = null,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default, bool includeUnassigned = false);
 
     Task<IReadOnlyList<TeamMember>> ListTeamMembersAsync(
         bool activeOnly = true,

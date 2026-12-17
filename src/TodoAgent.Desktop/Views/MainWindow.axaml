@@ -5,6 +5,7 @@
         x:Class="TodoAgent.Desktop.Views.MainWindow"
         x:DataType="vm:MainWindowViewModel"
         Title="{Binding Title}"
+        Icon="/Assets/TodoAgent.png"
         Width="1240" Height="780" MinWidth="960" MinHeight="620"
         WindowStartupLocation="CenterScreen">
   <Window.Styles>
@@ -64,6 +65,58 @@
       <Setter Property="Stroke" Value="{DynamicResource DangerBrush}" />
       <Setter Property="Fill" Value="{DynamicResource DangerBrush}" />
     </Style>
+    <Style Selector="Button.assistant-tab">
+      <Setter Property="Padding" Value="17,6" />
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+    </Style>
+    <Style Selector="Button.assistant-tab.active">
+      <Setter Property="Background" Value="{DynamicResource CardBgBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+    <Style Selector="Button.suggestion">
+      <Setter Property="Padding" Value="11,8" />
+      <Setter Property="HorizontalAlignment" Value="Left" />
+      <Setter Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+      <Setter Property="CornerRadius" Value="10" />
+    </Style>
+    <Style Selector="Button.suggestion TextBlock">
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <Style Selector="Button.suggestion Path">
+      <Setter Property="Stroke" Value="{DynamicResource AccentBrush}" />
+    </Style>
+    <Style Selector="Border.composer">
+      <Setter Property="CornerRadius" Value="16" />
+      <Setter Property="Padding" Value="14,10,10,10" />
+      <Setter Property="Background" Value="{DynamicResource CardBgBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource HairlineBorderBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="BoxShadow" Value="0 3 10 0 #09000000" />
+    </Style>
+    <Style Selector="Border.composer:focus-within">
+      <Setter Property="BorderBrush" Value="{DynamicResource MutedIconBrush}" />
+    </Style>
+    <Style Selector="Button.send">
+      <Setter Property="Width" Value="32" />
+      <Setter Property="Height" Value="32" />
+      <Setter Property="CornerRadius" Value="16" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="Background" Value="{DynamicResource TextPrimaryBrush}" />
+      <Setter Property="HorizontalAlignment" Value="Right" />
+    </Style>
+    <Style Selector="Button.send:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource AccentBrush}" />
+    </Style>
+    <Style Selector="TextBlock.assistant-title">
+      <Setter Property="FontSize" Value="19" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="HorizontalAlignment" Value="Center" />
+      <Setter Property="Margin" Value="0,0,0,10" />
+    </Style>
   </Window.Styles>
 
   <Grid>
@@ -75,14 +128,7 @@
                 BorderBrush="{DynamicResource HairlineBorderBrush}" BorderThickness="0,0,1,0">
           <Grid RowDefinitions="60,*,Auto">
             <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center" Margin="5,0">
-              <Border Width="32" Height="32" RenderTransform="scale(0.84)" CornerRadius="8" Background="White" BoxShadow="0 1 4 0 #23000000">
-                <Grid>
-                  <Border Background="#FFCA36" Height="10" CornerRadius="8,8,0,0" VerticalAlignment="Top" />
-                  <Path Data="M6 17 L8 19 L12 14 M6 24 L8 26 L12 21" Stroke="#DB9600" StrokeThickness="1.6"
-                        StrokeLineCap="Round" StrokeJoin="Round" />
-                  <Path Data="M16 17 H26 M16 24 H26" Stroke="#98989D" StrokeThickness="1.6" StrokeLineCap="Round" />
-                </Grid>
-              </Border>
+              <Image Source="/Assets/TodoAgent.png" Width="32" Height="32" RenderOptions.BitmapInterpolationMode="HighQuality" />
               <TextBlock Text="TodoAgent" FontSize="17" FontWeight="Bold" VerticalAlignment="Center" />
             </StackPanel>
             <ScrollViewer Grid.Row="1">
@@ -379,8 +425,7 @@
                     <TextBlock Classes="heading" Text="待办清单" Foreground="{DynamicResource AccentBrush}" />
                     <TextBlock Classes="muted" Text="{Binding SelectedTask.SubTaskProgressDisplay}" />
                   </StackPanel>
-                  <Button Grid.Column="2" Click="OnExtractClick" IsEnabled="{Binding !IsAgentRunning}"
-                          IsVisible="{Binding !HasPendingPlan}"
+                  <Button Grid.Column="2" Click="OnExtractClick" IsVisible="{Binding CanStartAssistantAction}"
                           ToolTip.Tip="从选中文字或整篇正文中提取待办 (Ctrl+Shift+Enter)">
                     <StackPanel Orientation="Horizontal" Spacing="3">
                       <Path Classes="glyph small" Data="M10 3 Q11 11 18 12 Q11 13 10 21 Q9 13 2 12 Q9 11 10 3Z M19 2 V8 M16 5 H22" Stroke="{DynamicResource AccentBrush}" />
@@ -510,7 +555,7 @@
 
       <Border Grid.Column="2" Width="358" Background="{DynamicResource SidebarBgBrush}"
               IsVisible="{Binding IsAgentSelected}" BorderThickness="1,0,0,0" BorderBrush="{DynamicResource HairlineBorderBrush}">
-        <Grid RowDefinitions="60,*">
+        <Grid RowDefinitions="56,Auto,Auto,*,Auto">
           <Grid ColumnDefinitions="Auto,*,Auto" Margin="18,0,12,0" ColumnSpacing="10">
             <TextBlock Text="AI 助手" Classes="heading" />
             <TextBlock Grid.Column="1" Classes="muted" FontSize="12" Text="{Binding ModeBadgeText}" TextTrimming="CharacterEllipsis" />
@@ -518,140 +563,176 @@
               <Path Classes="glyph small" Data="M6 6 L18 18 M18 6 L6 18"  />
             </Button>
           </Grid>
-          <ScrollViewer x:Name="AgentScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto">
-            <StackPanel Margin="16,8,16,22" Spacing="12">
-              <StackPanel IsVisible="{Binding !HasPendingPlan}" Spacing="12">
-                <!-- Enterprise Leader AI Task Split & Workload-Balanced Delegation -->
-                <StackPanel IsVisible="{Binding IsEnterpriseLeader}" Spacing="8" Margin="0,4,0,0">
-                  <Grid ColumnDefinitions="*,Auto">
-                    <TextBlock Classes="heading" Text="👑 团队任务拆分与下发" />
-                    <Button Grid.Column="1" Classes="chip-btn" Padding="7,3" FontSize="11"
-                            Content="成员/联机" Click="OnOpenTeamSyncClick" />
-                  </Grid>
-                  <TextBlock Classes="muted" FontSize="12" TextWrapping="Wrap"
-                             Text="AI 自动读取成员技能与当前负载，拆分并推荐指派；确认前可在 Diff 卡片里微调指派人，并实时推送到在线下属端。" />
-                  <Button Classes="chip-btn" Background="{DynamicResource CardBgBrush}" HorizontalAlignment="Stretch"
-                          HorizontalContentAlignment="Left" Padding="10,8"
-                          Content="⚡ 示例：拆分本周版本目标并按负载下发全员"
-                          IsEnabled="{Binding !IsMeetingBusy}"
-                          Command="{Binding RunSampleTeamDelegationCommand}" />
-                  <TextBox Text="{Binding DelegationGoalPrompt}" Background="{DynamicResource CardBgBrush}"
-                           AcceptsReturn="True" VerticalContentAlignment="Top" TextWrapping="Wrap"
-                           Height="76" Watermark="输入项目目标，或每行写一件待下发事项…" />
-                  <Button Classes="primary-btn" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
-                          Content="AI 拆分并推荐指派"
-                          IsEnabled="{Binding !IsMeetingBusy}"
-                          Command="{Binding RunTeamDelegationCommand}" />
-                  <Border Classes="rule" Margin="0,6,0,2" />
-                </StackPanel>
+          <Border Grid.Row="1" HorizontalAlignment="Center" Padding="3" Margin="0,0,0,8"
+                  CornerRadius="11" Background="{DynamicResource HoverBrush}" IsVisible="{Binding CanStartAssistantAction}">
+            <StackPanel Orientation="Horizontal" Spacing="2">
+              <Button Classes="assistant-tab" Classes.active="{Binding IsNotesSection}" Content="便签"
+                      Command="{Binding SelectAssistantSectionCommand}" CommandParameter="Notes" />
+              <Button Classes="assistant-tab" Classes.active="{Binding IsMeetingSection}" Content="会议"
+                      Command="{Binding SelectAssistantSectionCommand}" CommandParameter="Meeting" />
+              <Button Classes="assistant-tab" Classes.active="{Binding IsTeamSection}" Content="团队"
+                      IsVisible="{Binding IsEnterpriseLeader}" Command="{Binding SelectAssistantSectionCommand}" CommandParameter="Team" />
+            </StackPanel>
+          </Border>
 
-                <!-- Meeting Audio Recording -> ASR -> Guarded Action Extraction -->
-                <StackPanel Spacing="8" Margin="0,4,0,0">
-                  <Grid ColumnDefinitions="*,Auto">
-                    <TextBlock Classes="heading" Text="会议录音转待办" />
-                    <TextBlock Grid.Column="1" Classes="muted" FontSize="11" VerticalAlignment="Center"
-                               Text="{Binding SpeechEngineBadgeText}" />
-                  </Grid>
-                  <ComboBox SelectedIndex="{Binding MeetingCaptureSourceIndex}"
-                            IsEnabled="{Binding !IsMeetingBusy}"
-                            HorizontalAlignment="Stretch"
-                            FontSize="12"
-                            ToolTip.Tip="选择录音来源：线上会议选「系统会议音 + 麦克风」">
-                    <ComboBoxItem Content="系统会议音 + 麦克风（Zoom/Teams/腾讯会议）" />
-                    <ComboBoxItem Content="仅系统会议音（WASAPI Loopback）" />
-                    <ComboBoxItem Content="仅麦克风" />
-                  </ComboBox>
-                  <Button Classes="primary-btn"
-                          HorizontalAlignment="Stretch"
-                          HorizontalContentAlignment="Center"
-                          IsEnabled="{Binding !IsTranscribing}"
-                          Content="{Binding MeetingRecordButtonText}"
-                          Command="{Binding ToggleMeetingRecordingCommand}" />
-                  <Grid ColumnDefinitions="*,*" ColumnSpacing="6">
-                    <Button Grid.Column="0" Classes="chip-btn" Background="{DynamicResource CardBgBrush}"
-                            HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
-                            Content="导入 WAV 音频"
-                            IsEnabled="{Binding !IsMeetingBusy}"
-                            Click="OnImportAudioClick" />
-                    <Button Grid.Column="1" Classes="chip-btn" Background="{DynamicResource CardBgBrush}"
-                            HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
-                            Content="试用示例会议"
-                            IsEnabled="{Binding !IsMeetingBusy}"
-                            Command="{Binding RunSampleMeetingDemoCommand}" />
-                  </Grid>
+          <StackPanel Grid.Row="2" Margin="18,0,18,0" Spacing="8">
+            <Button IsVisible="{Binding IsMeetingRecording}" Background="{DynamicResource DangerSoftBrush}"
+                    HorizontalAlignment="Stretch" Command="{Binding ToggleMeetingRecordingCommand}" Padding="8,12">
+              <StackPanel Orientation="Horizontal" Spacing="9">
+                <Border Width="11" Height="11" CornerRadius="2" Background="{DynamicResource DangerBrush}" />
+                <TextBlock Text="{Binding MeetingRecordButtonText}" Foreground="{DynamicResource DangerBrush}" />
+              </StackPanel>
+            </Button>
+            <ProgressBar Height="2" IsVisible="{Binding IsAgentRunning}" IsIndeterminate="True" />
+            <ProgressBar Height="2" IsVisible="{Binding IsTranscribing}" IsIndeterminate="True" />
+            <Button HorizontalAlignment="Center" IsVisible="{Binding IsAgentRunning}" Command="{Binding CancelAgentPlanCommand}" Content="取消生成" />
+            <Button HorizontalAlignment="Center" IsVisible="{Binding IsTranscribing}" Command="{Binding CancelAgentPlanCommand}" Content="取消转写" />
+          </StackPanel>
 
-                  <StackPanel IsVisible="{Binding HasMeetingTranscript}" Spacing="6" Margin="0,4,0,0">
-                    <TextBlock Classes="muted" Text="会议转写纪要（可微调后再提取）" FontSize="11" />
-                    <TextBox Text="{Binding MeetingTranscript}"
-                             Background="{DynamicResource CardBgBrush}"
-                             AcceptsReturn="True"
-                             TextWrapping="Wrap"
-                             VerticalContentAlignment="Top"
-                             Height="104"
-                             FontSize="12" />
-                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
-                      <Button Grid.Column="0" Classes="chip-btn" Background="{DynamicResource CardBgBrush}"
-                              HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
-                              Content="重新提取会议待办"
-                              IsEnabled="{Binding !IsMeetingBusy}"
-                              Command="{Binding ExtractTodosFromMeetingCommand}" />
-                      <Button Grid.Column="1" Classes="chip-btn" Background="{DynamicResource CardBgBrush}"
-                              Content="存为便签"
-                              IsEnabled="{Binding !IsMeetingBusy}"
-                              Command="{Binding SaveMeetingTranscriptAsNoteCommand}" />
-                    </Grid>
+          <ScrollViewer x:Name="AgentScroll" Grid.Row="3" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Margin="18,12,18,24" Spacing="12">
+              <StackPanel IsVisible="{Binding IsMeetingRecording}" HorizontalAlignment="Center" Margin="0,76,0,0" Spacing="14">
+                <Path Data="M0 16 V24 M8 10 V30 M16 3 V37 M24 13 V27 M32 0 V40 M40 10 V30 M48 5 V35 M56 12 V28 M64 16 V24"
+                      Stroke="{DynamicResource DangerBrush}" StrokeThickness="3" StrokeLineCap="Round" HorizontalAlignment="Center" />
+                <TextBlock Text="正在录音" Classes="assistant-title" Margin="0,10,0,0" />
+                <TextBlock Text="{Binding RecordingSourceLabel}" Classes="muted" HorizontalAlignment="Center" />
+              </StackPanel>
+              <TextBlock IsVisible="{Binding IsAgentRunning}" Classes="assistant-title" Margin="0,76,0,0" Text="正在整理待办…" />
+              <TextBlock IsVisible="{Binding IsTranscribing}" Classes="assistant-title" Margin="0,76,0,0" Text="正在转写会议…" />
+              <TextBlock IsVisible="{Binding IsChangingRecording}" Classes="muted" HorizontalAlignment="Center" Text="正在处理录音…" />
+              <StackPanel IsVisible="{Binding CanStartAssistantAction}">
+                <StackPanel IsVisible="{Binding IsNotesSection}" Margin="0,76,0,0" Spacing="16">
+                  <TextBlock Text="有什么我可以帮你的？" Classes="assistant-title" />
+                    <Border Classes="composer">
+                      <Grid RowDefinitions="Auto,Auto" RowSpacing="6">
+                        <TextBox Classes="paper" Text="{Binding AgentPrompt}" Watermark="说说你想整理的事…"
+                                 AcceptsReturn="True" TextWrapping="Wrap" FontSize="15" LineHeight="23"
+                                 MinHeight="68" MaxHeight="172" VerticalContentAlignment="Top" KeyDown="OnAssistantKeyDown" />
+                        <TextBlock Grid.Row="1" Classes="muted" FontSize="12" Text="Ctrl+Enter 发送" />
+                        <Button Grid.Row="1" Classes="send" Command="{Binding RunAgentPlanCommand}"
+                                ToolTip.Tip="生成待办建议 (Ctrl+Enter)" AutomationProperties.Name="生成待办建议">
+                          <Path Data="M2 9 L9 2 L16 9 M9 2 V17" Stroke="{DynamicResource AppBgBrush}"
+                                StrokeThickness="2" StrokeLineCap="Round" StrokeJoin="Round" />
+                        </Button>
+                      </Grid>
+                    </Border>
+                  <StackPanel Spacing="8">
+                    <Button Classes="suggestion" Click="OnExtractClick" IsVisible="{Binding HasSelectedTask}">
+                      <StackPanel Orientation="Horizontal" Spacing="7">
+                        <Path Classes="glyph small" Data="M4 12 H19 M13 6 L19 12 L13 18" />
+                        <TextBlock Text="从当前便签提取待办" />
+                      </StackPanel>
+                    </Button>
+                    <Button Classes="suggestion" Command="{Binding RunSampleOverdueTriageCommand}">
+                      <StackPanel Orientation="Horizontal" Spacing="7">
+                        <Path Classes="glyph small" Data="M4 12 H19 M13 6 L19 12 L13 18" />
+                        <TextBlock Text="整理逾期任务，安排今天" />
+                      </StackPanel>
+                    </Button>
+                    <Button Classes="suggestion" Command="{Binding RunSampleSplitComplexTaskCommand}">
+                      <StackPanel Orientation="Horizontal" Spacing="7">
+                        <Path Classes="glyph small" Data="M4 12 H19 M13 6 L19 12 L13 18" />
+                        <TextBlock Text="把复杂任务拆成小步骤" />
+                      </StackPanel>
+                    </Button>
                   </StackPanel>
                 </StackPanel>
 
-                <Border Classes="rule" Margin="0,4" />
-                <TextBlock Classes="heading" Text="从便签到待办" />
-                <TextBlock Classes="muted" Text="选中几行或使用整篇正文，先预览，再勾选要添加的待办。" TextWrapping="Wrap" />
-                <Button Classes="primary-btn" HorizontalAlignment="Stretch" Click="OnExtractClick"
-                        IsEnabled="{Binding !IsAgentRunning}" Content="从当前便签提取待办" />
-                <Border Classes="rule" Margin="0,8" />
-                <TextBlock Classes="heading" Text="规划任务" />
-                <StackPanel Spacing="6">
-                  <Button Classes="chip-btn" Background="{DynamicResource CardBgBrush}" HorizontalAlignment="Stretch"
-                          HorizontalContentAlignment="Left" Padding="12,9" Content="整理逾期任务，重排今日优先级"
-                          IsEnabled="{Binding !IsAgentRunning}" Command="{Binding RunSampleOverdueTriageCommand}" />
-                  <Button Classes="chip-btn" Background="{DynamicResource CardBgBrush}" HorizontalAlignment="Stretch"
-                          HorizontalContentAlignment="Left" Padding="12,9" Content="把最复杂的任务拆成可执行的子任务"
-                          IsEnabled="{Binding !IsAgentRunning}" Command="{Binding RunSampleSplitComplexTaskCommand}" />
+                <StackPanel IsVisible="{Binding IsMeetingSection}" Spacing="14" Margin="0,24,0,0">
+                  <TextBlock Text="整理会议待办" Classes="assistant-title" />
+                  <Border Classes="composer" Padding="12">
+                    <StackPanel Spacing="10">
+                      <Grid ColumnDefinitions="Auto,*">
+                        <TextBlock Classes="muted" Text="声音来源" FontSize="12" />
+                        <Button Grid.Column="1" HorizontalAlignment="Right" FontSize="12" Padding="6,4"
+                                Foreground="{DynamicResource AccentBrush}" Click="OnOpenSettingsClick"
+                                Content="{Binding SpeechEngineBadgeText}" ToolTip.Tip="打开语音转写设置" />
+                      </Grid>
+                      <ComboBox SelectedIndex="{Binding MeetingCaptureSourceIndex}" HorizontalAlignment="Stretch" FontSize="13">
+                        <ComboBoxItem Content="系统声音和麦克风" />
+                        <ComboBoxItem Content="仅系统声音" />
+                        <ComboBoxItem Content="仅麦克风" />
+                      </ComboBox>
+                      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                        <Button HorizontalAlignment="Stretch" Classes="chip-btn"
+                                Command="{Binding ToggleMeetingRecordingCommand}" Padding="10,9">
+                          <StackPanel Orientation="Horizontal" Spacing="7">
+                            <Ellipse Width="9" Height="9" Fill="{DynamicResource DangerBrush}" />
+                            <TextBlock Text="开始录音" FontSize="13" />
+                          </StackPanel>
+                        </Button>
+                        <Button Grid.Column="1" Classes="chip-btn" Content="导入 WAV" Click="OnImportAudioClick" Padding="14,9" />
+                      </Grid>
+                    </StackPanel>
+                  </Border>
+                  <Border Classes="composer">
+                    <StackPanel Spacing="10">
+                      <TextBox Text="{Binding MeetingTranscript}" Classes="paper" Watermark="也可以在这里粘贴会议纪要…"
+                               MinHeight="92" MaxHeight="200" FontSize="14" LineHeight="22" TextWrapping="Wrap"
+                               VerticalContentAlignment="Top" AcceptsReturn="True" />
+                      <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding HasMeetingTranscript}">
+                        <Button HorizontalAlignment="Left" FontSize="13" Content="存为便签" Command="{Binding SaveMeetingTranscriptAsNoteCommand}" />
+                        <Button Grid.Column="1" Classes="chip-btn" Content="提取待办" Command="{Binding ExtractTodosFromMeetingCommand}" />
+                      </Grid>
+                    </StackPanel>
+                  </Border>
+                    <Button Classes="suggestion" Command="{Binding RunSampleMeetingDemoCommand}">
+                      <StackPanel Orientation="Horizontal" Spacing="7">
+                        <Path Classes="glyph small" Data="M4 12 H19 M13 6 L19 12 L13 18" />
+                        <TextBlock Text="试试示例会议" />
+                      </StackPanel>
+                    </Button>
                 </StackPanel>
-                <TextBox Text="{Binding AgentPrompt}" Background="{DynamicResource CardBgBrush}" AcceptsReturn="True"
-                         VerticalContentAlignment="Top" TextWrapping="Wrap" Height="100" Watermark="输入规划要求…" />
-                <Button Classes="chip-btn" Background="{DynamicResource CardBgBrush}" HorizontalAlignment="Stretch"
-                        IsEnabled="{Binding !IsAgentRunning}" Content="生成变更提案" Command="{Binding RunAgentPlanCommand}" />
-                <Button HorizontalAlignment="Center" Content="取消" IsVisible="{Binding IsAgentRunning}"
-                        Command="{Binding CancelAgentPlanCommand}" />
+
+                <StackPanel IsVisible="{Binding IsTeamSection}" Margin="0,76,0,0" Spacing="16">
+                  <TextBlock Text="团队接下来要做什么？" Classes="assistant-title" />
+                    <Border Classes="composer">
+                      <Grid RowDefinitions="Auto,Auto" RowSpacing="6">
+                        <TextBox Classes="paper" Text="{Binding DelegationGoalPrompt}" Watermark="写下团队目标和截止时间…"
+                                 AcceptsReturn="True" TextWrapping="Wrap" FontSize="15" LineHeight="23"
+                                 MinHeight="68" MaxHeight="172" VerticalContentAlignment="Top" KeyDown="OnAssistantKeyDown" />
+                        <TextBlock Grid.Row="1" Classes="muted" FontSize="12" Text="根据成员技能和任务量分工" />
+                        <Button Grid.Row="1" Classes="send" Command="{Binding RunTeamDelegationCommand}"
+                                ToolTip.Tip="生成分工建议 (Ctrl+Enter)" AutomationProperties.Name="生成分工建议">
+                          <Path Data="M2 9 L9 2 L16 9 M9 2 V17" Stroke="{DynamicResource AppBgBrush}"
+                                StrokeThickness="2" StrokeLineCap="Round" StrokeJoin="Round" />
+                        </Button>
+                      </Grid>
+                    </Border>
+                    <Button Classes="suggestion" Command="{Binding RunSampleTeamDelegationCommand}">
+                      <StackPanel Orientation="Horizontal" Spacing="7">
+                        <Path Classes="glyph small" Data="M4 12 H19 M13 6 L19 12 L13 18" />
+                        <TextBlock Text="试试项目发布分工" />
+                      </StackPanel>
+                    </Button>
+                    <Button Classes="suggestion" Click="OnOpenTeamSyncClick">
+                      <StackPanel Orientation="Horizontal" Spacing="7">
+                        <Path Classes="glyph small" Data="M4 12 H19 M13 6 L19 12 L13 18" />
+                        <TextBlock Text="管理成员和连接" />
+                      </StackPanel>
+                    </Button>
+                </StackPanel>
               </StackPanel>
-              <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsMeetingBusy}" Height="3" />
 
               <!-- Validation / Execution Error Banner -->
               <Border IsVisible="{Binding AgentErrorMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
                       Background="{DynamicResource DangerSoftBrush}"
                       CornerRadius="8"
                       Padding="10,8">
-                <TextBlock Text="{Binding AgentErrorMessage}"
+                <SelectableTextBlock Text="{Binding AgentErrorMessage}"
                            Foreground="{DynamicResource DangerBrush}"
                            FontSize="12"
                            TextWrapping="Wrap" />
               </Border>
 
-              <!-- Human-in-the-loop Diff Proposal Card -->
-              <Border IsVisible="{Binding HasPendingPlan}"
-                      Background="{DynamicResource AppBgBrush}"
-                      BorderBrush="{DynamicResource HairlineBorderBrush}"
-                      BorderThickness="1"
-                      CornerRadius="10"
-                      Padding="12">
+              <Border IsVisible="{Binding HasPendingPlan}">
                 <StackPanel Spacing="10">
                   <DockPanel>
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="4">
                       <Button Classes="chip-btn" Content="全选" Command="{Binding SelectAllProposalsCommand}" />
                       <Button Classes="chip-btn" Content="全不选" Command="{Binding DeselectAllProposalsCommand}" />
                     </StackPanel>
-                    <TextBlock Text="确认待办与变更" FontSize="13" FontWeight="Bold" VerticalAlignment="Center" />
+                    <TextBlock Text="确认变更" FontSize="13" FontWeight="Bold" VerticalAlignment="Center" />
                   </DockPanel>
 
                   <TextBlock Text="{Binding CurrentPlanSummary}"
@@ -665,11 +746,11 @@
                         <Border Background="{DynamicResource CardBgBrush}"
                                 BorderBrush="{DynamicResource HairlineBorderBrush}"
                                 BorderThickness="1"
-                                CornerRadius="8"
-                                Padding="10,8"
+                                CornerRadius="12"
+                                Padding="12,10"
                                 Margin="0,0,0,8">
                           <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8">
-                            <CheckBox Grid.Column="0"
+                            <CheckBox Grid.Column="0" MinWidth="22"
                                       IsChecked="{Binding IsSelected}"
                                       VerticalAlignment="Top" />
 
@@ -695,23 +776,27 @@
                                   <DataTemplate x:DataType="x:String">
                                     <TextBlock Text="{Binding}"
                                                FontSize="12"
-                                               Foreground="{DynamicResource SuccessBrush}"
+                                               Foreground="{DynamicResource TextSecondaryBrush}"
                                                TextWrapping="Wrap"
                                                Margin="0,1" />
                                   </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                               </ItemsControl>
 
-                              <TextBlock Text="{Binding Rationale}"
-                                         IsVisible="{Binding HasRationale}"
-                                         FontSize="12"
-                                         Foreground="{DynamicResource TextSecondaryBrush}"
-                                         TextWrapping="Wrap"
-                                         Margin="0,2,0,0" />
+                              <Button IsVisible="{Binding HasDetails}" Padding="0,3" FontSize="12"
+                                      Foreground="{DynamicResource AccentBrush}" Content="查看详情">
+                                <Button.Flyout>
+                                  <Flyout>
+                                    <ScrollViewer MaxHeight="250" HorizontalScrollBarVisibility="Disabled">
+                                      <TextBlock MaxWidth="260" TextWrapping="Wrap" Text="{Binding DetailText}" />
+                                    </ScrollViewer>
+                                  </Flyout>
+                                </Button.Flyout>
+                              </Button>
 
                               <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,4,0,0"
                                           IsVisible="{Binding CanPickAssignee}">
-                                <TextBlock Text="指派给：" Classes="muted" FontSize="12" VerticalAlignment="Center" />
+                                <TextBlock Text="指派给" Classes="muted" FontSize="12" VerticalAlignment="Center" />
                                 <ComboBox ItemsSource="{Binding AvailableAssignees}"
                                           SelectedItem="{Binding SelectedAssignee}"
                                           MinWidth="128"
@@ -724,19 +809,6 @@
                     </ItemsControl.ItemTemplate>
                   </ItemsControl>
 
-                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
-                    <Button Grid.Column="0"
-                            Classes="primary-btn"
-                            HorizontalAlignment="Stretch"
-                            HorizontalContentAlignment="Center"
-                            Content="{Binding ApplyProposalButtonText}"
-                            IsEnabled="{Binding CanApplyProposal}"
-                            Command="{Binding ApplySelectedProposalsCommand}" />
-                    <Button Grid.Column="1"
-                            Classes="chip-btn"
-                            Content="放弃"
-                            Command="{Binding DismissProposalCommand}" />
-                  </Grid>
                 </StackPanel>
               </Border>
 
@@ -785,7 +857,19 @@
               </Expander>
             </StackPanel>
           </ScrollViewer>
-
+          <Grid Grid.Row="4" Margin="18,8,18,18" IsVisible="{Binding HasPendingPlan}" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+            <Button Grid.Column="0"
+                    Classes="primary-btn"
+                    HorizontalAlignment="Stretch"
+                    HorizontalContentAlignment="Center"
+                    Content="{Binding ApplyProposalButtonText}"
+                    IsEnabled="{Binding CanApplyProposal}"
+                    Command="{Binding ApplySelectedProposalsCommand}" />
+            <Button Grid.Column="1"
+                    Classes="chip-btn"
+                    Content="放弃"
+                    Command="{Binding DismissProposalCommand}" />
+          </Grid>
         </Grid>
       </Border>
     </Grid>
@@ -798,7 +882,9 @@
             <TextBlock Text="返回" VerticalAlignment="Center" />
           </StackPanel>
         </Button>
-        <TextBlock Grid.Column="1" Classes="muted" HorizontalAlignment="Center" Text="新建便签" />
+        <TextBlock Grid.Column="1" Classes="muted" HorizontalAlignment="Center" IsVisible="{Binding !IsMeetingRecording}" Text="新建便签" />
+        <Button Grid.Column="1" HorizontalAlignment="Center" IsVisible="{Binding IsMeetingRecording}"
+                Content="{Binding MeetingToolbarLabel}" Command="{Binding ToggleMeetingRecordingCommand}" Foreground="{DynamicResource DangerBrush}" />
         <Button Grid.Column="2" Classes="primary-btn" Content="保存便签" Command="{Binding SaveNewNoteCommand}" ToolTip.Tip="保存 (Ctrl+S)" />
       </Grid>
       <ScrollViewer Grid.Row="1">

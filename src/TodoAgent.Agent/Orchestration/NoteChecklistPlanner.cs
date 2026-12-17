@@ -38,9 +38,9 @@ internal static partial class NoteChecklistPlanner
             return Fail("请在未完成的便签中输入正文，再提取待办。");
         }
 
-        if (text.Length > DomainRules.MaxNotesLength)
+        if (text.Length > DomainRules.MaxAgentNotesLength)
         {
-            return Fail($"请选取不超过 {DomainRules.MaxNotesLength} 字的内容。");
+            return Fail($"请选取不超过 {DomainRules.MaxAgentNotesLength} 字的内容。");
         }
 
         var capacity = Math.Min(8, DomainRules.MaxSubTaskCount - task.SubTasks.Count);

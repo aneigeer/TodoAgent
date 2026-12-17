@@ -82,7 +82,9 @@ public sealed class LanTeamSyncHost : IDisposable
 
             _loopCts = new CancellationTokenSource();
             IsRunning = true;
-            _acceptLoop = Task.Run(() => AcceptLoopAsync(_listener, _loopCts.Token));
+            var listener = _listener;
+            var token = _loopCts.Token;
+            _acceptLoop = Task.Run(() => AcceptLoopAsync(listener, token));
         }
 
         _logger?.Information("LAN Team Sync Host started on port {Port}", BoundPort);

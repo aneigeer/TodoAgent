@@ -43,7 +43,7 @@ public sealed class WhisperLocalSpeechToTextService : ISpeechToTextService
         if (!_modelManager.IsModelDownloaded(_modelKey))
         {
             throw new InvalidOperationException(
-                $"本地 Whisper ({_modelKey}) 模型尚未下载，请先打开「设置 → 会议语音转写」一键下载模型，或切换为云端转写 API / Demo 模式。");
+                $"本地 Whisper ({_modelKey}) 模型尚未下载，请先打开「设置 → 会议语音转写」一键下载模型，或切换为云端转写 API。");
         }
 
         var sw = Stopwatch.StartNew();

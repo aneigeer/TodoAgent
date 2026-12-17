@@ -4,6 +4,7 @@
         x:Class="TodoAgent.Desktop.Views.TeamSyncWindow"
         x:DataType="vm:TeamSyncDialogViewModel"
         Title="企业身份验证、团队成员与局域网联机 · TodoAgent"
+        Icon="/Assets/TodoAgent.png"
         Width="630" Height="660" CanResize="False"
         WindowStartupLocation="CenterOwner">
   <Grid RowDefinitions="Auto,*,Auto" Margin="22,16" RowSpacing="10">

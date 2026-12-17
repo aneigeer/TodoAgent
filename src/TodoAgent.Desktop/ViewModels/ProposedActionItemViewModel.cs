@@ -1,6 +1,7 @@
 using System.Globalization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using TodoAgent.Domain.Agent;
+using TodoAgent.Domain.Models;
 
 namespace TodoAgent.Desktop.ViewModels;
 
@@ -35,7 +36,7 @@ public sealed partial class ProposedActionItemViewModel : ObservableObject
                 ?? AvailableAssignees.FirstOrDefault();
         }
 
-        DiffLines = BuildDiffLines(action);
+        DiffLines = BuildDiffLines(action, CanPickAssignee);
     }
 
     public ProposedAction Action { get; }
@@ -46,11 +47,11 @@ public sealed partial class ProposedActionItemViewModel : ObservableObject
 
     public string BadgeText => Type switch
     {
-        ProposedActionType.Create => "新增 CREATE",
-        ProposedActionType.Update => "更新 UPDATE",
-        ProposedActionType.Complete => "完成 COMPLETE",
-        ProposedActionType.Archive => "归档 ARCHIVE",
-        ProposedActionType.SplitSubtasks => "拆分 SPLIT",
+        ProposedActionType.Create => "新增",
+        ProposedActionType.Update => "更新",
+        ProposedActionType.Complete => "完成",
+        ProposedActionType.Archive => "归档",
+        ProposedActionType.SplitSubtasks => "拆分",
         _ => Type.ToString(),
     };
 
@@ -71,6 +72,12 @@ public sealed partial class ProposedActionItemViewModel : ObservableObject
     public string Rationale => Action.Rationale;
 
     public bool HasRationale => !string.IsNullOrWhiteSpace(Rationale);
+
+    public string DetailText => IsCreate && !string.IsNullOrWhiteSpace(Action.Notes)
+        ? $"{Action.Notes}\n\n{Rationale}".Trim()
+        : Rationale;
+
+    public bool HasDetails => !string.IsNullOrWhiteSpace(DetailText);
 
     public bool IsCreate => Type == ProposedActionType.Create;
 
@@ -105,7 +112,7 @@ public sealed partial class ProposedActionItemViewModel : ObservableObject
 
     partial void OnIsSelectedChanged(bool value) => _onSelectionChanged();
 
-    private static List<string> BuildDiffLines(ProposedAction action)
+    private static List<string> BuildDiffLines(ProposedAction action, bool canPickAssignee)
     {
         var lines = new List<string>();
 
@@ -114,14 +121,22 @@ public sealed partial class ProposedActionItemViewModel : ObservableObject
             lines.Add($"标题 → {action.Title}");
         }
 
-        if (!string.IsNullOrWhiteSpace(action.AssigneeNameSnapshot))
+        if (!canPickAssignee && !string.IsNullOrWhiteSpace(action.AssigneeNameSnapshot))
         {
             lines.Add($"指派给 → @{action.AssigneeNameSnapshot}");
         }
 
+        var metadata = new List<string>();
         if (action.Priority is { } prio)
         {
-            lines.Add($"优先级 → {prio}");
+            var label = prio switch
+            {
+                TodoPriority.Urgent => "紧急",
+                TodoPriority.High => "高",
+                TodoPriority.Low => "低",
+                _ => "中",
+            };
+            metadata.Add($"{label}优先级");
         }
 
         if (action.ClearDueDate)
@@ -130,15 +145,20 @@ public sealed partial class ProposedActionItemViewModel : ObservableObject
         }
         else if (action.DueDate is { } due)
         {
-            lines.Add($"截止日期 → {due.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}");
+            metadata.Add($"{due.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)} 截止");
         }
 
         if (action.Tags is { Count: > 0 })
         {
-            lines.Add($"标签 → {string.Join(", ", action.Tags.Select(t => $"#{t}"))}");
+            metadata.Add(string.Join(" ", action.Tags.Select(t => $"#{t}")));
         }
 
-        if (!string.IsNullOrWhiteSpace(action.Notes))
+        if (metadata.Count > 0)
+        {
+            lines.Add(string.Join(" · ", metadata));
+        }
+
+        if (action.Type != ProposedActionType.Create && !string.IsNullOrWhiteSpace(action.Notes))
         {
             var notePreview = action.Notes.Length > 72 ? action.Notes[..72] + "..." : action.Notes;
             lines.Add($"备注 → {notePreview}");
@@ -154,11 +174,11 @@ public sealed partial class ProposedActionItemViewModel : ObservableObject
 
         if (action.Type == ProposedActionType.Complete)
         {
-            lines.Add("状态 → Completed");
+            lines.Add("状态 → 已完成");
         }
         else if (action.Type == ProposedActionType.Archive)
         {
-            lines.Add("状态 → Archived");
+            lines.Add("状态 → 已归档");
         }
 
         return lines;

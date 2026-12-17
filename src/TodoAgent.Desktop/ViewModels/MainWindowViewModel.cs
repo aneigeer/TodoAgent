@@ -13,6 +13,7 @@ using TodoAgent.Domain.Speech;
 using TodoAgent.Domain.Team;
 using TodoAgent.Domain.Undo;
 using TodoAgent.Domain.Validation;
+using TodoAgent.Infrastructure.Audio;
 using TodoAgent.Infrastructure.Persistence;
 using TodoAgent.Infrastructure.Settings;
 using TodoAgent.Infrastructure.Sync;
@@ -174,7 +175,39 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private string _agentPrompt = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsMeetingBusy))]
+    [NotifyPropertyChangedFor(nameof(CanStartAssistantAction))]
     private bool _isAgentRunning;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsMeetingBusy))]
+    [NotifyPropertyChangedFor(nameof(CanStartAssistantAction))]
+    private bool _isChangingRecording;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsNotesSection))]
+    [NotifyPropertyChangedFor(nameof(IsMeetingSection))]
+    [NotifyPropertyChangedFor(nameof(IsTeamSection))]
+    private string _assistantSection = "Notes";
+
+    public bool IsNotesSection => AssistantSection == "Notes";
+    public bool IsMeetingSection => AssistantSection == "Meeting";
+    public bool IsTeamSection => AssistantSection == "Team";
+
+    [RelayCommand]
+    private void SelectAssistantSection(string section)
+    {
+        IsAgentSelected = true;
+        if (!CanStartAssistantAction || (section == "Team" && !IsEnterpriseLeader)) return;
+        AssistantSection = section;
+        AgentErrorMessage = null;
+        HasTrace = false;
+    }
+
+    partial void OnIsLeaderUnlockedChanged(bool value)
+    {
+        if (!value && IsTeamSection) AssistantSection = "Notes";
+    }
 
     [ObservableProperty]
     private string? _agentErrorMessage;
@@ -183,6 +216,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private string _currentPlanSummary = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanStartAssistantAction))]
     private bool _hasPendingPlan;
 
     [ObservableProperty]
@@ -198,18 +232,23 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(MeetingRecordButtonText))]
     [NotifyPropertyChangedFor(nameof(IsMeetingBusy))]
+    [NotifyPropertyChangedFor(nameof(CanStartAssistantAction))]
+    [NotifyPropertyChangedFor(nameof(MeetingToolbarLabel))]
     private bool _isMeetingRecording;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(MeetingRecordButtonText))]
     [NotifyPropertyChangedFor(nameof(IsMeetingBusy))]
+    [NotifyPropertyChangedFor(nameof(CanStartAssistantAction))]
     private bool _isTranscribing;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(MeetingRecordButtonText))]
+    [NotifyPropertyChangedFor(nameof(MeetingToolbarLabel))]
     private string _recordingDurationDisplay = "00:00";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(RecordingSourceLabel))]
     private int _meetingCaptureSourceIndex;
 
     [ObservableProperty]
@@ -217,7 +256,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private string _meetingTranscript = string.Empty;
 
     [ObservableProperty]
-    private string _speechEngineBadgeText = "Demo 示例转写";
+    private string _speechEngineBadgeText = "未配置转写";
 
     // Enterprise / Team delegation & LAN sync state
     [ObservableProperty]
@@ -439,8 +478,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             var item = TodoItem.Create(title, _timeProvider.GetUtcNow(), notes: NewNoteBody,
                 dueDate: IsTodaySelected ? today : null);
             await _repository.AddAsync(item).ConfigureAwait(true);
+            ResetPersonalNoteFilter();
             NewNoteTitle = NewNoteBody = string.Empty;
-            SetSearchTextWithoutAutoRefresh(string.Empty);
             if (!IsTodaySelected)
             {
                 SelectedView = TodoViewFilter.Inbox;
@@ -454,6 +493,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         catch (DomainException ex)
         {
             NewNoteError = ex.Message;
+        }
+    }
+
+    private void ResetPersonalNoteFilter()
+    {
+        SetSearchTextWithoutAutoRefresh(string.Empty);
+        if (SelectedMemberFilter?.MemberId is not null)
+        {
+            SelectedMemberFilter = MemberFilterOptions.FirstOrDefault(option => option.MemberId is null);
         }
     }
 
@@ -490,22 +538,31 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     public string ApplyProposalButtonText => IsChecklistPlan
         ? $"添加到清单 ({SelectedProposalCount})"
-        : $"确认应用所选变更 ({SelectedProposalCount})";
+        : $"确认应用 ({SelectedProposalCount})";
 
     public string ThemeToggleLabel => IsDarkTheme ? "切换到浅色模式" : "切换到深色模式";
 
     public bool HasMeetingTranscript => !string.IsNullOrWhiteSpace(MeetingTranscript);
 
-    public bool IsMeetingBusy => IsMeetingRecording || IsTranscribing || IsAgentRunning;
+    public string RecordingSourceLabel => (AudioCaptureSource)MeetingCaptureSourceIndex switch
+    {
+        AudioCaptureSource.SystemAudioOnly => "系统声音",
+        AudioCaptureSource.MicrophoneOnly => "麦克风",
+        _ => "系统声音和麦克风",
+    };
+
+    public bool CanStartAssistantAction => !IsMeetingBusy && !HasPendingPlan;
+
+    public bool IsMeetingBusy => IsChangingRecording || IsMeetingRecording || IsTranscribing || IsAgentRunning;
 
     public string MeetingRecordButtonText => IsMeetingRecording
-        ? $"停止录音并转写 ({RecordingDurationDisplay})"
+        ? $"停止录音  {RecordingDurationDisplay}"
         : IsTranscribing
             ? "正在语音转文字…"
             : "开始会议录音";
 
     public string MeetingToolbarLabel => IsMeetingRecording
-        ? $"录音中 {RecordingDurationDisplay}"
+        ? $"停止 {RecordingDurationDisplay}"
         : "会议录音";
 
     public async Task InitializeAsync(bool seedIfEmpty = true, CancellationToken cancellationToken = default)
@@ -548,9 +605,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             ? new TodoQuery(view: SelectedView, tag: search, assigneeId: effectiveAssigneeId)
             : new TodoQuery(view: SelectedView, searchText: search, assigneeId: effectiveAssigneeId);
 
+        query = query with { IncludeUnassigned = IsEnterpriseSubordinate };
         var items = await _repository.QueryAsync(query, today, cancellationToken).ConfigureAwait(true);
         var summary = await _repository
-            .GetWorkloadSummaryAsync(today, effectiveAssigneeId, cancellationToken)
+            .GetWorkloadSummaryAsync(today, effectiveAssigneeId, cancellationToken, query.IncludeUnassigned)
             .ConfigureAwait(true);
         if (version != _refreshVersion)
         {
@@ -868,7 +926,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _syncHost?.NotifyLocalDataChanged();
+        if (IsEnterpriseModeEnabled) _syncHost?.NotifyLocalDataChanged();
         var undoBatch = UndoBatch.ForDeletedTask(deleted, _timeProvider.GetUtcNow());
         _undoService.Push(undoBatch);
         await RefreshTasksAsync().ConfigureAwait(true);
@@ -886,7 +944,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _syncHost?.NotifyLocalDataChanged();
+        if (IsEnterpriseModeEnabled) _syncHost?.NotifyLocalDataChanged();
         DismissUndoToast();
         await RefreshTasksAsync().ConfigureAwait(true);
         StatusMessage = "已撤回上次操作";
@@ -909,6 +967,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private Task RunSampleOverdueTriageAsync()
     {
+        if (!CanStartAssistantAction) return Task.CompletedTask;
         IsAgentSelected = true;
         AgentPrompt = SamplePromptOverdueTriage;
         return RunAgentPlanAsync();
@@ -917,6 +976,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private Task RunSampleSplitComplexTaskAsync()
     {
+        if (!CanStartAssistantAction) return Task.CompletedTask;
         IsAgentSelected = true;
         AgentPrompt = SamplePromptSplitComplex;
         return RunAgentPlanAsync();
@@ -929,6 +989,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private Task ExtractChecklistAsync(string? selectedText)
     {
         IsAgentSelected = true;
+        if (IsMeetingBusy) return Task.CompletedTask;
+        if (!HasPendingPlan) AssistantSection = "Notes";
         if (SelectedTask is null || HasPendingPlan)
         {
             AgentErrorMessage = HasPendingPlan ? "请先处理下方的提案。" : "请先选择便签。";
@@ -942,7 +1004,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void OpenMeetingPanel()
     {
-        IsAgentSelected = true;
+        if (IsMeetingRecording)
+        {
+            ToggleMeetingRecordingCommand.Execute(null);
+            return;
+        }
+
+        SelectAssistantSection("Meeting");
     }
 
     [RelayCommand]
@@ -951,11 +1019,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         IsAgentSelected = true;
         AgentErrorMessage = null;
 
-        if (IsTranscribing)
+        if (IsChangingRecording || IsTranscribing || (!IsMeetingRecording && (IsAgentRunning || HasPendingPlan)))
         {
             return;
         }
 
+        AssistantSection = "Meeting";
         if (!IsMeetingRecording)
         {
             if (_meetingRecorder is null || !_meetingRecorder.IsSupported)
@@ -971,32 +1040,36 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                     ? (AudioCaptureSource)MeetingCaptureSourceIndex
                     : AudioCaptureSource.SystemAndMicrophone;
 
+                IsChangingRecording = true;
                 await _meetingRecorder.StartRecordingAsync(source).ConfigureAwait(true);
                 _recordingStartedUtc = _timeProvider.GetUtcNow();
                 RecordingDurationDisplay = "00:00";
                 IsMeetingRecording = true;
-                OnPropertyChanged(nameof(MeetingToolbarLabel));
                 StartRecordingTimer();
-                StatusMessage = "正在录制会议音频（系统声音 + 麦克风），点击「停止录音并转写」自动生成待办";
+                StatusMessage = "正在录音，点击停止后保存音频并尝试转写";
             }
             catch (Exception ex)
             {
                 IsMeetingRecording = false;
-                OnPropertyChanged(nameof(MeetingToolbarLabel));
                 AgentErrorMessage = $"无法启动录音：{ex.Message}";
                 StatusMessage = "启动会议录音失败";
                 _logger?.Warning(ex, "Failed to start meeting audio recording");
+            }
+            finally
+            {
+                IsChangingRecording = false;
             }
 
             return;
         }
 
+        IsChangingRecording = true;
         StopRecordingTimer();
         IsMeetingRecording = false;
-        OnPropertyChanged(nameof(MeetingToolbarLabel));
 
         if (_meetingRecorder is null)
         {
+            IsChangingRecording = false;
             return;
         }
 
@@ -1004,7 +1077,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         {
             StatusMessage = "正在混音保存 16kHz 会议录音…";
             var captured = await _meetingRecorder.StopRecordingAsync().ConfigureAwait(true);
-            await TranscribeAndPlanAudioAsync(captured.WavFilePath).ConfigureAwait(true);
+            IsChangingRecording = false;
+            var transcribed = await TranscribeAndPlanAudioAsync(captured.WavFilePath).ConfigureAwait(true);
+            if (!transcribed || AgentErrorMessage is not null)
+            {
+                AgentErrorMessage = $"{AgentErrorMessage}\n录音已保存到 {captured.WavFilePath}".Trim();
+            }
         }
         catch (Exception ex)
         {
@@ -1012,11 +1090,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             StatusMessage = "会议录音处理失败";
             _logger?.Error(ex, "Failed while stopping/transcribing meeting recording");
         }
+        finally
+        {
+            IsChangingRecording = false;
+        }
     }
 
     public async Task ImportMeetingAudioAsync(string wavFilePath)
     {
-        if (string.IsNullOrWhiteSpace(wavFilePath) || IsMeetingRecording || IsTranscribing)
+        if (string.IsNullOrWhiteSpace(wavFilePath) || !CanStartAssistantAction)
         {
             return;
         }
@@ -1029,13 +1111,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task RunSampleMeetingDemoAsync()
     {
-        if (IsMeetingRecording || IsTranscribing || IsAgentRunning)
+        if (!CanStartAssistantAction)
         {
             return;
         }
 
         IsAgentSelected = true;
         AgentErrorMessage = null;
+        AssistantSection = "Meeting";
         MeetingTranscript = DemoSpeechToTextService.SampleMeetingTranscript;
         StatusMessage = "已载入示例会议纪要，正在提取待办行动项…";
         await ExtractTodosFromMeetingAsync().ConfigureAwait(true);
@@ -1044,12 +1127,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task ExtractTodosFromMeetingAsync()
     {
-        if (IsAgentRunning || IsTranscribing)
+        if (!CanStartAssistantAction)
         {
             return;
         }
 
         IsAgentSelected = true;
+        AssistantSection = "Meeting";
         if (string.IsNullOrWhiteSpace(MeetingTranscript))
         {
             AgentErrorMessage = "请先录制会议、导入 WAV 音频，或点击「示例会议」载入纪要。";
@@ -1072,6 +1156,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             var result = await agent
                 .PlanMeetingTranscriptAsync(MeetingTranscript, _agentCts.Token, delegatingLeader: delegatingLeader)
                 .ConfigureAwait(true);
+
+            if (_agentCts.IsCancellationRequested)
+            {
+                StatusMessage = "已取消生成";
+                return;
+            }
 
             PopulateTrace(result.Trace);
 
@@ -1098,6 +1188,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             RecalculateProposalSelection();
             StatusMessage = $"已从会议记录提取 {result.Plan.Actions.Count} 条待办，请勾选确认后入库";
         }
+        catch (OperationCanceledException)
+        {
+            StatusMessage = "已取消生成";
+        }
         catch (Exception ex)
         {
             _logger?.Error(ex, "Unexpected error while extracting meeting todos");
@@ -1108,7 +1202,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         {
             IsAgentRunning = false;
             OnPropertyChanged(nameof(CanApplyProposal));
-            OnPropertyChanged(nameof(IsMeetingBusy));
         }
     }
 
@@ -1124,9 +1217,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         {
             var localNow = _timeProvider.GetLocalNow();
             var title = $"会议纪要 · {localNow:MM-dd HH:mm}";
-            var notes = MeetingTranscript.Length > DomainRules.MaxNotesLength
-                ? MeetingTranscript[..DomainRules.MaxNotesLength]
-                : MeetingTranscript;
+            var notes = MeetingTranscript;
 
             var item = TodoItem.Create(
                 title: title,
@@ -1137,6 +1228,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 tags: ["meeting"]);
 
             await _repository.AddAsync(item).ConfigureAwait(true);
+            ResetPersonalNoteFilter();
             SelectedView = TodoViewFilter.Inbox;
             await RefreshTasksAsync(preserveSelectionId: item.Id).ConfigureAwait(true);
             StatusMessage = $"已保存会议纪要便签「{item.Title}」";
@@ -1147,18 +1239,31 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task TranscribeAndPlanAudioAsync(string wavFilePath)
+    private async Task<bool> TranscribeAndPlanAudioAsync(string wavFilePath)
     {
         _agentCts?.Cancel();
         _agentCts?.Dispose();
         _agentCts = new CancellationTokenSource();
 
+        AssistantSection = "Meeting";
+        if (MeetingTranscript == DemoSpeechToTextService.SampleMeetingTranscript)
+        {
+            MeetingTranscript = string.Empty;
+        }
         IsTranscribing = true;
         AgentErrorMessage = null;
         StatusMessage = $"正在语音转文字（{SpeechEngineBadgeText}）…";
 
         try
         {
+            var token = _agentCts.Token;
+            if (!await Task.Run(() => WindowsMeetingAudioRecorder.HasAudioSignal(wavFilePath, token), token).ConfigureAwait(true))
+            {
+                AgentErrorMessage = "这段录音是静音，未生成待办。请检查声音来源。";
+                StatusMessage = "未检测到音频信号";
+                return false;
+            }
+
             var speechService = _speechServiceFactory is not null
                 ? _speechServiceFactory.Create(_currentSettings)
                 : new DemoSpeechToTextService();
@@ -1167,27 +1272,28 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 .TranscribeAsync(wavFilePath, _currentSettings.Speech.LanguageHint, _agentCts.Token)
                 .ConfigureAwait(true);
 
-            MeetingTranscript = result.Transcript;
+            token.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(result.Transcript))
             {
                 AgentErrorMessage = "未识别到清晰人声（可能是静音或设备未开启播放）。";
                 StatusMessage = "语音转写结果为空";
-                return;
+                return false;
             }
 
+            MeetingTranscript = result.Transcript;
             StatusMessage = $"语音转写完成（{result.EngineName} · {result.TranscriptionDurationMs} ms），正在提取待办…";
         }
         catch (OperationCanceledException)
         {
             StatusMessage = "已取消语音转写";
-            return;
+            return false;
         }
         catch (Exception ex)
         {
             AgentErrorMessage = $"语音转写失败：{ex.Message}";
             StatusMessage = "语音转写失败";
             _logger?.Warning(ex, "Speech transcription failed for {Path}", wavFilePath);
-            return;
+            return false;
         }
         finally
         {
@@ -1195,6 +1301,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         }
 
         await ExtractTodosFromMeetingAsync().ConfigureAwait(true);
+        return true;
     }
 
     private void StartRecordingTimer()
@@ -1222,7 +1329,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                     "{0:00}:{1:00}",
                     (int)elapsed.TotalMinutes,
                     elapsed.Seconds);
-                OnPropertyChanged(nameof(MeetingToolbarLabel));
                 await Task.Delay(TimeSpan.FromSeconds(1), cts.Token).ConfigureAwait(true);
             }
         }
@@ -1241,14 +1347,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     private async Task RunPlanAsync(TodoItem? note, string? source)
     {
-        if (IsAgentRunning)
+        if (!CanStartAssistantAction)
         {
             return;
         }
 
+        AssistantSection = "Notes";
         if (note is null && string.IsNullOrWhiteSpace(AgentPrompt))
         {
-            AgentErrorMessage = "请输入规划需求，或选择上方的示例。";
+            AgentErrorMessage = "请输入需求，或选择下方的快捷操作。";
             return;
         }
 
@@ -1268,6 +1375,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             var result = note is null
                 ? await agent.PlanAsync(AgentPrompt, _agentCts.Token).ConfigureAwait(true)
                 : await agent.PlanNoteAsync(note, source ?? string.Empty, _agentCts.Token).ConfigureAwait(true);
+
+            if (_agentCts.IsCancellationRequested)
+            {
+                StatusMessage = "已取消生成";
+                return;
+            }
 
             PopulateTrace(result.Trace);
 
@@ -1295,6 +1408,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             StatusMessage = note is null
                 ? $"有 {result.Plan.Actions.Count} 项变更待确认"
                 : $"提取到 {result.Plan.Actions.Count} 条待办，请勾选后添加";
+        }
+        catch (OperationCanceledException)
+        {
+            StatusMessage = "已取消生成";
         }
         catch (Exception ex)
         {
@@ -1344,6 +1461,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         }
         else
         {
+            _syncClient?.Disconnect();
+            _syncHost?.Stop();
+            UpdateSyncStatusIndicators();
+            _agentCts?.Cancel();
+            ClearPendingProposal();
             IsLeaderUnlocked = false;
             SelectedMemberFilter = null;
             ActiveTeamMember = null;
@@ -1354,7 +1476,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             Team = _currentSettings.Team with
             {
                 IsEnterpriseModeEnabled = nextEnabled,
-                ActiveMemberId = ActiveTeamMember?.Id,
+                ActiveMemberId = nextEnabled ? ActiveTeamMember?.Id : _currentSettings.Team.ActiveMemberId,
             },
         }).ConfigureAwait(true);
 
@@ -1369,6 +1491,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private Task RunSampleTeamDelegationAsync()
     {
+        if (!CanStartAssistantAction) return Task.CompletedTask;
         IsAgentSelected = true;
         DelegationGoalPrompt = SamplePromptTeamDelegation;
         return RunTeamDelegationAsync();
@@ -1377,7 +1500,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task RunTeamDelegationAsync()
     {
-        if (IsAgentRunning || IsTranscribing)
+        if (!CanStartAssistantAction)
         {
             return;
         }
@@ -1389,9 +1512,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             return;
         }
 
+        AssistantSection = "Team";
         if (string.IsNullOrWhiteSpace(DelegationGoalPrompt))
         {
-            AgentErrorMessage = "请输入团队目标或点击上方「一键示例」体验技能+负载均衡拆分下发。";
+            AgentErrorMessage = "请输入团队目标，或试试下方的项目发布分工。";
             return;
         }
 
@@ -1410,6 +1534,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             var result = await agent
                 .PlanTeamDelegationAsync(DelegationGoalPrompt, ActiveTeamMember, _agentCts.Token)
                 .ConfigureAwait(true);
+
+            if (_agentCts.IsCancellationRequested)
+            {
+                StatusMessage = "已取消生成";
+                return;
+            }
 
             PopulateTrace(result.Trace);
 
@@ -1436,6 +1566,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             RecalculateProposalSelection();
             StatusMessage = $"已生成 {result.Plan.Actions.Count} 条待下发任务，可在卡片内微调指派人后确认下发";
         }
+        catch (OperationCanceledException)
+        {
+            StatusMessage = "已取消生成";
+        }
         catch (Exception ex)
         {
             _logger?.Error(ex, "Unexpected error during team delegation");
@@ -1446,7 +1580,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         {
             IsAgentRunning = false;
             OnPropertyChanged(nameof(CanApplyProposal));
-            OnPropertyChanged(nameof(IsMeetingBusy));
         }
     }
 
@@ -1548,12 +1681,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     private async Task NotifySyncAfterLocalMutationAsync(TodoItem item)
     {
+        if (!IsEnterpriseModeEnabled) return;
         if (_syncHost is { IsRunning: true })
         {
             _syncHost.NotifyLocalDataChanged();
         }
 
-        if (_syncClient is { IsConnected: true })
+        if (IsEnterpriseSubordinate && _syncClient is { IsConnected: true }
+            && item.AssigneeId is { } assignee && assignee == _syncClient.ConnectedMemberId)
         {
             try
             {
@@ -1590,6 +1725,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     {
         _uiDispatcher(() =>
         {
+            if (!IsEnterpriseModeEnabled) return;
             _ = RefreshTasksAsync();
             StatusMessage = $"📡 {e.ActorName} 更新了「{e.TaskTitle}」（{e.Status}）";
         });
@@ -1599,6 +1735,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     {
         _uiDispatcher(() =>
         {
+            if (!IsEnterpriseModeEnabled) return;
             _ = RefreshTeamRosterAsync();
             StatusMessage = $"👋 新下属成员「{e.MemberName}」已通过局域网加入团队";
         });
@@ -1608,6 +1745,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     {
         _uiDispatcher(() =>
         {
+            if (!IsEnterpriseModeEnabled) return;
             _ = HandleRemoteSnapshotOnUiAsync(e);
         });
     }
@@ -1688,7 +1826,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 .ApplyPlanAsync(effectivePlan, selectedIds, _timeProvider.GetUtcNow())
                 .ConfigureAwait(true);
 
-            _syncHost?.NotifyLocalDataChanged();
+            if (IsEnterpriseModeEnabled) _syncHost?.NotifyLocalDataChanged();
 
             if (!result.UndoBatch.IsEmpty)
             {
@@ -1872,7 +2010,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private void SyncSettingsToUi(AppSettings settings)
     {
         ModeBadgeText = _agentRunnerFactory.FormatModeBadge(settings);
-        SpeechEngineBadgeText = _speechServiceFactory?.FormatEngineBadge(settings) ?? "Demo 示例转写";
+        SpeechEngineBadgeText = _speechServiceFactory?.FormatEngineBadge(settings) ?? "未配置转写";
         MeetingCaptureSourceIndex = (int)settings.Speech.CaptureSource;
         IsEnterpriseModeEnabled = settings.Team.IsEnterpriseModeEnabled;
         IsDarkTheme = settings.Theme == AppThemePreference.Dark;
