@@ -146,12 +146,12 @@
                   </Button>
 
                   <StackPanel IsVisible="{Binding IsEnterpriseModeEnabled}" Spacing="6" Margin="2,2,2,0">
-                    <TextBlock Classes="muted" Text="当前视角" FontSize="11" Margin="4,0,0,0" />
-                    <ComboBox ItemsSource="{Binding PersonaOptions}"
-                              SelectedItem="{Binding SelectedPersonaOption}"
-                              HorizontalAlignment="Stretch"
-                              FontSize="12"
-                              AutomationProperties.Name="切换团队视角" />
+                    <Border Background="{DynamicResource CardBgBrush}"
+                            BorderBrush="{DynamicResource HairlineBorderBrush}"
+                            BorderThickness="1" CornerRadius="7" Padding="8,6">
+                      <TextBlock Text="{Binding ActivePersonaBadge}" FontSize="11" FontWeight="SemiBold"
+                                 TextWrapping="Wrap" />
+                    </Border>
 
                     <StackPanel IsVisible="{Binding IsEnterpriseLeader}" Spacing="4">
                       <TextBlock Classes="muted" Text="按成员筛选" FontSize="11" Margin="4,2,0,0" />
@@ -166,7 +166,7 @@
                             HorizontalAlignment="Stretch"
                             HorizontalContentAlignment="Center"
                             Click="OnOpenTeamSyncClick"
-                            ToolTip.Tip="管理成员技能，或启动局域网主机 / 双开下属窗口实时下发">
+                            ToolTip.Tip="设置自己的姓名、验证领导口令、管理成员或局域网联机">
                       <StackPanel Orientation="Horizontal" Spacing="6">
                         <Ellipse Width="7" Height="7" Fill="{DynamicResource SuccessBrush}" IsVisible="{Binding IsSyncActive}" />
                         <TextBlock Text="{Binding SyncStatusBadge}" FontSize="12" />

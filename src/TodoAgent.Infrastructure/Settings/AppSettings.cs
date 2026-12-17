@@ -65,11 +65,22 @@ public sealed record SpeechSettings
     public string ApiTranscriptionModel { get; init; } = "whisper-1";
 }
 
+public enum WorkspaceTeamRole
+{
+    None = 0,
+    Leader = 1,
+    Member = 2,
+}
+
 public sealed record TeamSettings
 {
     public bool IsEnterpriseModeEnabled { get; init; }
 
+    public WorkspaceTeamRole WorkspaceRole { get; init; } = WorkspaceTeamRole.None;
+
     public Guid? ActiveMemberId { get; init; }
+
+    public string LeaderPasscodeHash { get; init; } = string.Empty;
 
     public int SyncPort { get; init; } = 19527;
 
@@ -78,6 +89,8 @@ public sealed record TeamSettings
     public string RemoteHostUrl { get; init; } = "http://127.0.0.1:19527";
 
     public string RemotePairingCode { get; init; } = string.Empty;
+
+    public string RemoteSessionToken { get; init; } = string.Empty;
 }
 
 public sealed record AppSettings

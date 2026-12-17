@@ -22,6 +22,17 @@ public sealed record SyncTeamMemberDto(
     bool IsActive,
     DateTimeOffset CreatedAt);
 
+public sealed record SyncJoinRequest(
+    string MemberName,
+    IReadOnlyList<string> Skills);
+
+public sealed record SyncJoinResponse(
+    Guid MemberId,
+    string MemberName,
+    string SessionToken,
+    string LeaderName,
+    long Revision);
+
 public sealed record SyncSubTaskDto(
     Guid Id,
     string Title,
@@ -51,9 +62,7 @@ public sealed record SyncSnapshotResponse(
     IReadOnlyList<SyncTeamMemberDto> Members,
     IReadOnlyList<SyncTaskDto> Tasks);
 
-public sealed record SyncTaskUpdateRequest(
-    Guid ActorMemberId,
-    SyncTaskDto Task);
+public sealed record SyncTaskUpdateRequest(SyncTaskDto Task);
 
 public sealed record SyncTaskUpdateResponse(
     bool Accepted,
@@ -67,6 +76,10 @@ public sealed record RemoteTaskUpdatedEventArgs(
     string TaskTitle,
     TodoStatus Status);
 
+public sealed record RemoteMemberJoinedEventArgs(
+    Guid MemberId,
+    string MemberName);
+
 public sealed record SyncAppliedEventArgs(
     long Revision,
     int AddedCount,
@@ -76,6 +89,7 @@ public sealed record SyncAppliedEventArgs(
 public static class TeamSyncMapper
 {
     public const string PairingCodeHeader = "X-TodoAgent-Pairing-Code";
+    public const string MemberTokenHeader = "X-TodoAgent-Member-Token";
 
     public static SyncTeamMemberDto ToDto(TeamMember member) => new(
         member.Id,

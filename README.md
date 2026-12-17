@@ -27,11 +27,11 @@ Todo List 是最常见的客户端题型，但真实软件与课堂 CRUD 作业�
    - **确定性校验门禁（`ActionPlanValidator`）**：拦截畸形 JSON、幻觉 Task ID、非法日期、无效状态流转、空更新及单次超限批量操作，并带结构化错误信息自动重试自修复（最多 2 次）。
    - **Human-in-the-loop 审核闭环**：所有拟议变更（`Create / Update / Complete / Archive / SplitSubtasks`）以 **Diff 提案卡片**逐条展示，支持用户自由勾选/取消，点击确认后走单 SQLite 事务落库，并支持整批一键 `Ctrl+Z` 撤回。
    - **会议录音转文字 → 自动提取待办**：Windows 支持 **WASAPI Loopback（系统会议声音）+ 麦克风双路混音**（16kHz 单声道 WAV），支持 **本地离线 Whisper.net 按需下载模型**（不污染 Git 仓库）、**OpenAI 兼容 `/audio/transcriptions` 云端转写** 与 **零下载示例会议演示**；提取链路强制限制为 `Create-only` 门禁防止会议语音注入篡改旧任务。
-   - **企业团队协作与局域网/双窗实时下发**：默认安静个人模式，侧栏一键开启「企业协作」后支持 **👑 领导 / 👤 下属角色切换**、成员技能与实时负载看板；AI 通过只读工具 `list_team_members` / `get_team_workload` 实现**技能匹配 + 负载均衡拆分派发**，Diff 卡片支持**行内微调指派人**，下属视角自动隔离本人待办并禁止删除领导下发任务；内置零管理员权限局域网同步主机（`TcpListener` + 6 位配对码），支持**同机一键双开演示窗口（`--profile` 隔离数据目录）或局域网跨电脑实时下发与进度回传**。
+   - **企业团队协作与局域网实时下发（真实身份校验）**：默认安静个人模式；开启「企业协作」后无任何硬编码假团队，由用户亲自填写姓名并选择「**创建领导身份（设置 PBKDF2-SHA256 加盐口令）**」或「**下属实名通过配对码加入**」。AI 通过只读工具 `list_team_members` / `get_team_workload` 实现**技能匹配 + 负载均衡拆分派发**，Diff 卡片支持**行内微调指派人**；局域网同步主机（`TcpListener`）只允许配对码注册普通下属并签发专属随机 `MemberSessionToken`，服务端只认 Token 映射身份、严禁冒充领导。
    - **可观测性（Trace 诊断面板）**：折叠面板完整呈现每一步的 `LLM / TOOL / GATE / RETRY` 耗时、入出参摘要、重试次数与 Token 估算。
 3. **开箱即验的工程交付标准**
    - 全 Solution 开启 `Nullable=enable`、`AnalysisLevel=latest`、`EnforceCodeStyleInBuild=true`、`TreatWarningsAsErrors=true`。
-   - 66 项自动化测试覆盖四层架构边界、领域规则、SQLite FTS5 与事务回滚、Agent 门禁与自修复、会议转写待办提取、团队负载均衡派发、真实 TCP 回环局域网同步与 ViewModel 端到端交互，由 GitHub Actions 在 **Ubuntu + Windows** 双平台自动守护。
+   - 67 项自动化测试覆盖四层架构边界、领域规则、SQLite FTS5 与事务回滚、Agent 门禁与自修复、会议转写待办提取、团队负载均衡派发、PBKDF2 领导口令校验、防冒充局域网同步与 ViewModel 端到端交互，由 GitHub Actions 在 **Ubuntu + Windows** 双平台自动守护。
 
 ### 1.2 刻意不做什么（Non-Goals）
 
@@ -121,7 +121,7 @@ flowchart LR
 - **决策**：
   1. `SqliteTodoRepository` 启动时自动通过 `PRAGMA table_info` 无损迁移 `assignee_id / assignee_name / assigned_by_id / assigned_by_name` 与 `team_members` 表，老数据库零数据丢失。
   2. 新增只读工具 `list_team_members` 与 `get_team_workload`，`TeamDelegationPlanner` 按技能匹配与当前活跃/逾期负载生成派发提案，`ActionPlanValidator` 验证每个 `assigneeId` 真实存在防幻觉；领导可在 Diff 卡片中行内改派后再统一落库并整批撤回。
-  3. 同步主机 `LanTeamSyncHost` 基于 `System.Net.Sockets.TcpListener(IPAddress.Any, port)` 实现，无需管理员权限即可同时监听本机回环（`127.0.0.1`）与局域网 Wi-Fi IP，采用 `CryptographicOperations.FixedTimeEquals` 校验 6 位配对码；客户端支持 `--profile=<name>` 数据隔离，可一键双开窗口现场演示左边派单、右边秒收、完成实时回传。
+  3. 同步主机 `LanTeamSyncHost` 基于 `System.Net.Sockets.TcpListener(IPAddress.Any, port)` 实现，无需管理员权限即可同时监听本机回环（`127.0.0.1`）与局域网 Wi-Fi IP。领导身份在本机采用 **PBKDF2-SHA256（100,000 次迭代 + 随机盐）** 口令哈希验证与锁定；局域网接入采用双凭证隔离——6 位配对码仅允许外部端实名调用 `POST /api/team/join` 注册为 `Member`（严禁冒充 `Leader`，返回 `403`），注册后由主机签发 256-bit 随机 `MemberSessionToken`，后续快照与更新接口只认服务端 Token 身份，彻底杜绝伪造请求体 `ActorMemberId` 越权。
 
 ---
 
@@ -155,7 +155,9 @@ dotnet run --project src/TodoAgent.Desktop
 3. **体验受控 AI 规划与会议录音转待办闭环**：
    - 点击右上方的 **「会议录音」** 或 **「AI 助手」**；
    - **会议转待办**：可直接点 **「试用示例会议」** 零配置体验，或在 Windows 开会时选择「系统会议音 + 麦克风」点击 **「开始会议录音」**（也可导入本地 `.wav` 文件），停止后自动转写会议纪要并弹出 **Diff 审核卡片**（还可一键「存为便签」保留完整纪要）；如需完全离线识别真实录音，可在 **「设置 → 会议语音转写」** 一键下载本地 Whisper 模型；
-   - **企业团队派发与双窗实时联机**：点击左侧栏 **「开启企业协作」**（默认预置 4 人研发团队）→ 领导视角下点击 AI 面板 **「⚡ 示例：拆分本周版本目标并按负载下发全员」**，可在 Diff 卡片行内改派任意成员后确认下发；点击侧栏 **「局域网联机」** → 启动领导主机 → 点击 **「🚀 打开下属演示窗口（本机双开）」**，在第二个窗口填入 `http://127.0.0.1:19527` 与 6 位配对码以「陈晓」身份接入，即可实时看到左边下发、右边秒收、下属勾完成后领导端实时刷新！
+   - **企业团队派发与局域网实时下发**：点击左侧栏 **「开启企业协作」→「身份与联机设置」**：
+     - **领导端**：填写你自己的姓名、技能并设置领导管理口令 → 创建领导身份后，可添加下属或启动局域网派发主机（获取本机局域网地址与 6 位配对码），并在 AI 面板使用 **「AI 拆分并推荐指派」** 与 Diff 行内改派下发；
+     - **下属端**（另一台同局域网电脑，或本机带 `--profile=member` 参数启动第二个实例）：填写自己姓名与技能，输入领导端地址与 6 位配对码实名加入并获取专属会话 Token，实时接收领导派发任务并回传完成进度！
    - **任务规划**：点击 **「整理逾期任务，重排今日优先级」** 或 **「把最复杂的任务拆成可执行的子任务」**；
    - 在生成的 **Diff 审核卡片**中勾选/取消任意条目，点击 **「确认应用所选变更」**；
    - 展开下方 **「运行详情」** 查看本次执行的每步 Tool Call、门禁校验耗时与 Token 估算；
@@ -210,7 +212,7 @@ TodoAgent/
         └── ViewModels/                   # 智能视图筛选、快速录入、删除撤回、Diff 部分勾选与整批撤回测试
 ```
 
-当前共 **66 项自动化测试**，全部在 CI 每次 Push / PR 时自动执行并强制 0 编译警告。
+当前共 **67 项自动化测试**，全部在 CI 每次 Push / PR 时自动执行并强制 0 编译警告。
 
 ---
 

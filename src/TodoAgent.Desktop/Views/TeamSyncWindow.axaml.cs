@@ -26,7 +26,7 @@ public sealed partial class TeamSyncWindow : Window
     {
         if (_viewModel is not null)
         {
-            await _viewModel.LoadMembersAsync().ConfigureAwait(true);
+            await _viewModel.LoadAsync().ConfigureAwait(true);
         }
     }
 

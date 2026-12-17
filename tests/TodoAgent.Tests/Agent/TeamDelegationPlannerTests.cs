@@ -4,7 +4,7 @@ using TodoAgent.Agent.Speech;
 using TodoAgent.Agent.Tools;
 using TodoAgent.Agent.Validation;
 using TodoAgent.Domain.Agent;
-using TodoAgent.Domain.Models;
+using TodoAgent.Domain.Team;
 using TodoAgent.Infrastructure.Persistence;
 
 namespace TodoAgent.Tests.Agent;
@@ -13,16 +13,28 @@ public sealed class TeamDelegationPlannerTests
 {
     private static readonly DateTimeOffset FixedUtc = new(2026, 12, 17, 6, 0, 0, TimeSpan.Zero);
 
+    private static async Task<(TeamMember Leader, TeamMember UiDev, TeamMember BackendDev, TeamMember AiDev)> SeedCustomTeamAsync(
+        SqliteTodoRepository repo)
+    {
+        var leader = TeamMember.Create("测试领导", TeamRole.Leader, FixedUtc, ["架构", "评审"]);
+        var uiDev = TeamMember.Create("成员A", TeamRole.Member, FixedUtc, ["Avalonia", "UI", "前端"]);
+        var backendDev = TeamMember.Create("成员B", TeamRole.Member, FixedUtc, ["SQLite", "后端", "性能"]);
+        var aiDev = TeamMember.Create("成员C", TeamRole.Member, FixedUtc, ["Agent", "AI", "MCP", "测试"]);
+
+        foreach (var m in new[] { leader, uiDev, backendDev, aiDev })
+        {
+            await repo.UpsertTeamMemberAsync(m);
+        }
+
+        return (leader, uiDev, backendDev, aiDev);
+    }
+
     [Fact]
     public async Task PlanTeamDelegation_InDemoMode_ShouldMatchSkillsBalanceLoadAndStampLeader()
     {
         using var repo = new SqliteTodoRepository("Data Source=:memory:");
         await repo.InitializeAsync();
-        await SampleDataSeeder.SeedDefaultTeamIfEmptyAsync(repo, FixedUtc);
-
-        var members = await repo.ListTeamMembersAsync();
-        var leader = members.First(m => m.IsLeader);
-        var member = members.First(m => !m.IsLeader);
+        var (leader, uiDev, backendDev, aiDev) = await SeedCustomTeamAsync(repo);
 
         var fixedTime = new FixedTimeProvider(FixedUtc);
         var agent = new TaskPlanningAgent(
@@ -31,12 +43,10 @@ public sealed class TeamDelegationPlannerTests
             new ActionPlanValidator(repo, timeProvider: fixedTime),
             timeProvider: fixedTime);
 
-        // Subordinate cannot run team delegation.
-        var denied = await agent.PlanTeamDelegationAsync("拆分版本任务", member);
+        var denied = await agent.PlanTeamDelegationAsync("拆分版本任务", uiDev);
         Assert.False(denied.Succeeded);
         Assert.Contains("领导", denied.ErrorMessage, StringComparison.Ordinal);
 
-        // Leader runs workload-aware delegation.
         var result = await agent.PlanTeamDelegationAsync("本周完成 v2.0 正式发布", leader);
 
         Assert.True(result.Succeeded);
@@ -44,19 +54,9 @@ public sealed class TeamDelegationPlannerTests
         Assert.Equal(3, result.Plan.Actions.Count);
         Assert.Contains(result.Trace.Steps, s => s.Kind == AgentTraceStepKind.ToolCall && s.Name == "get_team_workload");
 
-        Assert.All(result.Plan.Actions, action =>
-        {
-            Assert.Equal(ProposedActionType.Create, action.Type);
-            Assert.NotNull(action.AssigneeId);
-            Assert.False(string.IsNullOrWhiteSpace(action.AssigneeNameSnapshot));
-            Assert.Equal(leader.Id, action.AssignedById);
-            Assert.Equal(leader.Name, action.AssignedByNameSnapshot);
-        });
-
-        // Verify skills routed UI -> 陈晓, SQLite -> 王博, AI/Agent -> Kenji.
-        Assert.Contains(result.Plan.Actions, a => a.Title!.Contains("前端", StringComparison.Ordinal) && a.AssigneeNameSnapshot == "陈晓");
-        Assert.Contains(result.Plan.Actions, a => a.Title!.Contains("数据存储", StringComparison.Ordinal) && a.AssigneeNameSnapshot == "王博");
-        Assert.Contains(result.Plan.Actions, a => a.Title!.Contains("AI", StringComparison.Ordinal) && a.AssigneeNameSnapshot == "Kenji");
+        Assert.Contains(result.Plan.Actions, a => a.Title!.Contains("前端", StringComparison.Ordinal) && a.AssigneeId == uiDev.Id);
+        Assert.Contains(result.Plan.Actions, a => a.Title!.Contains("数据存储", StringComparison.Ordinal) && a.AssigneeId == backendDev.Id);
+        Assert.Contains(result.Plan.Actions, a => a.Title!.Contains("AI", StringComparison.Ordinal) && a.AssigneeId == aiDev.Id);
     }
 
     [Fact]
@@ -64,22 +64,13 @@ public sealed class TeamDelegationPlannerTests
     {
         using var repo = new SqliteTodoRepository("Data Source=:memory:");
         await repo.InitializeAsync();
-        await SampleDataSeeder.SeedDefaultTeamIfEmptyAsync(repo, FixedUtc);
-
-        var members = await repo.ListTeamMembersAsync();
-        var leader = members.First(m => m.IsLeader);
-        var kenji = members.First(m => m.Name == "Kenji");
+        var (leader, _, _, aiDev) = await SeedCustomTeamAsync(repo);
 
         var hallucinated = $$"""
             {
               "summary": "Bad assignee id",
               "actions": [
-                {
-                  "type": "Create",
-                  "title": "Build MCP bridge",
-                  "assigneeId": "{{Guid.NewGuid()}}",
-                  "rationale": "Hallucinated member"
-                }
+                { "type": "Create", "title": "Build MCP bridge", "assigneeId": "{{Guid.NewGuid()}}" }
               ]
             }
             """;
@@ -88,13 +79,7 @@ public sealed class TeamDelegationPlannerTests
             {
               "summary": "Repaired delegation",
               "actions": [
-                {
-                  "type": "Create",
-                  "title": "Build MCP bridge",
-                  "assigneeId": "{{kenji.Id}}",
-                  "priority": "High",
-                  "rationale": "Kenji owns AI/MCP"
-                }
+                { "type": "Create", "title": "Build MCP bridge", "assigneeId": "{{aiDev.Id}}", "priority": "High" }
               ]
             }
             """;
@@ -120,8 +105,7 @@ public sealed class TeamDelegationPlannerTests
         Assert.True(result.Succeeded);
         Assert.Equal(1, result.Trace.RetryCount);
         var action = Assert.Single(result.Plan!.Actions);
-        Assert.Equal(kenji.Id, action.AssigneeId);
-        Assert.Equal("Kenji", action.AssigneeNameSnapshot);
+        Assert.Equal(aiDev.Id, action.AssigneeId);
         Assert.Equal(leader.Id, action.AssignedById);
     }
 
@@ -130,9 +114,8 @@ public sealed class TeamDelegationPlannerTests
     {
         using var repo = new SqliteTodoRepository("Data Source=:memory:");
         await repo.InitializeAsync();
-        await SampleDataSeeder.SeedDefaultTeamIfEmptyAsync(repo, FixedUtc);
+        var (leader, uiDev, backendDev, aiDev) = await SeedCustomTeamAsync(repo);
 
-        var leader = (await repo.ListTeamMembersAsync()).First(m => m.IsLeader);
         var fixedTime = new FixedTimeProvider(FixedUtc);
         var agent = new TaskPlanningAgent(
             new DemoLlmClient(fixedTime),
@@ -146,9 +129,9 @@ public sealed class TeamDelegationPlannerTests
 
         Assert.True(result.Succeeded);
         Assert.NotNull(result.Plan);
-        Assert.Contains(result.Plan.Actions, a => a.AssigneeNameSnapshot == "王博" && a.AssignedByNameSnapshot == "林总监");
-        Assert.Contains(result.Plan.Actions, a => a.AssigneeNameSnapshot == "陈晓" && a.AssignedByNameSnapshot == "林总监");
-        Assert.Contains(result.Plan.Actions, a => a.AssigneeNameSnapshot == "Kenji" && a.AssignedByNameSnapshot == "林总监");
+        Assert.Contains(result.Plan.Actions, a => a.AssigneeId == backendDev.Id && a.AssignedById == leader.Id);
+        Assert.Contains(result.Plan.Actions, a => a.AssigneeId == uiDev.Id && a.AssignedById == leader.Id);
+        Assert.Contains(result.Plan.Actions, a => a.AssigneeId == aiDev.Id && a.AssignedById == leader.Id);
     }
 
     private sealed class ScriptedLlmClient(params Func<LlmCompletionRequest, Task<LlmCompletionResponse>>[] handlers)

@@ -3,17 +3,122 @@
         xmlns:vm="using:TodoAgent.Desktop.ViewModels"
         x:Class="TodoAgent.Desktop.Views.TeamSyncWindow"
         x:DataType="vm:TeamSyncDialogViewModel"
-        Title="企业团队管理与局域网实时下发 · TodoAgent"
-        Width="620" Height="640" CanResize="False"
+        Title="企业身份验证、团队成员与局域网联机 · TodoAgent"
+        Width="630" Height="660" CanResize="False"
         WindowStartupLocation="CenterOwner">
-  <Grid RowDefinitions="*,Auto" Margin="22,16">
-    <TabControl Grid.Row="0">
-      <!-- Tab 1: Team Roster & Skills -->
+  <Grid RowDefinitions="Auto,*,Auto" Margin="22,16" RowSpacing="10">
+    <!-- Current Verified Identity Banner -->
+    <Border Grid.Row="0" Background="{DynamicResource AccentSoftBrush}" CornerRadius="9" Padding="12,10">
+      <TextBlock Text="{Binding IdentityStatusText}" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap" />
+    </Border>
+
+    <TabControl Grid.Row="1">
+      <!-- Tab 1: Identity & Auth (Leader Setup/Unlock OR Subordinate Join) -->
+      <TabItem Header="🔐 身份与加入团队">
+        <ScrollViewer Margin="0,12,0,0" VerticalScrollBarVisibility="Auto">
+          <StackPanel Spacing="14" Margin="0,0,4,0">
+            <Border IsVisible="{Binding TeamErrorMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                    Background="{DynamicResource DangerSoftBrush}" CornerRadius="8" Padding="10,8">
+              <TextBlock Text="{Binding TeamErrorMessage}" Foreground="{DynamicResource DangerBrush}" FontSize="12" TextWrapping="Wrap" />
+            </Border>
+
+            <Border IsVisible="{Binding SyncFeedbackMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                    Background="{DynamicResource SubtleSurfaceBrush}" CornerRadius="8" Padding="10,8">
+              <TextBlock Text="{Binding SyncFeedbackMessage}" FontSize="12" TextWrapping="Wrap" />
+            </Border>
+
+            <!-- Leader Unlock Card (when Leader already created on this machine, currently locked) -->
+            <Border IsVisible="{Binding NeedsLeaderUnlock}"
+                    Background="{DynamicResource CardBgBrush}"
+                    BorderBrush="{DynamicResource HairlineBorderBrush}"
+                    BorderThickness="1" CornerRadius="10" Padding="14">
+              <StackPanel Spacing="10">
+                <TextBlock Text="🔒 验证领导口令以解锁管理权限" FontWeight="Bold" FontSize="14" />
+                <TextBlock Classes="muted" FontSize="12" TextWrapping="Wrap"
+                           Text="口令使用 PBKDF2-SHA256 加盐哈希校验。验证通过后才能管理成员、启动主机或批量下发任务。" />
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                  <TextBox Grid.Column="0" Text="{Binding UnlockPasscodeInput}" PasswordChar="•" Watermark="输入你设置的领导管理口令" />
+                  <Button Grid.Column="1" Classes="primary-btn" Content="验证并解锁" Command="{Binding UnlockLeaderCommand}" />
+                </Grid>
+              </StackPanel>
+            </Border>
+
+            <!-- Leader Unlocked Controls -->
+            <Border IsVisible="{Binding CanManageTeam}"
+                    Background="{DynamicResource CardBgBrush}"
+                    BorderBrush="{DynamicResource HairlineBorderBrush}"
+                    BorderThickness="1" CornerRadius="10" Padding="14">
+              <DockPanel>
+                <Button DockPanel.Dock="Right" Classes="chip-btn" Content="🔒 锁定领导权限"
+                        Command="{Binding LockLeaderCommand}" />
+                <StackPanel Spacing="3" VerticalAlignment="Center">
+                  <TextBlock Text="✓ 领导身份已验证" FontWeight="Bold" FontSize="14" Foreground="{DynamicResource SuccessBrush}" />
+                  <TextBlock Classes="muted" FontSize="12" Text="可在「团队成员」与「局域网主机」标签页管理成员并实时下发任务。" />
+                </StackPanel>
+              </DockPanel>
+            </Border>
+
+            <!-- First-Time Leader Setup Card (when no Leader configured locally yet) -->
+            <Border IsVisible="{Binding !HasConfiguredLeader}"
+                    Background="{DynamicResource CardBgBrush}"
+                    BorderBrush="{DynamicResource HairlineBorderBrush}"
+                    BorderThickness="1" CornerRadius="10" Padding="14">
+              <StackPanel Spacing="10">
+                <TextBlock Text="👑 我是领导：设置我的姓名与管理口令" FontWeight="Bold" FontSize="14" />
+                <TextBlock Classes="muted" FontSize="12" TextWrapping="Wrap"
+                           Text="无任何预设假数据。由你亲自设置姓名和管理口令（至少 4 位，本机仅保存加盐哈希），后续可启动局域网主机让下属实名加入。" />
+                <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
+                  <TextBox Grid.Column="0" Text="{Binding LeaderSetupName}" Watermark="你的姓名（例如：张明）" />
+                  <TextBox Grid.Column="1" Text="{Binding LeaderSetupSkills}" Watermark="你的职责/技能（可选，逗号分隔）" />
+                </Grid>
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                  <TextBox Grid.Column="0" Text="{Binding LeaderSetupPasscode}" PasswordChar="•" Watermark="设置领导管理口令（至少 4 位）" />
+                  <Button Grid.Column="1" Classes="primary-btn" Content="创建领导身份" Command="{Binding CreateLeaderIdentityCommand}" />
+                </Grid>
+              </StackPanel>
+            </Border>
+
+            <!-- Subordinate Real-Name Join Card -->
+            <Border Background="{DynamicResource CardBgBrush}"
+                    BorderBrush="{DynamicResource HairlineBorderBrush}"
+                    BorderThickness="1" CornerRadius="10" Padding="14">
+              <StackPanel Spacing="10">
+                <TextBlock Text="👤 我是下属：填写真实姓名加入领导团队" FontWeight="Bold" FontSize="14" />
+                <TextBlock Text="{Binding ClientStatusText}" Classes="muted" FontSize="12" TextWrapping="Wrap" />
+                <TextBlock Classes="muted" FontSize="11" TextWrapping="Wrap"
+                           Text="配对码仅允许以下属身份加入并由主机签发专属会话 Token，严禁冒充领导。加入后只同步指派给你的任务。" />
+
+                <Grid ColumnDefinitions="*,*" ColumnSpacing="8" IsEnabled="{Binding !IsClientConnected}">
+                  <TextBox Grid.Column="0" Text="{Binding JoinMemberName}" Watermark="你的姓名" />
+                  <TextBox Grid.Column="1" Text="{Binding JoinMemberSkills}" Watermark="你的技能标签（如 前端, SQLite, 测试）" />
+                </Grid>
+
+                <Grid ColumnDefinitions="*,140" ColumnSpacing="8" IsEnabled="{Binding !IsClientConnected}">
+                  <TextBox Grid.Column="0" Text="{Binding RemoteHostUrl}" Watermark="领导端地址，如 http://192.168.1.10:19527" />
+                  <TextBox Grid.Column="1" Text="{Binding RemotePairingCode}" Watermark="6 位配对码" />
+                </Grid>
+
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                  <Button Classes="primary-btn" Content="实名加入并实时同步"
+                          IsVisible="{Binding !IsClientConnected}"
+                          IsEnabled="{Binding !IsSyncBusy}"
+                          Command="{Binding JoinAsSubordinateCommand}" />
+                  <Button Classes="chip-btn" Content="断开连接"
+                          IsVisible="{Binding IsClientConnected}"
+                          Command="{Binding DisconnectClientCommand}" />
+                </StackPanel>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+        </ScrollViewer>
+      </TabItem>
+
+      <!-- Tab 2: Team Roster (Leader Only) -->
       <TabItem Header="👥 团队成员与负载">
-        <Grid RowDefinitions="Auto,*,Auto" Margin="0,12,0,0" RowSpacing="12">
-          <Border Background="{DynamicResource AccentSoftBrush}" CornerRadius="9" Padding="12,10">
-            <TextBlock Classes="muted" TextWrapping="Wrap" FontSize="12"
-                       Text="为成员设置角色（领导/下属）与技能标签后，AI 规划助手会自动调用只读工具分析全员技能匹配度与当前任务负载，智能拆分并推荐指派。" />
+        <Grid RowDefinitions="Auto,*,Auto" Margin="0,12,0,0" RowSpacing="10">
+          <Border IsVisible="{Binding !CanManageTeam}" Background="{DynamicResource SubtleSurfaceBrush}" CornerRadius="8" Padding="12,10">
+            <TextBlock Classes="muted" FontSize="12" TextWrapping="Wrap"
+                       Text="仅通过口令验证的领导可以添加或移除团队成员。请先在「身份与加入团队」创建或解锁领导身份。" />
           </Border>
 
           <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
@@ -22,10 +127,7 @@
                 <DataTemplate x:DataType="vm:TeamMemberWorkloadRowViewModel">
                   <Border Background="{DynamicResource CardBgBrush}"
                           BorderBrush="{DynamicResource HairlineBorderBrush}"
-                          BorderThickness="1"
-                          CornerRadius="9"
-                          Padding="12,9"
-                          Margin="0,0,0,8">
+                          BorderThickness="1" CornerRadius="9" Padding="12,9" Margin="0,0,0,8">
                     <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
                       <StackPanel Spacing="3">
                         <StackPanel Orientation="Horizontal" Spacing="8">
@@ -40,6 +142,7 @@
                       </StackPanel>
 
                       <Button Grid.Column="1" Classes="chip-btn" Content="移除" VerticalAlignment="Center"
+                              IsVisible="{Binding !IsLeader}"
                               Command="{Binding $parent[Window].((vm:TeamSyncDialogViewModel)DataContext).DeleteMemberCommand}"
                               CommandParameter="{Binding}" />
                     </Grid>
@@ -49,117 +152,64 @@
             </ItemsControl>
           </ScrollViewer>
 
-          <Border Grid.Row="2" Background="{DynamicResource SubtleSurfaceBrush}" CornerRadius="10" Padding="12">
+          <Border Grid.Row="2" IsVisible="{Binding CanManageTeam}" Background="{DynamicResource SubtleSurfaceBrush}" CornerRadius="10" Padding="12">
             <StackPanel Spacing="8">
-              <TextBlock Text="添加团队成员" FontWeight="SemiBold" FontSize="13" />
-              <TextBlock IsVisible="{Binding TeamErrorMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
-                         Text="{Binding TeamErrorMessage}" Foreground="{DynamicResource DangerBrush}" FontSize="12" />
-              <Grid ColumnDefinitions="140,100,*" ColumnSpacing="8">
-                <TextBox Grid.Column="0" Text="{Binding NewMemberName}" Watermark="成员姓名" />
-                <ComboBox Grid.Column="1" SelectedIndex="{Binding NewMemberRoleIndex}" HorizontalAlignment="Stretch">
-                  <ComboBoxItem Content="领导" />
-                  <ComboBoxItem Content="下属" />
-                </ComboBox>
-                <TextBox Grid.Column="2" Text="{Binding NewMemberSkills}" Watermark="技能标签（如 Avalonia, SQLite, AI）" />
+              <TextBlock Text="手动添加下属成员（或让下属直接通过局域网配对码实名加入）" FontWeight="SemiBold" FontSize="12" />
+              <Grid ColumnDefinitions="160,*,Auto" ColumnSpacing="8">
+                <TextBox Grid.Column="0" Text="{Binding NewMemberName}" Watermark="下属姓名" />
+                <TextBox Grid.Column="1" Text="{Binding NewMemberSkills}" Watermark="技能标签（如 UI, 后端, AI）" />
+                <Button Grid.Column="2" Classes="primary-btn" Content="+ 添加" Command="{Binding AddSubordinateCommand}" />
               </Grid>
-              <Button Classes="primary-btn" Content="+ 添加到团队" HorizontalAlignment="Right"
-                      Command="{Binding AddMemberCommand}" />
             </StackPanel>
           </Border>
         </Grid>
       </TabItem>
 
-      <!-- Tab 2: LAN / Dual-Window Real-Time Sync -->
-      <TabItem Header="🌐 局域网 / 双窗实时下发">
-        <ScrollViewer Margin="0,12,0,0" VerticalScrollBarVisibility="Auto">
-          <StackPanel Spacing="14" Margin="0,0,4,0">
-            <Border IsVisible="{Binding SyncFeedbackMessage, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
-                    Background="{DynamicResource AccentSoftBrush}" CornerRadius="9" Padding="12,9">
-              <TextBlock Text="{Binding SyncFeedbackMessage}" TextWrapping="Wrap" FontSize="12" />
-            </Border>
+      <!-- Tab 3: Leader LAN Host -->
+      <TabItem Header="🌐 局域网派发主机">
+        <StackPanel Margin="0,12,0,0" Spacing="12">
+          <Border IsVisible="{Binding !CanManageTeam}" Background="{DynamicResource SubtleSurfaceBrush}" CornerRadius="8" Padding="12,10">
+            <TextBlock Classes="muted" FontSize="12" TextWrapping="Wrap"
+                       Text="仅通过口令验证的领导端可启动局域网派发主机。请先在「身份与加入团队」完成领导身份验证。" />
+          </Border>
 
-            <!-- Leader Host Card -->
-            <Border Background="{DynamicResource CardBgBrush}"
-                    BorderBrush="{DynamicResource HairlineBorderBrush}"
-                    BorderThickness="1" CornerRadius="10" Padding="14">
-              <StackPanel Spacing="10">
-                <TextBlock Text="👑 领导端：启动局域网派发主机（零管理员权限）" FontWeight="Bold" FontSize="14" />
-                <TextBlock Text="{Binding HostStatusText}" Classes="muted" FontSize="12" TextWrapping="Wrap" />
+          <Border IsVisible="{Binding CanManageTeam}"
+                  Background="{DynamicResource CardBgBrush}"
+                  BorderBrush="{DynamicResource HairlineBorderBrush}"
+                  BorderThickness="1" CornerRadius="10" Padding="14">
+            <StackPanel Spacing="10">
+              <TextBlock Text="👑 领导端局域网实时派发主机（零管理员权限）" FontWeight="Bold" FontSize="14" />
+              <TextBlock Text="{Binding HostStatusText}" Classes="muted" FontSize="12" TextWrapping="Wrap" />
 
-                <Grid ColumnDefinitions="Auto,110,Auto,*,Auto" ColumnSpacing="8">
-                  <TextBlock Text="端口" Classes="muted" VerticalAlignment="Center" />
-                  <NumericUpDown Grid.Column="1" Value="{Binding HostPort}" Minimum="1024" Maximum="65535"
-                                 IsEnabled="{Binding !IsHostRunning}" />
-                  <TextBlock Grid.Column="2" Text="配对码" Classes="muted" VerticalAlignment="Center" Margin="6,0,0,0" />
-                  <TextBox Grid.Column="3" Text="{Binding HostPairingCode}" IsEnabled="{Binding !IsHostRunning}" />
-                  <Button Grid.Column="4" Classes="chip-btn" Content="换一个" IsEnabled="{Binding !IsHostRunning}"
-                          Command="{Binding RegeneratePairingCodeCommand}" />
-                </Grid>
+              <Grid ColumnDefinitions="Auto,110,Auto,*,Auto" ColumnSpacing="8">
+                <TextBlock Text="端口" Classes="muted" VerticalAlignment="Center" />
+                <NumericUpDown Grid.Column="1" Value="{Binding HostPort}" Minimum="1024" Maximum="65535"
+                               IsEnabled="{Binding !IsHostRunning}" />
+                <TextBlock Grid.Column="2" Text="配对码" Classes="muted" VerticalAlignment="Center" Margin="6,0,0,0" />
+                <TextBox Grid.Column="3" Text="{Binding HostPairingCode}" IsEnabled="{Binding !IsHostRunning}" />
+                <Button Grid.Column="4" Classes="chip-btn" Content="换一个" IsEnabled="{Binding !IsHostRunning}"
+                        Command="{Binding RegeneratePairingCodeCommand}" />
+              </Grid>
 
-                <Border IsVisible="{Binding IsHostRunning}" Background="{DynamicResource SubtleSurfaceBrush}"
-                        CornerRadius="7" Padding="10,8">
-                  <StackPanel Spacing="3">
-                    <TextBlock Text="可用连接地址（同机双开填 127.0.0.1，局域网另一台电脑填 192.168.x.x）："
-                               Classes="muted" FontSize="11" />
-                    <SelectableTextBlock Text="{Binding HostAddressesText}" FontWeight="SemiBold" FontSize="12"
-                                         Foreground="{DynamicResource AccentBrush}" TextWrapping="Wrap" />
-                  </StackPanel>
-                </Border>
-
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                  <Button Classes="primary-btn" Content="{Binding HostToggleButtonText}"
-                          Command="{Binding ToggleHostCommand}" />
-                  <Button Classes="chip-btn" Content="🚀 打开下属演示窗口（本机双开）"
-                          IsVisible="{Binding IsHostRunning}"
-                          Command="{Binding LaunchSubordinateDemoWindowCommand}" />
+              <Border IsVisible="{Binding IsHostRunning}" Background="{DynamicResource SubtleSurfaceBrush}"
+                      CornerRadius="7" Padding="10,8">
+                <StackPanel Spacing="4">
+                  <TextBlock Text="将以下地址与 6 位配对码发给局域网内的下属端：" Classes="muted" FontSize="11" />
+                  <SelectableTextBlock Text="{Binding HostAddressesText}" FontWeight="SemiBold" FontSize="12"
+                                       Foreground="{DynamicResource AccentBrush}" TextWrapping="Wrap" />
                 </StackPanel>
-              </StackPanel>
-            </Border>
+              </Border>
 
-            <!-- Subordinate Client Card -->
-            <Border Background="{DynamicResource CardBgBrush}"
-                    BorderBrush="{DynamicResource HairlineBorderBrush}"
-                    BorderThickness="1" CornerRadius="10" Padding="14">
-              <StackPanel Spacing="10">
-                <TextBlock Text="👤 下属端：接入领导主机接收实时任务" FontWeight="Bold" FontSize="14" />
-                <TextBlock Text="{Binding ClientStatusText}" Classes="muted" FontSize="12" TextWrapping="Wrap" />
-
-                <Grid ColumnDefinitions="*,140" ColumnSpacing="8">
-                  <TextBox Grid.Column="0" Text="{Binding RemoteHostUrl}" Watermark="http://127.0.0.1:19527"
-                           IsEnabled="{Binding !IsClientConnected}" />
-                  <TextBox Grid.Column="1" Text="{Binding RemotePairingCode}" Watermark="6 位配对码"
-                           IsEnabled="{Binding !IsClientConnected}" />
-                </Grid>
-
-                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8">
-                  <Button Grid.Column="0" Classes="chip-btn" Content="1. 拉取团队列表"
-                          IsEnabled="{Binding !IsClientConnected}"
-                          Command="{Binding FetchRemoteTeamCommand}" />
-                  <ComboBox Grid.Column="1"
-                            ItemsSource="{Binding RemoteMembers}"
-                            SelectedItem="{Binding SelectedRemoteMember}"
-                            IsEnabled="{Binding !IsClientConnected}"
-                            HorizontalAlignment="Stretch"
-                            PlaceholderText="2. 选择你的下属身份" />
-                </Grid>
-
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                  <Button Classes="primary-btn" Content="3. 连接并开启实时同步"
-                          IsEnabled="{Binding CanConnectAsMember}"
-                          IsVisible="{Binding !IsClientConnected}"
-                          Command="{Binding ConnectAsMemberCommand}" />
-                  <Button Classes="chip-btn" Content="断开连接"
-                          IsVisible="{Binding IsClientConnected}"
-                          Command="{Binding DisconnectClientCommand}" />
-                </StackPanel>
-              </StackPanel>
-            </Border>
-          </StackPanel>
-        </ScrollViewer>
+              <Button Classes="primary-btn" HorizontalAlignment="Left"
+                      Content="{Binding HostToggleButtonText}"
+                      Command="{Binding ToggleHostCommand}" />
+            </StackPanel>
+          </Border>
+        </StackPanel>
       </TabItem>
     </TabControl>
 
-    <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+    <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right">
       <Button Classes="chip-btn" Content="关闭" Padding="18,7" Click="OnCloseClick" />
     </StackPanel>
   </Grid>

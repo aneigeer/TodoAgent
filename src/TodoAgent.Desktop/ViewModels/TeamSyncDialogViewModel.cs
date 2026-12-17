@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using System.Diagnostics;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using TodoAgent.Domain.Abstractions;
@@ -17,15 +16,57 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
     private readonly LanTeamSyncClient _syncClient;
     private readonly TimeProvider _timeProvider;
     private readonly Func<AppSettings, Task> _saveTeamSettingsAsync;
-    private readonly Func<Guid?, Task> _onRosterOrConnectionChangedAsync;
+    private readonly Func<bool, Guid?, Task> _onIdentityOrStateChangedAsync;
 
     private AppSettings _settings;
 
+    // Leader onboarding / verification
     [ObservableProperty]
-    private string _newMemberName = string.Empty;
+    private string _leaderSetupName = string.Empty;
 
     [ObservableProperty]
-    private int _newMemberRoleIndex = 1; // 0 = Leader, 1 = Member
+    private string _leaderSetupSkills = string.Empty;
+
+    [ObservableProperty]
+    private string _leaderSetupPasscode = string.Empty;
+
+    [ObservableProperty]
+    private string _unlockPasscodeInput = string.Empty;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasConfiguredLeader))]
+    [NotifyPropertyChangedFor(nameof(NeedsLeaderUnlock))]
+    [NotifyPropertyChangedFor(nameof(CanManageTeam))]
+    [NotifyPropertyChangedFor(nameof(IdentityStatusText))]
+    private bool _isLeaderUnlocked;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasConfiguredLeader))]
+    [NotifyPropertyChangedFor(nameof(NeedsLeaderUnlock))]
+    [NotifyPropertyChangedFor(nameof(IdentityStatusText))]
+    private string _configuredLeaderName = string.Empty;
+
+    // Subordinate self-registration & LAN join
+    [ObservableProperty]
+    private string _joinMemberName = string.Empty;
+
+    [ObservableProperty]
+    private string _joinMemberSkills = string.Empty;
+
+    [ObservableProperty]
+    private string _remoteHostUrl;
+
+    [ObservableProperty]
+    private string _remotePairingCode;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ClientStatusText))]
+    [NotifyPropertyChangedFor(nameof(IdentityStatusText))]
+    private bool _isClientConnected;
+
+    // Leader-only member roster editor
+    [ObservableProperty]
+    private string _newMemberName = string.Empty;
 
     [ObservableProperty]
     private string _newMemberSkills = string.Empty;
@@ -33,7 +74,7 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
     [ObservableProperty]
     private string? _teamErrorMessage;
 
-    // LAN Host controls
+    // Leader-only LAN Host controls
     [ObservableProperty]
     private int _hostPort;
 
@@ -48,22 +89,6 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
     [ObservableProperty]
     private string _hostAddressesText = string.Empty;
 
-    // LAN Client controls
-    [ObservableProperty]
-    private string _remoteHostUrl;
-
-    [ObservableProperty]
-    private string _remotePairingCode;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(ClientStatusText))]
-    [NotifyPropertyChangedFor(nameof(CanConnectAsMember))]
-    private bool _isClientConnected;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanConnectAsMember))]
-    private AssigneeOptionViewModel? _selectedRemoteMember;
-
     [ObservableProperty]
     private string? _syncFeedbackMessage;
 
@@ -75,17 +100,19 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
         LanTeamSyncHost syncHost,
         LanTeamSyncClient syncClient,
         AppSettings currentSettings,
+        bool isLeaderUnlocked,
         TimeProvider timeProvider,
         Func<AppSettings, Task> saveTeamSettingsAsync,
-        Func<Guid?, Task> onRosterOrConnectionChangedAsync)
+        Func<bool, Guid?, Task> onIdentityOrStateChangedAsync)
     {
         _repository = repository;
         _syncHost = syncHost;
         _syncClient = syncClient;
         _settings = currentSettings;
+        _isLeaderUnlocked = isLeaderUnlocked;
         _timeProvider = timeProvider;
         _saveTeamSettingsAsync = saveTeamSettingsAsync;
-        _onRosterOrConnectionChangedAsync = onRosterOrConnectionChangedAsync;
+        _onIdentityOrStateChangedAsync = onIdentityOrStateChangedAsync;
 
         _hostPort = currentSettings.Team.SyncPort;
         _hostPairingCode = string.IsNullOrWhiteSpace(currentSettings.Team.HostPairingCode)
@@ -100,21 +127,48 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
 
     public ObservableCollection<TeamMemberWorkloadRowViewModel> Members { get; } = [];
 
-    public ObservableCollection<AssigneeOptionViewModel> RemoteMembers { get; } = [];
+    public bool HasConfiguredLeader =>
+        !string.IsNullOrWhiteSpace(_settings.Team.LeaderPasscodeHash)
+        && _settings.Team.WorkspaceRole == WorkspaceTeamRole.Leader;
+
+    public bool NeedsLeaderUnlock => HasConfiguredLeader && !IsLeaderUnlocked;
+
+    public bool CanManageTeam => HasConfiguredLeader && IsLeaderUnlocked;
+
+    public string IdentityStatusText
+    {
+        get
+        {
+            if (IsClientConnected)
+            {
+                return $"当前身份：👤 {_syncClient.ConnectedMemberName}（已实名接入领导主机）";
+            }
+
+            if (CanManageTeam)
+            {
+                return $"当前身份：👑 {ConfiguredLeaderName}（已通过口令验证的领导）";
+            }
+
+            if (NeedsLeaderUnlock)
+            {
+                return $"当前身份：🔒 {ConfiguredLeaderName}（领导权限已锁定，请输入口令解锁）";
+            }
+
+            return "尚未设置企业身份：请在下方填写自己的姓名，选择「我是领导」创建团队，或选择「我是下属」加入团队。";
+        }
+    }
 
     public string HostStatusText => IsHostRunning
         ? $"● 领导主机运行中（端口 {_syncHost.BoundPort} · 配对码 {_syncHost.PairingCode}）"
-        : "○ 领导主机未启动（启动后局域网或本机双开窗口可实时接收派发）";
+        : "○ 领导主机未启动（仅已解锁的领导端可启动）";
 
     public string HostToggleButtonText => IsHostRunning ? "停止领导主机" : "启动领导端局域网主机";
 
     public string ClientStatusText => IsClientConnected
-        ? $"● 已连接领导主机：{_syncClient.ConnectedHostUrl}"
+        ? $"● 已实名接入领导主机：{_syncClient.ConnectedHostUrl}（{_syncClient.ConnectedMemberName}）"
         : "○ 未连接到领导主机";
 
-    public bool CanConnectAsMember => !IsClientConnected && SelectedRemoteMember?.MemberId is not null && !IsSyncBusy;
-
-    public async Task LoadMembersAsync()
+    public async Task LoadAsync()
     {
         var today = DomainRules.GetLocalToday(_timeProvider);
         var workloads = await _repository.GetTeamWorkloadAsync(today).ConfigureAwait(true);
@@ -124,19 +178,130 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
         {
             Members.Add(new TeamMemberWorkloadRowViewModel(w));
         }
+
+        var leader = workloads.FirstOrDefault(w => w.Role == TeamRole.Leader);
+        ConfiguredLeaderName = leader?.MemberName ?? "领导";
+        OnPropertyChanged(nameof(HasConfiguredLeader));
+        OnPropertyChanged(nameof(NeedsLeaderUnlock));
+        OnPropertyChanged(nameof(CanManageTeam));
+        OnPropertyChanged(nameof(IdentityStatusText));
     }
 
     [RelayCommand]
-    private async Task AddMemberAsync()
+    private async Task CreateLeaderIdentityAsync()
     {
         TeamErrorMessage = null;
+        if (string.IsNullOrWhiteSpace(LeaderSetupName))
+        {
+            TeamErrorMessage = "请填写你自己的姓名。";
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(LeaderSetupPasscode)
+            || LeaderSetupPasscode.Trim().Length < LeaderPasscodeHasher.MinPasscodeLength)
+        {
+            TeamErrorMessage = $"请设置至少 {LeaderPasscodeHasher.MinPasscodeLength} 位的领导管理口令。";
+            return;
+        }
+
         try
         {
-            var role = NewMemberRoleIndex == 0 ? TeamRole.Leader : TeamRole.Member;
-            var skills = NewMemberSkills
-                .Split([',', '，', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (_syncClient.IsConnected)
+            {
+                _syncClient.Disconnect();
+            }
 
-            var member = TeamMember.Create(NewMemberName, role, _timeProvider.GetUtcNow(), skills);
+            var skills = ParseSkills(LeaderSetupSkills);
+            var existingMembers = await _repository.ListTeamMembersAsync(activeOnly: false).ConfigureAwait(true);
+            var existingLeader = existingMembers.FirstOrDefault(m => m.IsLeader);
+
+            TeamMember leader;
+            if (existingLeader is not null)
+            {
+                existingLeader.UpdateProfile(LeaderSetupName, TeamRole.Leader, skills, isActive: true);
+                leader = existingLeader;
+            }
+            else
+            {
+                leader = TeamMember.Create(LeaderSetupName, TeamRole.Leader, _timeProvider.GetUtcNow(), skills);
+            }
+
+            await _repository.UpsertTeamMemberAsync(leader).ConfigureAwait(true);
+
+            var passcodeHash = LeaderPasscodeHasher.HashPasscode(LeaderSetupPasscode);
+            LeaderSetupPasscode = string.Empty;
+            IsLeaderUnlocked = true;
+
+            _settings = _settings with
+            {
+                Team = _settings.Team with
+                {
+                    IsEnterpriseModeEnabled = true,
+                    WorkspaceRole = WorkspaceTeamRole.Leader,
+                    ActiveMemberId = leader.Id,
+                    LeaderPasscodeHash = passcodeHash,
+                },
+            };
+
+            await _saveTeamSettingsAsync(_settings).ConfigureAwait(true);
+            await LoadAsync().ConfigureAwait(true);
+            await _onIdentityOrStateChangedAsync(true, leader.Id).ConfigureAwait(true);
+
+            SyncFeedbackMessage = $"已创建领导身份「{leader.Name}」（口令已加盐哈希存储）。现在你可以添加成员或启动局域网主机让下属实名加入。";
+        }
+        catch (Exception ex) when (ex is DomainException or ArgumentException)
+        {
+            TeamErrorMessage = ex.Message;
+        }
+    }
+
+    [RelayCommand]
+    private async Task UnlockLeaderAsync()
+    {
+        TeamErrorMessage = null;
+        if (!LeaderPasscodeHasher.VerifyPasscode(UnlockPasscodeInput, _settings.Team.LeaderPasscodeHash))
+        {
+            TeamErrorMessage = "领导口令不正确，验证未通过。";
+            return;
+        }
+
+        UnlockPasscodeInput = string.Empty;
+        IsLeaderUnlocked = true;
+
+        var members = await _repository.ListTeamMembersAsync(activeOnly: true).ConfigureAwait(true);
+        var leader = members.FirstOrDefault(m => m.IsLeader);
+        await _onIdentityOrStateChangedAsync(true, leader?.Id).ConfigureAwait(true);
+        SyncFeedbackMessage = "领导口令验证通过，已解锁团队管理与任务下发权限。";
+    }
+
+    [RelayCommand]
+    private async Task LockLeaderAsync()
+    {
+        if (_syncHost.IsRunning)
+        {
+            _syncHost.Stop();
+            SyncHostAndClientState();
+        }
+
+        IsLeaderUnlocked = false;
+        await _onIdentityOrStateChangedAsync(false, _settings.Team.ActiveMemberId).ConfigureAwait(true);
+        SyncFeedbackMessage = "已锁定领导权限。";
+    }
+
+    [RelayCommand]
+    private async Task AddSubordinateAsync()
+    {
+        TeamErrorMessage = null;
+        if (!CanManageTeam)
+        {
+            TeamErrorMessage = "仅通过口令验证的领导可以管理团队成员。";
+            return;
+        }
+
+        try
+        {
+            var skills = ParseSkills(NewMemberSkills);
+            var member = TeamMember.Create(NewMemberName, TeamRole.Member, _timeProvider.GetUtcNow(), skills);
             await _repository.UpsertTeamMemberAsync(member).ConfigureAwait(true);
 
             NewMemberName = string.Empty;
@@ -147,8 +312,8 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
                 _syncHost.NotifyLocalDataChanged();
             }
 
-            await LoadMembersAsync().ConfigureAwait(true);
-            await _onRosterOrConnectionChangedAsync(null).ConfigureAwait(true);
+            await LoadAsync().ConfigureAwait(true);
+            await _onIdentityOrStateChangedAsync(true, _settings.Team.ActiveMemberId).ConfigureAwait(true);
         }
         catch (DomainException ex)
         {
@@ -165,6 +330,18 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
         }
 
         TeamErrorMessage = null;
+        if (!CanManageTeam)
+        {
+            TeamErrorMessage = "仅通过口令验证的领导可以移除成员。";
+            return;
+        }
+
+        if (row.IsLeader)
+        {
+            TeamErrorMessage = "不能删除当前领导账号。";
+            return;
+        }
+
         await _repository.DeleteTeamMemberAsync(row.MemberId).ConfigureAwait(true);
 
         if (_syncHost.IsRunning)
@@ -172,14 +349,14 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
             _syncHost.NotifyLocalDataChanged();
         }
 
-        await LoadMembersAsync().ConfigureAwait(true);
-        await _onRosterOrConnectionChangedAsync(null).ConfigureAwait(true);
+        await LoadAsync().ConfigureAwait(true);
+        await _onIdentityOrStateChangedAsync(true, _settings.Team.ActiveMemberId).ConfigureAwait(true);
     }
 
     [RelayCommand]
     private void RegeneratePairingCode()
     {
-        if (IsHostRunning)
+        if (IsHostRunning || !CanManageTeam)
         {
             return;
         }
@@ -191,6 +368,12 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
     private async Task ToggleHostAsync()
     {
         SyncFeedbackMessage = null;
+        if (!CanManageTeam)
+        {
+            SyncFeedbackMessage = "请先验证领导口令并解锁领导身份，再启动局域网主机。";
+            return;
+        }
+
         try
         {
             if (_syncHost.IsRunning)
@@ -198,7 +381,7 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
                 _syncHost.Stop();
                 SyncHostAndClientState();
                 SyncFeedbackMessage = "已停止领导端局域网主机。";
-                await _onRosterOrConnectionChangedAsync(null).ConfigureAwait(true);
+                await _onIdentityOrStateChangedAsync(true, _settings.Team.ActiveMemberId).ConfigureAwait(true);
                 return;
             }
 
@@ -228,8 +411,8 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
             await _saveTeamSettingsAsync(_settings).ConfigureAwait(true);
 
             SyncHostAndClientState();
-            SyncFeedbackMessage = $"主机已启动！本机双开地址 http://127.0.0.1:{HostPort}，配对码 {HostPairingCode}。";
-            await _onRosterOrConnectionChangedAsync(null).ConfigureAwait(true);
+            SyncFeedbackMessage = $"领导主机已启动！把主机地址和 6 位配对码（{HostPairingCode}）发给下属，下属填写自己姓名即可加入。";
+            await _onIdentityOrStateChangedAsync(true, _settings.Team.ActiveMemberId).ConfigureAwait(true);
         }
         catch (Exception ex)
         {
@@ -239,82 +422,22 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void LaunchSubordinateDemoWindow()
-    {
-        try
-        {
-            var exePath = Environment.ProcessPath;
-            if (string.IsNullOrWhiteSpace(exePath))
-            {
-                SyncFeedbackMessage = "无法定位当前程序路径。";
-                return;
-            }
-
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = exePath,
-                Arguments = "--profile=member-demo",
-                UseShellExecute = true,
-            };
-            Process.Start(startInfo);
-            SyncFeedbackMessage = "已启动独立「下属演示窗口」（隔离数据目录），请在右侧新窗口点击「企业协作 → 局域网联机」填入本机地址与配对码接入！";
-        }
-        catch (Exception ex)
-        {
-            SyncFeedbackMessage = $"启动演示窗口失败：{ex.Message}";
-        }
-    }
-
-    [RelayCommand]
-    private async Task FetchRemoteTeamAsync()
+    private async Task JoinAsSubordinateAsync()
     {
         SyncFeedbackMessage = null;
+        if (string.IsNullOrWhiteSpace(JoinMemberName))
+        {
+            SyncFeedbackMessage = "请先填写你自己的姓名。";
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(RemoteHostUrl) || string.IsNullOrWhiteSpace(RemotePairingCode))
         {
-            SyncFeedbackMessage = "请输入领导端主机地址和 6 位配对码。";
+            SyncFeedbackMessage = "请填写领导端主机地址和 6 位配对码。";
             return;
         }
 
         IsSyncBusy = true;
-        try
-        {
-            var info = await _syncClient.FetchHealthAsync(RemoteHostUrl, RemotePairingCode).ConfigureAwait(true);
-            var members = await _syncClient.FetchTeamMembersAsync(RemoteHostUrl, RemotePairingCode).ConfigureAwait(true);
-
-            RemoteMembers.Clear();
-            foreach (var m in members)
-            {
-                var label = m.IsLeader ? $"{m.Name} (领导)" : $"{m.Name} (下属)";
-                RemoteMembers.Add(new AssigneeOptionViewModel(m.Id, label, m.Role));
-            }
-
-            SelectedRemoteMember = RemoteMembers.FirstOrDefault(m => m.Role == TeamRole.Member)
-                ?? RemoteMembers.FirstOrDefault();
-
-            SyncFeedbackMessage = $"已连上「{info.LeaderName}」的主机（共 {members.Count} 名成员），请选择你的下属身份后点击连接。";
-        }
-        catch (Exception ex)
-        {
-            SyncFeedbackMessage = $"连接主机失败：{ex.Message}";
-        }
-        finally
-        {
-            IsSyncBusy = false;
-            OnPropertyChanged(nameof(CanConnectAsMember));
-        }
-    }
-
-    [RelayCommand]
-    private async Task ConnectAsMemberAsync()
-    {
-        if (SelectedRemoteMember?.MemberId is not { } memberId)
-        {
-            SyncFeedbackMessage = "请先拉取团队列表并选择你的成员身份。";
-            return;
-        }
-
-        IsSyncBusy = true;
-        SyncFeedbackMessage = null;
         try
         {
             if (_syncHost.IsRunning)
@@ -322,37 +445,40 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
                 _syncHost.Stop();
             }
 
-            var applied = await _syncClient
-                .ConnectAndStartAsync(RemoteHostUrl, RemotePairingCode, memberId)
+            var skills = ParseSkills(JoinMemberSkills);
+            var (joined, initialSync) = await _syncClient
+                .JoinAndStartAsync(RemoteHostUrl, RemotePairingCode, JoinMemberName, skills)
                 .ConfigureAwait(true);
 
+            IsLeaderUnlocked = false;
             _settings = _settings with
             {
                 Team = _settings.Team with
                 {
                     IsEnterpriseModeEnabled = true,
-                    ActiveMemberId = memberId,
+                    WorkspaceRole = WorkspaceTeamRole.Member,
+                    ActiveMemberId = joined.MemberId,
                     RemoteHostUrl = RemoteHostUrl.Trim(),
                     RemotePairingCode = RemotePairingCode.Trim(),
+                    RemoteSessionToken = joined.SessionToken,
                 },
             };
             await _saveTeamSettingsAsync(_settings).ConfigureAwait(true);
 
             SyncHostAndClientState();
-            await LoadMembersAsync().ConfigureAwait(true);
-            await _onRosterOrConnectionChangedAsync(memberId).ConfigureAwait(true);
+            await LoadAsync().ConfigureAwait(true);
+            await _onIdentityOrStateChangedAsync(false, joined.MemberId).ConfigureAwait(true);
 
-            SyncFeedbackMessage = $"实时同步已建立！已同步 {applied.AddedCount} 条新任务，后续领导派发将自动实时到达。";
+            SyncFeedbackMessage = $"已以「{joined.MemberName}（下属）」身份加入「{joined.LeaderName}」的团队并获取专属会话凭证（已同步 {initialSync.AddedCount} 条任务）。";
         }
         catch (Exception ex)
         {
-            SyncFeedbackMessage = $"接入同步失败：{ex.Message}";
+            SyncFeedbackMessage = $"加入团队失败：{ex.Message}";
             SyncHostAndClientState();
         }
         finally
         {
             IsSyncBusy = false;
-            OnPropertyChanged(nameof(CanConnectAsMember));
         }
     }
 
@@ -362,7 +488,7 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
         _syncClient.Disconnect();
         SyncHostAndClientState();
         SyncFeedbackMessage = "已断开与领导主机的实时连接。";
-        await _onRosterOrConnectionChangedAsync(null).ConfigureAwait(true);
+        await _onIdentityOrStateChangedAsync(false, _settings.Team.ActiveMemberId).ConfigureAwait(true);
     }
 
     private void SyncHostAndClientState()
@@ -373,4 +499,7 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
             ? string.Join("   |   ", _syncHost.AccessibleUrls)
             : string.Empty;
     }
+
+    private static string[] ParseSkills(string text) =>
+        (text ?? string.Empty).Split([',', '，', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 }

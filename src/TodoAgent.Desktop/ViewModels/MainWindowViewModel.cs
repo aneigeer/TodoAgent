@@ -235,7 +235,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private TeamMember? _activeTeamMember;
 
     [ObservableProperty]
-    private AssigneeOptionViewModel? _selectedPersonaOption;
+    [NotifyPropertyChangedFor(nameof(IsEnterpriseLeader))]
+    [NotifyPropertyChangedFor(nameof(IsCurrentUserLeader))]
+    [NotifyPropertyChangedFor(nameof(ActivePersonaBadge))]
+    private bool _isLeaderUnlocked;
 
     [ObservableProperty]
     private AssigneeOptionViewModel? _selectedMemberFilter;
@@ -290,6 +293,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         if (_syncHost is not null)
         {
             _syncHost.RemoteTaskUpdated += OnRemoteTaskUpdated;
+            _syncHost.RemoteMemberJoined += OnRemoteMemberJoined;
         }
 
         if (_syncClient is not null)
@@ -312,25 +316,42 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     public ObservableCollection<TeamMember> TeamMembers { get; } = [];
 
-    public ObservableCollection<AssigneeOptionViewModel> PersonaOptions { get; } = [];
-
     public ObservableCollection<AssigneeOptionViewModel> MemberFilterOptions { get; } = [];
 
     public ObservableCollection<AssigneeOptionViewModel> AssigneePickerOptions { get; } = [];
 
-    public bool IsCurrentUserLeader => !IsEnterpriseModeEnabled || ActiveTeamMember?.IsLeader != false;
+    public bool IsCurrentUserLeader => !IsEnterpriseModeEnabled || IsEnterpriseLeader;
 
-    public bool IsEnterpriseLeader => IsEnterpriseModeEnabled && ActiveTeamMember?.IsLeader == true;
+    public bool IsEnterpriseLeader => IsEnterpriseModeEnabled && IsLeaderUnlocked && ActiveTeamMember?.IsLeader == true;
 
     public bool IsEnterpriseSubordinate => IsEnterpriseModeEnabled && ActiveTeamMember is { IsLeader: false };
 
     public string EnterpriseModeToggleText => IsEnterpriseModeEnabled ? "企业协作：已开启" : "开启企业协作";
 
-    public string ActivePersonaBadge => ActiveTeamMember is null
-        ? "个人模式"
-        : ActiveTeamMember.IsLeader
-            ? $"👑 {ActiveTeamMember.Name} · 领导"
-            : $"👤 {ActiveTeamMember.Name} · 下属";
+    public string ActivePersonaBadge
+    {
+        get
+        {
+            if (!IsEnterpriseModeEnabled)
+            {
+                return "个人模式";
+            }
+
+            if (ActiveTeamMember is null)
+            {
+                return "未设置身份（请点击配置）";
+            }
+
+            if (ActiveTeamMember.IsLeader)
+            {
+                return IsLeaderUnlocked
+                    ? $"👑 {ActiveTeamMember.Name} · 已验证领导"
+                    : $"🔒 {ActiveTeamMember.Name} · 口令已锁定";
+            }
+
+            return $"👤 {ActiveTeamMember.Name} · 下属";
+        }
+    }
 
     public AppSettings CurrentSettings => _currentSettings;
 
@@ -507,8 +528,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
         if (IsEnterpriseModeEnabled)
         {
-            await SampleDataSeeder.SeedDefaultTeamIfEmptyAsync(_repository, _timeProvider.GetUtcNow(), cancellationToken)
-                .ConfigureAwait(true);
             await RefreshTeamRosterAsync(_currentSettings.Team.ActiveMemberId, cancellationToken).ConfigureAwait(true);
         }
 
@@ -1318,11 +1337,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private async Task ToggleEnterpriseModeAsync()
     {
         var nextEnabled = !IsEnterpriseModeEnabled;
-        if (nextEnabled)
-        {
-            await SampleDataSeeder.SeedDefaultTeamIfEmptyAsync(_repository, _timeProvider.GetUtcNow()).ConfigureAwait(true);
-        }
-
         IsEnterpriseModeEnabled = nextEnabled;
         if (nextEnabled)
         {
@@ -1330,6 +1344,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         }
         else
         {
+            IsLeaderUnlocked = false;
             SelectedMemberFilter = null;
             ActiveTeamMember = null;
         }
@@ -1345,7 +1360,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
         await RefreshTasksAsync().ConfigureAwait(true);
         StatusMessage = nextEnabled
-            ? $"已开启企业协作模式（当前视角：{ActivePersonaBadge}）"
+            ? ActiveTeamMember is null
+                ? "已开启企业协作：请点击左侧「身份与联机设置」填写姓名并验证领导或加入团队"
+                : $"已开启企业协作（{ActivePersonaBadge}）"
             : "已切换回安静个人模式";
     }
 
@@ -1441,7 +1458,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         try
         {
             TeamMembers.Clear();
-            PersonaOptions.Clear();
             MemberFilterOptions.Clear();
             AssigneePickerOptions.Clear();
 
@@ -1451,19 +1467,20 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             foreach (var member in members)
             {
                 TeamMembers.Add(member);
-                var personaLabel = member.IsLeader ? $"👑 {member.Name}（领导）" : $"👤 {member.Name}（下属）";
-                PersonaOptions.Add(new AssigneeOptionViewModel(member.Id, personaLabel, member.Role));
                 MemberFilterOptions.Add(new AssigneeOptionViewModel(member.Id, member.Name, member.Role));
                 AssigneePickerOptions.Add(new AssigneeOptionViewModel(member.Id, member.Name, member.Role));
             }
 
             var targetId = preferredActiveMemberId ?? ActiveTeamMember?.Id ?? _currentSettings.Team.ActiveMemberId;
-            var active = TeamMembers.FirstOrDefault(m => m.Id == targetId)
-                ?? TeamMembers.FirstOrDefault(m => m.IsLeader)
-                ?? TeamMembers.FirstOrDefault();
+            var active = targetId is { } id
+                ? TeamMembers.FirstOrDefault(m => m.Id == id)
+                : null;
 
             ActiveTeamMember = active;
-            SelectedPersonaOption = PersonaOptions.FirstOrDefault(p => p.MemberId == active?.Id);
+            if (active is null || !active.IsLeader)
+            {
+                IsLeaderUnlocked = false;
+            }
 
             var currentFilterId = SelectedMemberFilter?.MemberId;
             SelectedMemberFilter = MemberFilterOptions.FirstOrDefault(f => f.MemberId == currentFilterId)
@@ -1495,19 +1512,21 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             _syncHost,
             _syncClient,
             _currentSettings,
+            IsLeaderUnlocked,
             _timeProvider,
             async updatedSettings =>
             {
                 await ApplySettingsAsync(updatedSettings).ConfigureAwait(true);
             },
-            async connectedMemberId =>
+            async (leaderUnlocked, activeMemberId) =>
             {
-                if (!IsEnterpriseModeEnabled && (_syncHost.IsRunning || _syncClient.IsConnected))
+                IsLeaderUnlocked = leaderUnlocked;
+                if (!IsEnterpriseModeEnabled && (leaderUnlocked || _syncHost.IsRunning || _syncClient.IsConnected || activeMemberId is not null))
                 {
                     IsEnterpriseModeEnabled = true;
                 }
 
-                await RefreshTeamRosterAsync(connectedMemberId).ConfigureAwait(true);
+                await RefreshTeamRosterAsync(activeMemberId).ConfigureAwait(true);
                 await RefreshTasksAsync().ConfigureAwait(true);
             });
     }
@@ -1563,7 +1582,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         else
         {
             IsSyncActive = false;
-            SyncStatusBadge = "局域网联机";
+            SyncStatusBadge = "身份与联机设置";
         }
     }
 
@@ -1573,6 +1592,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         {
             _ = RefreshTasksAsync();
             StatusMessage = $"📡 {e.ActorName} 更新了「{e.TaskTitle}」（{e.Status}）";
+        });
+    }
+
+    private void OnRemoteMemberJoined(object? sender, RemoteMemberJoinedEventArgs e)
+    {
+        _uiDispatcher(() =>
+        {
+            _ = RefreshTeamRosterAsync();
+            StatusMessage = $"👋 新下属成员「{e.MemberName}」已通过局域网加入团队";
         });
     }
 
@@ -1602,45 +1630,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         }
     }
 
-    public async Task SwitchActiveMemberAsync(Guid memberId)
-    {
-        var nextMember = TeamMembers.FirstOrDefault(m => m.Id == memberId);
-        if (nextMember is null)
-        {
-            return;
-        }
-
-        _suppressTeamSelectionEvents = true;
-        try
-        {
-            ActiveTeamMember = nextMember;
-            SelectedPersonaOption = PersonaOptions.FirstOrDefault(p => p.MemberId == memberId);
-        }
-        finally
-        {
-            _suppressTeamSelectionEvents = false;
-        }
-
-        await PersistActiveMemberAndRefreshAsync(nextMember).ConfigureAwait(true);
-    }
-
-    partial void OnSelectedPersonaOptionChanged(AssigneeOptionViewModel? value)
-    {
-        if (_suppressTeamSelectionEvents || value?.MemberId is not { } id)
-        {
-            return;
-        }
-
-        var nextMember = TeamMembers.FirstOrDefault(m => m.Id == id);
-        if (nextMember is null)
-        {
-            return;
-        }
-
-        ActiveTeamMember = nextMember;
-        _ = PersistActiveMemberAndRefreshAsync(nextMember);
-    }
-
     partial void OnSelectedMemberFilterChanged(AssigneeOptionViewModel? value)
     {
         if (_suppressTeamSelectionEvents)
@@ -1649,20 +1638,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         }
 
         _ = RefreshTasksAsync();
-    }
-
-    private async Task PersistActiveMemberAndRefreshAsync(TeamMember member)
-    {
-        await ApplySettingsAsync(_currentSettings with
-        {
-            Team = _currentSettings.Team with
-            {
-                IsEnterpriseModeEnabled = true,
-                ActiveMemberId = member.Id,
-            },
-        }).ConfigureAwait(true);
-        await RefreshTasksAsync().ConfigureAwait(true);
-        StatusMessage = $"已切换当前视角：{ActivePersonaBadge}";
     }
 
     [RelayCommand]
@@ -1788,6 +1763,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         if (_syncHost is not null)
         {
             _syncHost.RemoteTaskUpdated -= OnRemoteTaskUpdated;
+            _syncHost.RemoteMemberJoined -= OnRemoteMemberJoined;
         }
 
         if (_syncClient is not null)

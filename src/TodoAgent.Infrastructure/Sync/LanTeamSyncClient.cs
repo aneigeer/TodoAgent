@@ -3,13 +3,12 @@ using System.Text.Json;
 using Serilog;
 using TodoAgent.Domain.Abstractions;
 using TodoAgent.Domain.Models;
-using TodoAgent.Domain.Team;
 
 namespace TodoAgent.Infrastructure.Sync;
 
 /// <summary>
-/// Connects a subordinate desktop instance to a Leader's <see cref="LanTeamSyncHost"/> over loopback or LAN,
-/// continuously pulling newly delegated tasks and pushing task status/subtask updates back in real time.
+/// Connects a subordinate desktop instance to a Leader's <see cref="LanTeamSyncHost"/> over loopback or LAN.
+/// Registers the user's real name &amp; skills via POST /api/team/join to receive a server-issued per-member session token.
 /// </summary>
 public sealed class LanTeamSyncClient : IDisposable
 {
@@ -43,9 +42,11 @@ public sealed class LanTeamSyncClient : IDisposable
 
     public string ConnectedHostUrl { get; private set; } = string.Empty;
 
-    public string PairingCode { get; private set; } = string.Empty;
+    public string SessionToken { get; private set; } = string.Empty;
 
     public Guid ConnectedMemberId { get; private set; }
+
+    public string ConnectedMemberName { get; private set; } = string.Empty;
 
     public async Task<SyncServerInfo> FetchHealthAsync(
         string hostUrl,
@@ -53,7 +54,7 @@ public sealed class LanTeamSyncClient : IDisposable
         CancellationToken cancellationToken = default)
     {
         var normalizedUrl = NormalizeHostUrl(hostUrl);
-        using var req = CreateRequest(HttpMethod.Get, $"{normalizedUrl}/api/health", pairingCode);
+        using var req = CreatePairingRequest(HttpMethod.Get, $"{normalizedUrl}/api/health", pairingCode);
         using var resp = await _httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(resp, cancellationToken).ConfigureAwait(false);
 
@@ -62,38 +63,38 @@ public sealed class LanTeamSyncClient : IDisposable
             ?? throw new InvalidOperationException("主机返回了空的健康状态响应。");
     }
 
-    public async Task<IReadOnlyList<TeamMember>> FetchTeamMembersAsync(
+    public async Task<(SyncJoinResponse Joined, SyncAppliedEventArgs InitialSync)> JoinAndStartAsync(
         string hostUrl,
         string pairingCode,
-        CancellationToken cancellationToken = default)
-    {
-        var normalizedUrl = NormalizeHostUrl(hostUrl);
-        using var req = CreateRequest(HttpMethod.Get, $"{normalizedUrl}/api/team/members", pairingCode);
-        using var resp = await _httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
-        await EnsureSuccessAsync(resp, cancellationToken).ConfigureAwait(false);
-
-        var body = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        var dtos = JsonSerializer.Deserialize<List<SyncTeamMemberDto>>(body, JsonOptions) ?? [];
-        return dtos.Select(TeamSyncMapper.FromDto).ToList();
-    }
-
-    public async Task<SyncAppliedEventArgs> ConnectAndStartAsync(
-        string hostUrl,
-        string pairingCode,
-        Guid memberId,
+        string memberName,
+        IReadOnlyList<string> skills,
         TimeSpan? pollInterval = null,
         CancellationToken cancellationToken = default)
     {
-        if (memberId == Guid.Empty)
+        if (string.IsNullOrWhiteSpace(memberName))
         {
-            throw new ArgumentException("Member ID cannot be empty.", nameof(memberId));
+            throw new ArgumentException("请填写你的姓名。", nameof(memberName));
         }
 
         Disconnect();
 
-        ConnectedHostUrl = NormalizeHostUrl(hostUrl);
-        PairingCode = pairingCode.Trim();
-        ConnectedMemberId = memberId;
+        var normalizedUrl = NormalizeHostUrl(hostUrl);
+        var joinPayload = JsonSerializer.Serialize(new SyncJoinRequest(memberName.Trim(), skills), JsonOptions);
+
+        using var req = CreatePairingRequest(HttpMethod.Post, $"{normalizedUrl}/api/team/join", pairingCode);
+        req.Content = new StringContent(joinPayload, Encoding.UTF8, "application/json");
+
+        using var resp = await _httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(resp, cancellationToken).ConfigureAwait(false);
+
+        var body = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var joined = JsonSerializer.Deserialize<SyncJoinResponse>(body, JsonOptions)
+            ?? throw new InvalidOperationException("主机未返回有效的加入响应。");
+
+        ConnectedHostUrl = normalizedUrl;
+        SessionToken = joined.SessionToken;
+        ConnectedMemberId = joined.MemberId;
+        ConnectedMemberName = joined.MemberName;
         _lastRevision = 0;
 
         var initialApplied = await PullNowAsync(cancellationToken).ConfigureAwait(false);
@@ -104,11 +105,12 @@ public sealed class LanTeamSyncClient : IDisposable
         _ = Task.Run(() => PollLoopAsync(interval, _pollCts.Token), CancellationToken.None);
 
         _logger?.Information(
-            "Connected LAN Sync Client to {Host} as MemberId={MemberId}",
+            "Joined LAN Sync Host {Host} as Member={MemberName} ({MemberId})",
             ConnectedHostUrl,
-            memberId);
+            joined.MemberName,
+            joined.MemberId);
 
-        return initialApplied;
+        return (joined, initialApplied);
     }
 
     public void Disconnect()
@@ -117,18 +119,19 @@ public sealed class LanTeamSyncClient : IDisposable
         _pollCts?.Cancel();
         _pollCts?.Dispose();
         _pollCts = null;
+        SessionToken = string.Empty;
         _lastRevision = 0;
     }
 
     public async Task<SyncAppliedEventArgs> PullNowAsync(CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(ConnectedHostUrl) || ConnectedMemberId == Guid.Empty)
+        if (string.IsNullOrWhiteSpace(ConnectedHostUrl) || string.IsNullOrWhiteSpace(SessionToken))
         {
             return new SyncAppliedEventArgs(_lastRevision, 0, 0, []);
         }
 
-        var url = $"{ConnectedHostUrl}/api/sync/snapshot?memberId={ConnectedMemberId:D}&since={_lastRevision}";
-        using var req = CreateRequest(HttpMethod.Get, url, PairingCode);
+        var url = $"{ConnectedHostUrl}/api/sync/snapshot?since={_lastRevision}";
+        using var req = CreateMemberRequest(HttpMethod.Get, url, SessionToken);
         using var resp = await _httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(resp, cancellationToken).ConfigureAwait(false);
 
@@ -141,7 +144,6 @@ public sealed class LanTeamSyncClient : IDisposable
             return new SyncAppliedEventArgs(snapshot.Revision, 0, 0, []);
         }
 
-        // Sync team roster first.
         foreach (var memberDto in snapshot.Members)
         {
             await _localRepository.UpsertTeamMemberAsync(TeamSyncMapper.FromDto(memberDto), cancellationToken)
@@ -179,7 +181,6 @@ public sealed class LanTeamSyncClient : IDisposable
             }
         }
 
-        // If Leader retracted/undid a delegated task, remove it from local subordinate view too.
         foreach (var local in existingTasks.Values)
         {
             if (local.AssigneeId == ConnectedMemberId && local.IsDelegated && !remoteIds.Contains(local.Id))
@@ -202,15 +203,15 @@ public sealed class LanTeamSyncClient : IDisposable
     public async Task<bool> PushTaskUpdateAsync(TodoItem updatedTask, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(updatedTask);
-        if (!IsConnected || ConnectedMemberId == Guid.Empty)
+        if (!IsConnected || string.IsNullOrWhiteSpace(SessionToken))
         {
             return false;
         }
 
-        var payload = new SyncTaskUpdateRequest(ConnectedMemberId, TeamSyncMapper.ToDto(updatedTask));
+        var payload = new SyncTaskUpdateRequest(TeamSyncMapper.ToDto(updatedTask));
         var json = JsonSerializer.Serialize(payload, JsonOptions);
 
-        using var req = CreateRequest(HttpMethod.Post, $"{ConnectedHostUrl}/api/sync/task-update", PairingCode);
+        using var req = CreateMemberRequest(HttpMethod.Post, $"{ConnectedHostUrl}/api/sync/task-update", SessionToken);
         req.Content = new StringContent(json, Encoding.UTF8, "application/json");
 
         using var resp = await _httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
@@ -257,10 +258,17 @@ public sealed class LanTeamSyncClient : IDisposable
         }
     }
 
-    private static HttpRequestMessage CreateRequest(HttpMethod method, string url, string pairingCode)
+    private static HttpRequestMessage CreatePairingRequest(HttpMethod method, string url, string pairingCode)
     {
         var req = new HttpRequestMessage(method, url);
         req.Headers.Add(TeamSyncMapper.PairingCodeHeader, pairingCode.Trim());
+        return req;
+    }
+
+    private static HttpRequestMessage CreateMemberRequest(HttpMethod method, string url, string memberToken)
+    {
+        var req = new HttpRequestMessage(method, url);
+        req.Headers.Add(TeamSyncMapper.MemberTokenHeader, memberToken.Trim());
         return req;
     }
 

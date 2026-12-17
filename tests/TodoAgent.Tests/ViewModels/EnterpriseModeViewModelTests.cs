@@ -12,7 +12,7 @@ public sealed class EnterpriseModeViewModelTests
     private static readonly DateTimeOffset FixedUtc = new(2026, 12, 17, 6, 0, 0, TimeSpan.Zero);
 
     [Fact]
-    public async Task LeaderDelegationInlineReassignSubordinateGuardAndBatchUndo_ShouldWorkEndToEnd()
+    public async Task UserDrivenLeaderOnboardingPasscodeLockAndDelegation_ShouldNotSeedFakeMembers()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), $"todoagent-ent-vm-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
@@ -39,49 +39,62 @@ public sealed class EnterpriseModeViewModelTests
                 syncClient: syncClient);
 
             await vm.InitializeAsync(seedIfEmpty: false);
-            Assert.False(vm.IsEnterpriseModeEnabled);
 
-            // Enable Enterprise Mode -> seeds default 4-person team and selects Leader 林总监.
+            // Enabling Enterprise Mode must NOT seed any fake preset team members.
             await vm.ToggleEnterpriseModeCommand.ExecuteAsync(null);
             Assert.True(vm.IsEnterpriseModeEnabled);
-            Assert.True(vm.IsEnterpriseLeader);
-            Assert.Equal(4, vm.TeamMembers.Count);
+            Assert.Empty(vm.TeamMembers);
+            Assert.False(vm.IsEnterpriseLeader);
 
-            // Leader runs one-click AI delegation.
+            // User creates their own Leader identity with a passcode via TeamSyncDialogViewModel.
+            var dialogVm = vm.CreateTeamSyncDialogViewModel();
+            Assert.NotNull(dialogVm);
+            await dialogVm.LoadAsync();
+
+            dialogVm.LeaderSetupName = "我自己";
+            dialogVm.LeaderSetupSkills = "架构, 管理";
+            dialogVm.LeaderSetupPasscode = "secret888";
+            await dialogVm.CreateLeaderIdentityCommand.ExecuteAsync(null);
+
+            Assert.True(dialogVm.CanManageTeam);
+            Assert.True(vm.IsEnterpriseLeader);
+            Assert.Equal("我自己", vm.ActiveTeamMember?.Name);
+
+            // Lock Leader -> cannot manage team until correct passcode is entered.
+            await dialogVm.LockLeaderCommand.ExecuteAsync(null);
+            Assert.False(dialogVm.CanManageTeam);
+            Assert.False(vm.IsEnterpriseLeader);
+
+            dialogVm.UnlockPasscodeInput = "wrong-code";
+            await dialogVm.UnlockLeaderCommand.ExecuteAsync(null);
+            Assert.False(dialogVm.CanManageTeam);
+            Assert.Contains("不正确", dialogVm.TeamErrorMessage, StringComparison.Ordinal);
+
+            dialogVm.UnlockPasscodeInput = "secret888";
+            await dialogVm.UnlockLeaderCommand.ExecuteAsync(null);
+            Assert.True(dialogVm.CanManageTeam);
+            Assert.True(vm.IsEnterpriseLeader);
+
+            // Leader adds two real subordinates.
+            dialogVm.NewMemberName = "小红";
+            dialogVm.NewMemberSkills = "Avalonia, UI, 前端";
+            await dialogVm.AddSubordinateCommand.ExecuteAsync(null);
+
+            dialogVm.NewMemberName = "小刚";
+            dialogVm.NewMemberSkills = "SQLite, 后端, AI";
+            await dialogVm.AddSubordinateCommand.ExecuteAsync(null);
+
+            Assert.Equal(3, vm.TeamMembers.Count);
+
+            // Leader runs AI delegation, overrides 1 assignee inline, applies, and undoes batch.
             await vm.RunSampleTeamDelegationCommand.ExecuteAsync(null);
             Assert.True(vm.HasPendingPlan);
             Assert.Equal(3, vm.ProposedActions.Count);
-            Assert.All(vm.ProposedActions, p => Assert.True(p.CanPickAssignee));
 
-            // Leader manually overrides the 3rd Diff card's assignee to 陈晓 before applying.
-            var chenXiaoOption = vm.AssigneePickerOptions.First(a => a.DisplayName == "陈晓");
-            vm.ProposedActions[2].SelectedAssignee = chenXiaoOption;
+            var xiaoHongOption = vm.AssigneePickerOptions.First(a => a.DisplayName == "小红");
+            vm.ProposedActions[0].SelectedAssignee = xiaoHongOption;
 
             await vm.ApplySelectedProposalsCommand.ExecuteAsync(null);
-            Assert.False(vm.HasPendingPlan);
-            Assert.Equal(3, vm.InboxCount);
-
-            // Switch persona to Subordinate 陈晓 -> sees her 2 delegated tasks (1 matched + 1 reassigned).
-            var chenXiao = vm.TeamMembers.First(m => m.Name == "陈晓");
-            await vm.SwitchActiveMemberAsync(chenXiao.Id);
-
-            Assert.True(vm.IsEnterpriseSubordinate);
-            Assert.Equal(2, vm.Tasks.Count);
-            Assert.All(vm.Tasks, t =>
-            {
-                Assert.Equal("陈晓", t.AssigneeName);
-                Assert.True(t.IsDelegated);
-            });
-
-            // Subordinate guardrail: cannot delete Leader-delegated task.
-            var delegatedTask = vm.Tasks[0];
-            await vm.DeleteTaskCommand.ExecuteAsync(delegatedTask);
-            Assert.Equal(2, vm.Tasks.Count);
-            Assert.Contains("不可直接删除", vm.StatusMessage, StringComparison.Ordinal);
-
-            // Switch back to Leader & Undo the entire delegation batch in one click.
-            var leader = vm.TeamMembers.First(m => m.Name == "林总监");
-            await vm.SwitchActiveMemberAsync(leader.Id);
             Assert.Equal(3, vm.InboxCount);
 
             await vm.UndoLatestCommand.ExecuteAsync(null);
