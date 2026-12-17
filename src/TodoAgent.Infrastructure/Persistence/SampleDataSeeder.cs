@@ -1,5 +1,6 @@
 using TodoAgent.Domain.Abstractions;
 using TodoAgent.Domain.Models;
+using TodoAgent.Domain.Team;
 
 namespace TodoAgent.Infrastructure.Persistence;
 
@@ -17,7 +18,7 @@ public static class SampleDataSeeder
     {
         ArgumentNullException.ThrowIfNull(repository);
 
-        var summary = await repository.GetWorkloadSummaryAsync(today, cancellationToken).ConfigureAwait(false);
+        var summary = await repository.GetWorkloadSummaryAsync(today, assigneeId: null, cancellationToken).ConfigureAwait(false);
         var existingTotal = summary.TotalActiveCount + summary.CompletedCount + summary.ArchivedCount;
         if (existingTotal > 0)
         {
@@ -85,6 +86,35 @@ public static class SampleDataSeeder
                  })
         {
             await repository.AddAsync(item, cancellationToken).ConfigureAwait(false);
+        }
+
+        return true;
+    }
+
+    public static async Task<bool> SeedDefaultTeamIfEmptyAsync(
+        ITodoRepository repository,
+        DateTimeOffset now,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(repository);
+
+        var existing = await repository.ListTeamMembersAsync(activeOnly: false, cancellationToken).ConfigureAwait(false);
+        if (existing.Count > 0)
+        {
+            return false;
+        }
+
+        var members = new[]
+        {
+            TeamMember.Create("林总监", TeamRole.Leader, now, ["架构", "规划", "评审", "管理"]),
+            TeamMember.Create("陈晓", TeamRole.Member, now, ["Avalonia", "UI", "前端", "设计", "文档"]),
+            TeamMember.Create("王博", TeamRole.Member, now, ["SQLite", "后端", "性能", "C#", "数据库"]),
+            TeamMember.Create("Kenji", TeamRole.Member, now, ["Agent", "AI", "Whisper", "MCP", "测试"]),
+        };
+
+        foreach (var member in members)
+        {
+            await repository.UpsertTeamMemberAsync(member, cancellationToken).ConfigureAwait(false);
         }
 
         return true;

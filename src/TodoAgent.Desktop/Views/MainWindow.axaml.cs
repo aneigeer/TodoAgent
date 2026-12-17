@@ -271,6 +271,23 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void OnOpenTeamSyncClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        if (_viewModel is null)
+        {
+            return;
+        }
+
+        var dialogVm = _viewModel.CreateTeamSyncDialogViewModel();
+        if (dialogVm is null)
+        {
+            return;
+        }
+
+        var dialog = new TeamSyncWindow(dialogVm);
+        await dialog.ShowDialog(this).ConfigureAwait(true);
+    }
+
     private async void OnOpenSettingsClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
         if (_viewModel is null)

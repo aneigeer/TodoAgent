@@ -7,18 +7,32 @@ using Serilog;
 using TodoAgent.Domain.Abstractions;
 using TodoAgent.Domain.Agent;
 using TodoAgent.Domain.Models;
+using TodoAgent.Domain.Team;
 using TodoAgent.Domain.Undo;
 using TodoAgent.Domain.Validation;
 
 namespace TodoAgent.Infrastructure.Persistence;
 
 /// <summary>
-/// SQLite + FTS5 (trigram) implementation of <see cref="ITodoRepository"/> with transactional batch execution.
+/// SQLite + FTS5 (trigram) implementation of <see cref="ITodoRepository"/> with transactional batch execution,
+/// automatic non-destructive schema migration, and team delegation storage.
 /// </summary>
 public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
 {
     private const string IsoDateFormat = "yyyy-MM-dd";
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    private const string SelectItemColumns = """
+        id, title, notes, status, priority, due_date, tags_json,
+        created_at, updated_at, completed_at,
+        assignee_id, assignee_name, assigned_by_id, assigned_by_name
+        """;
+
+    private const string SelectAliasedItemColumns = """
+        t.id, t.title, t.notes, t.status, t.priority, t.due_date, t.tags_json,
+        t.created_at, t.updated_at, t.completed_at,
+        t.assignee_id, t.assignee_name, t.assigned_by_id, t.assigned_by_name
+        """;
 
     private readonly string _connectionString;
     private readonly bool _isInMemory;
@@ -77,7 +91,11 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
                     tags_text TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    completed_at TEXT NULL
+                    completed_at TEXT NULL,
+                    assignee_id TEXT NULL,
+                    assignee_name TEXT NULL,
+                    assigned_by_id TEXT NULL,
+                    assigned_by_name TEXT NULL
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_todo_items_status_due_date
@@ -97,6 +115,15 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
 
                 CREATE INDEX IF NOT EXISTS idx_todo_subtasks_task_id
                     ON todo_subtasks (task_id, sort_order);
+
+                CREATE TABLE IF NOT EXISTS team_members (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    name TEXT NOT NULL,
+                    role INTEGER NOT NULL DEFAULT 1,
+                    skills_json TEXT NOT NULL DEFAULT '[]',
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS todo_items_fts USING fts5(
                     title,
@@ -125,9 +152,19 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
                 END;
                 """;
 
-            await using var cmd = connection.CreateCommand();
-            cmd.CommandText = schemaSql;
-            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await using (var cmd = connection.CreateCommand())
+            {
+                cmd.CommandText = schemaSql;
+                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await EnsureDelegationColumnsMigratedAsync(connection, cancellationToken).ConfigureAwait(false);
+
+            await using (var idxCmd = connection.CreateCommand())
+            {
+                idxCmd.CommandText = "CREATE INDEX IF NOT EXISTS idx_todo_items_assignee_id ON todo_items (assignee_id);";
+                await idxCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
         }, cancellationToken).ConfigureAwait(false);
 
         _logger?.Information("SQLite Todo repository initialized (InMemory={IsInMemory})", _isInMemory);
@@ -163,11 +200,26 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
             }
 
             cmd.CommandText = $"""
-                SELECT id, title, notes, status, priority, due_date, tags_json, created_at, updated_at, completed_at
+                SELECT {SelectItemColumns}
                 FROM todo_items
                 WHERE id IN ({string.Join(", ", placeholders)})
                 """;
 
+            var rows = await ReadTodoRowsAsync(cmd, cancellationToken).ConfigureAwait(false);
+            return await HydrateItemsAsync(connection, transaction: null, rows, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<TodoItem>> ListAllTasksAsync(CancellationToken cancellationToken = default)
+    {
+        return await ExecuteWithConnectionAsync(async connection =>
+        {
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = $"""
+                SELECT {SelectAliasedItemColumns}
+                FROM todo_items t
+                ORDER BY t.updated_at DESC
+                """;
             var rows = await ReadTodoRowsAsync(cmd, cancellationToken).ConfigureAwait(false);
             return await HydrateItemsAsync(connection, transaction: null, rows, cancellationToken).ConfigureAwait(false);
         }, cancellationToken).ConfigureAwait(false);
@@ -219,6 +271,12 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
                 cmd.Parameters.AddWithValue("@priority", (int)priority);
             }
 
+            if (query.AssigneeId is { } assigneeId)
+            {
+                whereClauses.Add("t.assignee_id = @assigneeId");
+                cmd.Parameters.AddWithValue("@assigneeId", assigneeId.ToString("D"));
+            }
+
             if (!string.IsNullOrWhiteSpace(query.Tag))
             {
                 whereClauses.Add("LOWER(' ' || t.tags_text || ' ') LIKE LOWER(@tagPattern) ESCAPE '\\'");
@@ -229,7 +287,7 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
 
             var whereSql = whereClauses.Count == 0 ? string.Empty : $"WHERE {string.Join(" AND ", whereClauses)}";
             cmd.CommandText = $"""
-                SELECT t.id, t.title, t.notes, t.status, t.priority, t.due_date, t.tags_json, t.created_at, t.updated_at, t.completed_at
+                SELECT {SelectAliasedItemColumns}
                 FROM todo_items t
                 {whereSql}
                 ORDER BY
@@ -248,9 +306,10 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
 
         sw.Stop();
         _logger?.Debug(
-            "SQLite QueryAsync View={View} Search={Search} Returned={Count} ElapsedMs={ElapsedMs}",
+            "SQLite QueryAsync View={View} Search={Search} Assignee={Assignee} Returned={Count} ElapsedMs={ElapsedMs}",
             query.View,
             query.SearchText ?? string.Empty,
+            query.AssigneeId?.ToString("D") ?? "*",
             items.Count,
             sw.ElapsedMilliseconds);
 
@@ -280,7 +339,7 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
 
             var whereSql = whereClauses.Count == 0 ? string.Empty : $"WHERE {string.Join(" AND ", whereClauses)}";
             cmd.CommandText = $"""
-                SELECT t.id, t.title, t.notes, t.status, t.priority, t.due_date, t.tags_json, t.created_at, t.updated_at, t.completed_at
+                SELECT {SelectAliasedItemColumns}
                 FROM todo_items t
                 {whereSql}
                 ORDER BY
@@ -307,6 +366,7 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
 
     public async Task<WorkloadSummary> GetWorkloadSummaryAsync(
         DateOnly today,
+        Guid? assigneeId = null,
         CancellationToken cancellationToken = default)
     {
         var todayIso = FormatDateOnly(today);
@@ -314,7 +374,11 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
         return await ExecuteWithConnectionAsync(async connection =>
         {
             await using var cmd = connection.CreateCommand();
-            cmd.CommandText = """
+            var whereSql = assigneeId is { } aid && aid != Guid.Empty
+                ? "WHERE assignee_id = @assigneeId"
+                : string.Empty;
+
+            cmd.CommandText = $"""
                 SELECT
                     SUM(CASE WHEN status = 0 THEN 1 ELSE 0 END) AS pending_count,
                     SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END) AS in_progress_count,
@@ -327,8 +391,13 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
                     SUM(CASE WHEN status IN (0, 1) AND priority = 2 THEN 1 ELSE 0 END) AS high_count,
                     SUM(CASE WHEN status IN (0, 1) AND priority = 3 THEN 1 ELSE 0 END) AS urgent_count
                 FROM todo_items
+                {whereSql}
                 """;
             cmd.Parameters.AddWithValue("@today", todayIso);
+            if (assigneeId is { } validAid && validAid != Guid.Empty)
+            {
+                cmd.Parameters.AddWithValue("@assigneeId", validAid.ToString("D"));
+            }
 
             await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -368,6 +437,161 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
                 ArchivedCount: archived,
                 HighOrUrgentActiveCount: high + urgent,
                 ActiveByPriority: byPriority);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<TeamMember>> ListTeamMembersAsync(
+        bool activeOnly = true,
+        CancellationToken cancellationToken = default)
+    {
+        return await ExecuteWithConnectionAsync(async connection =>
+        {
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = activeOnly
+                ? "SELECT id, name, role, skills_json, is_active, created_at FROM team_members WHERE is_active = 1 ORDER BY role ASC, name ASC"
+                : "SELECT id, name, role, skills_json, is_active, created_at FROM team_members ORDER BY role ASC, name ASC";
+
+            var members = new List<TeamMember>();
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                members.Add(ReadTeamMember(reader));
+            }
+
+            return (IReadOnlyList<TeamMember>)members;
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<TeamMember?> GetTeamMemberByIdAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        if (id == Guid.Empty)
+        {
+            return null;
+        }
+
+        return await ExecuteWithConnectionAsync(async connection =>
+        {
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = "SELECT id, name, role, skills_json, is_active, created_at FROM team_members WHERE id = @id";
+            cmd.Parameters.AddWithValue("@id", id.ToString("D"));
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+                ? ReadTeamMember(reader)
+                : null;
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<TeamMemberWorkload>> GetTeamWorkloadAsync(
+        DateOnly today,
+        CancellationToken cancellationToken = default)
+    {
+        var todayIso = FormatDateOnly(today);
+
+        return await ExecuteWithConnectionAsync(async connection =>
+        {
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT
+                    m.id,
+                    m.name,
+                    m.role,
+                    m.skills_json,
+                    SUM(CASE WHEN t.status IN (0, 1) THEN 1 ELSE 0 END) AS active_count,
+                    SUM(CASE WHEN t.status IN (0, 1) AND t.due_date IS NOT NULL AND t.due_date < @today THEN 1 ELSE 0 END) AS overdue_count,
+                    SUM(CASE WHEN t.status IN (0, 1) AND t.priority IN (2, 3) THEN 1 ELSE 0 END) AS high_urgent_count,
+                    SUM(CASE WHEN t.status = 2 THEN 1 ELSE 0 END) AS completed_count
+                FROM team_members m
+                LEFT JOIN todo_items t ON t.assignee_id = m.id
+                WHERE m.is_active = 1
+                GROUP BY m.id, m.name, m.role, m.skills_json
+                ORDER BY m.role ASC, active_count ASC, m.name ASC
+                """;
+            cmd.Parameters.AddWithValue("@today", todayIso);
+
+            var result = new List<TeamMemberWorkload>();
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var id = Guid.Parse(reader.GetString(0));
+                var name = reader.GetString(1);
+                var role = (TeamRole)reader.GetInt32(2);
+                var skills = JsonSerializer.Deserialize<List<string>>(reader.GetString(3), JsonOptions) ?? [];
+                var active = reader.IsDBNull(4) ? 0 : reader.GetInt32(4);
+                var overdue = reader.IsDBNull(5) ? 0 : reader.GetInt32(5);
+                var highUrgent = reader.IsDBNull(6) ? 0 : reader.GetInt32(6);
+                var completed = reader.IsDBNull(7) ? 0 : reader.GetInt32(7);
+
+                result.Add(new TeamMemberWorkload(id, name, role, skills, active, overdue, highUrgent, completed));
+            }
+
+            return (IReadOnlyList<TeamMemberWorkload>)result;
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task UpsertTeamMemberAsync(TeamMember member, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(member);
+
+        await ExecuteWithConnectionAsync(async connection =>
+        {
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO team_members (id, name, role, skills_json, is_active, created_at)
+                VALUES (@id, @name, @role, @skills_json, @is_active, @created_at)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    role = excluded.role,
+                    skills_json = excluded.skills_json,
+                    is_active = excluded.is_active
+                """;
+            cmd.Parameters.AddWithValue("@id", member.Id.ToString("D"));
+            cmd.Parameters.AddWithValue("@name", member.Name);
+            cmd.Parameters.AddWithValue("@role", (int)member.Role);
+            cmd.Parameters.AddWithValue("@skills_json", JsonSerializer.Serialize(member.Skills, JsonOptions));
+            cmd.Parameters.AddWithValue("@is_active", member.IsActive ? 1 : 0);
+            cmd.Parameters.AddWithValue("@created_at", member.CreatedAt.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task DeleteTeamMemberAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        if (id == Guid.Empty)
+        {
+            return;
+        }
+
+        await ExecuteWithConnectionAsync(async connection =>
+        {
+            await using var transaction = (SqliteTransaction)await connection
+                .BeginTransactionAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            try
+            {
+                await using (var clearCmd = connection.CreateCommand())
+                {
+                    clearCmd.Transaction = transaction;
+                    clearCmd.CommandText = "UPDATE todo_items SET assignee_id = NULL, assignee_name = NULL WHERE assignee_id = @id";
+                    clearCmd.Parameters.AddWithValue("@id", id.ToString("D"));
+                    await clearCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                await using (var delCmd = connection.CreateCommand())
+                {
+                    delCmd.Transaction = transaction;
+                    delCmd.CommandText = "DELETE FROM team_members WHERE id = @id";
+                    delCmd.Parameters.AddWithValue("@id", id.ToString("D"));
+                    await delCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+                throw;
+            }
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -411,6 +635,35 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
                 if (rows == 0)
                 {
                     throw new DomainException("TASK_NOT_FOUND", $"Task '{item.Id}' was not found.");
+                }
+
+                await ReplaceSubTasksAsync(connection, transaction, item, cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
+                throw;
+            }
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task UpsertSnapshotAsync(TodoItem item, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+
+        await ExecuteWithConnectionAsync(async connection =>
+        {
+            await using var transaction = (SqliteTransaction)await connection
+                .BeginTransactionAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            try
+            {
+                var updated = await UpdateItemAsync(connection, transaction, item, cancellationToken).ConfigureAwait(false);
+                if (updated == 0)
+                {
+                    await InsertItemAsync(connection, transaction, item, cancellationToken).ConfigureAwait(false);
                 }
 
                 await ReplaceSubTasksAsync(connection, transaction, item, cancellationToken).ConfigureAwait(false);
@@ -506,7 +759,11 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
                             priority: action.Priority ?? TodoPriority.Medium,
                             dueDate: action.DueDate,
                             tags: action.Tags,
-                            subTaskTitles: action.SubTaskTitles);
+                            subTaskTitles: action.SubTaskTitles,
+                            assigneeId: action.AssigneeId,
+                            assigneeName: action.AssigneeNameSnapshot,
+                            assignedById: action.AssignedById,
+                            assignedByName: action.AssignedByNameSnapshot);
 
                         await InsertItemAsync(connection, transaction, created, cancellationToken).ConfigureAwait(false);
                         await ReplaceSubTasksAsync(connection, transaction, created, cancellationToken).ConfigureAwait(false);
@@ -552,6 +809,20 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
                                 dueDate: action.DueDate,
                                 clearDueDate: action.ClearDueDate,
                                 tags: action.Tags);
+                            if (action.ClearAssignee)
+                            {
+                                targetItem.AssignTo(null, null, null, null, now);
+                            }
+                            else if (action.AssigneeId is { } nextAssignee)
+                            {
+                                targetItem.AssignTo(
+                                    nextAssignee,
+                                    action.AssigneeNameSnapshot,
+                                    action.AssignedById ?? targetItem.AssignedById,
+                                    action.AssignedByNameSnapshot ?? targetItem.AssignedByName,
+                                    now);
+                            }
+
                             break;
 
                         case ProposedActionType.Complete:
@@ -675,6 +946,42 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
         _memoryConnectionGate.Dispose();
     }
 
+    private static async Task EnsureDelegationColumnsMigratedAsync(
+        SqliteConnection connection,
+        CancellationToken cancellationToken)
+    {
+        var existingColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await using (var pragmaCmd = connection.CreateCommand())
+        {
+            pragmaCmd.CommandText = "PRAGMA table_info(todo_items);";
+            await using var reader = await pragmaCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                existingColumns.Add(reader.GetString(1));
+            }
+        }
+
+        var requiredColumns = new[]
+        {
+            ("assignee_id", "TEXT NULL"),
+            ("assignee_name", "TEXT NULL"),
+            ("assigned_by_id", "TEXT NULL"),
+            ("assigned_by_name", "TEXT NULL"),
+        };
+
+        foreach (var (colName, colDef) in requiredColumns)
+        {
+            if (existingColumns.Contains(colName))
+            {
+                continue;
+            }
+
+            await using var alterCmd = connection.CreateCommand();
+            alterCmd.CommandText = $"ALTER TABLE todo_items ADD COLUMN {colName} {colDef};";
+            await alterCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     private async Task ExecuteWithConnectionAsync(
         Func<SqliteConnection, Task> action,
         CancellationToken cancellationToken)
@@ -737,8 +1044,8 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
     {
         await using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
-        cmd.CommandText = """
-            SELECT id, title, notes, status, priority, due_date, tags_json, created_at, updated_at, completed_at
+        cmd.CommandText = $"""
+            SELECT {SelectItemColumns}
             FROM todo_items
             WHERE id = @id
             """;
@@ -764,9 +1071,13 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
         cmd.Transaction = transaction;
         cmd.CommandText = """
             INSERT INTO todo_items (
-                id, title, notes, status, priority, due_date, tags_json, tags_text, created_at, updated_at, completed_at
+                id, title, notes, status, priority, due_date, tags_json, tags_text,
+                created_at, updated_at, completed_at,
+                assignee_id, assignee_name, assigned_by_id, assigned_by_name
             ) VALUES (
-                @id, @title, @notes, @status, @priority, @due_date, @tags_json, @tags_text, @created_at, @updated_at, @completed_at
+                @id, @title, @notes, @status, @priority, @due_date, @tags_json, @tags_text,
+                @created_at, @updated_at, @completed_at,
+                @assignee_id, @assignee_name, @assigned_by_id, @assigned_by_name
             )
             """;
 
@@ -794,7 +1105,11 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
                 tags_text = @tags_text,
                 created_at = @created_at,
                 updated_at = @updated_at,
-                completed_at = @completed_at
+                completed_at = @completed_at,
+                assignee_id = @assignee_id,
+                assignee_name = @assignee_name,
+                assigned_by_id = @assigned_by_id,
+                assigned_by_name = @assigned_by_name
             WHERE id = @id
             """;
 
@@ -853,6 +1168,10 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
             item.CompletedAt is { } completed
                 ? completed.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture)
                 : DBNull.Value);
+        cmd.Parameters.AddWithValue("@assignee_id", item.AssigneeId is { } aid ? aid.ToString("D") : DBNull.Value);
+        cmd.Parameters.AddWithValue("@assignee_name", item.AssigneeName ?? (object)DBNull.Value);
+        cmd.Parameters.AddWithValue("@assigned_by_id", item.AssignedById is { } abid ? abid.ToString("D") : DBNull.Value);
+        cmd.Parameters.AddWithValue("@assigned_by_name", item.AssignedByName ?? (object)DBNull.Value);
     }
 
     private static void AppendSearchClause(SqliteCommand cmd, List<string> whereClauses, string? searchText)
@@ -870,8 +1189,6 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
             return;
         }
 
-        // SQLite FTS5 trigram tokenizer indexes substrings of length >= 3 across Latin & CJK scripts.
-        // For shorter tokens (1-2 chars, e.g., "AI" or "周报"), smoothly fall back to LIKE substring matching.
         var canUseFtsTrigram = tokens.All(token => token.Length >= 3);
         if (canUseFtsTrigram)
         {
@@ -927,10 +1244,25 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
                 UpdatedAt: DateTimeOffset.Parse(reader.GetString(8), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
                 CompletedAt: reader.IsDBNull(9)
                     ? null
-                    : DateTimeOffset.Parse(reader.GetString(9), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)));
+                    : DateTimeOffset.Parse(reader.GetString(9), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                AssigneeId: reader.IsDBNull(10) ? null : Guid.Parse(reader.GetString(10)),
+                AssigneeName: reader.IsDBNull(11) ? null : reader.GetString(11),
+                AssignedById: reader.IsDBNull(12) ? null : Guid.Parse(reader.GetString(12)),
+                AssignedByName: reader.IsDBNull(13) ? null : reader.GetString(13)));
         }
 
         return rows;
+    }
+
+    private static TeamMember ReadTeamMember(SqliteDataReader reader)
+    {
+        var id = Guid.Parse(reader.GetString(0));
+        var name = reader.GetString(1);
+        var role = (TeamRole)reader.GetInt32(2);
+        var skills = JsonSerializer.Deserialize<List<string>>(reader.GetString(3), JsonOptions) ?? [];
+        var isActive = reader.GetInt32(4) != 0;
+        var createdAt = DateTimeOffset.Parse(reader.GetString(5), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+        return TeamMember.Rehydrate(id, name, role, skills, isActive, createdAt);
     }
 
     private static async Task<IReadOnlyList<TodoItem>> HydrateItemsAsync(
@@ -999,7 +1331,11 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
                 subTasks,
                 row.CreatedAt,
                 row.UpdatedAt,
-                row.CompletedAt));
+                row.CompletedAt,
+                row.AssigneeId,
+                row.AssigneeName,
+                row.AssignedById,
+                row.AssignedByName));
         }
 
         return result;
@@ -1035,5 +1371,9 @@ public sealed class SqliteTodoRepository : ITodoRepository, IDisposable
         string TagsJson,
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt,
-        DateTimeOffset? CompletedAt);
+        DateTimeOffset? CompletedAt,
+        Guid? AssigneeId,
+        string? AssigneeName,
+        Guid? AssignedById,
+        string? AssignedByName);
 }

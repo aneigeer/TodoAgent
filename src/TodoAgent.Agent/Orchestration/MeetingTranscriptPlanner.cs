@@ -5,7 +5,9 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using TodoAgent.Agent.Llm;
 using TodoAgent.Agent.Validation;
+using TodoAgent.Domain.Abstractions;
 using TodoAgent.Domain.Agent;
+using TodoAgent.Domain.Team;
 using TodoAgent.Domain.Validation;
 
 namespace TodoAgent.Agent.Orchestration;
@@ -34,10 +36,12 @@ internal static partial class MeetingTranscriptPlanner
 
     internal static async Task<AgentRunResult> PlanAsync(
         ILlmClient client,
+        ITodoReadRepository readRepository,
         ActionPlanValidator validator,
         TimeProvider timeProvider,
         TaskPlanningAgentOptions options,
         string transcript,
+        TeamMember? delegatingLeader,
         CancellationToken cancellationToken)
     {
         var totalSw = Stopwatch.StartNew();
@@ -72,13 +76,16 @@ internal static partial class MeetingTranscriptPlanner
         }
 
         var today = DomainRules.GetLocalToday(timeProvider);
+        IReadOnlyList<TeamMember> teamMembers = delegatingLeader is not null
+            ? await readRepository.ListTeamMembersAsync(activeOnly: true, cancellationToken).ConfigureAwait(false)
+            : [];
 
         try
         {
             if (client is DemoLlmClient)
             {
                 var parseSw = Stopwatch.StartNew();
-                var demoJson = BuildDemoPlanJson(trimmedTranscript, today);
+                var demoJson = BuildDemoPlanJson(trimmedTranscript, today, teamMembers);
                 parseSw.Stop();
 
                 steps.Add(new AgentTraceStep(
@@ -87,11 +94,15 @@ internal static partial class MeetingTranscriptPlanner
                     "MeetingActionExtractor (Local)",
                     parseSw.ElapsedMilliseconds,
                     $"Transcript={trimmedTranscript.Length} chars",
-                    "Parsed sentences, deadlines, priorities & action commitments",
+                    teamMembers.Count > 0
+                        ? $"Parsed action items & matched {teamMembers.Count} team member(s)"
+                        : "Parsed sentences, deadlines, priorities & action commitments",
                     Succeeded: true));
 
                 var valSw = Stopwatch.StartNew();
-                var validation = await validator.ValidateAsync(demoJson, cancellationToken).ConfigureAwait(false);
+                var validation = await validator
+                    .ValidateAsync(demoJson, cancellationToken, delegatingLeader: delegatingLeader)
+                    .ConfigureAwait(false);
                 valSw.Stop();
 
                 if (!validation.IsValid || validation.Plan is null)
@@ -174,7 +185,9 @@ internal static partial class MeetingTranscriptPlanner
                     Succeeded: !string.IsNullOrWhiteSpace(response.Content)));
 
                 var valSw = Stopwatch.StartNew();
-                var validation = await validator.ValidateAsync(response.Content, cancellationToken).ConfigureAwait(false);
+                var validation = await validator
+                    .ValidateAsync(response.Content, cancellationToken, delegatingLeader: delegatingLeader)
+                    .ConfigureAwait(false);
                 valSw.Stop();
 
                 var guardErrors = new List<string>(validation.Errors);
@@ -259,7 +272,7 @@ internal static partial class MeetingTranscriptPlanner
         }
     }
 
-    private static string BuildDemoPlanJson(string transcript, DateOnly today)
+    private static string BuildDemoPlanJson(string transcript, DateOnly today, IReadOnlyList<TeamMember> teamMembers)
     {
         var actions = new JsonArray();
         var seenTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -299,6 +312,7 @@ internal static partial class MeetingTranscriptPlanner
 
             var priority = InferPriority(cleaned);
             var dueDate = InferDueDate(cleaned, today);
+            var matchedMember = MatchMemberForMeetingSentence(cleaned, teamMembers);
 
             var actionObj = new JsonObject
             {
@@ -307,12 +321,20 @@ internal static partial class MeetingTranscriptPlanner
                 ["notes"] = $"会议原句：{cleaned}",
                 ["priority"] = priority,
                 ["tags"] = new JsonArray("meeting"),
-                ["rationale"] = $"提取自会议记录：「{(cleaned.Length > 48 ? cleaned[..48] + "…" : cleaned)}」",
+                ["rationale"] = matchedMember is not null
+                    ? $"提取自会议记录并匹配成员 {matchedMember.Name}：「{(cleaned.Length > 42 ? cleaned[..42] + "…" : cleaned)}」"
+                    : $"提取自会议记录：「{(cleaned.Length > 48 ? cleaned[..48] + "…" : cleaned)}」",
             };
 
             if (dueDate is { } due)
             {
                 actionObj["dueDate"] = due.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            }
+
+            if (matchedMember is not null)
+            {
+                actionObj["assigneeId"] = matchedMember.Id.ToString("D");
+                actionObj["assigneeName"] = matchedMember.Name;
             }
 
             actions.Add(actionObj);
@@ -327,6 +349,39 @@ internal static partial class MeetingTranscriptPlanner
         };
 
         return plan.ToJsonString();
+    }
+
+    private static TeamMember? MatchMemberForMeetingSentence(string sentence, IReadOnlyList<TeamMember> members)
+    {
+        if (members.Count == 0)
+        {
+            return null;
+        }
+
+        // Direct name mention first.
+        var byName = members.FirstOrDefault(m => sentence.Contains(m.Name, StringComparison.OrdinalIgnoreCase));
+        if (byName is not null)
+        {
+            return byName;
+        }
+
+        // Skill match among subordinates next.
+        var subordinates = members.Where(m => !m.IsLeader).ToList();
+        var pool = subordinates.Count > 0 ? subordinates : members.ToList();
+
+        TeamMember? best = null;
+        var bestHits = 0;
+        foreach (var member in pool)
+        {
+            var hits = member.Skills.Count(s => s.Length >= 2 && sentence.Contains(s, StringComparison.OrdinalIgnoreCase));
+            if (hits > bestHits)
+            {
+                bestHits = hits;
+                best = member;
+            }
+        }
+
+        return best;
     }
 
     private static string CleanTranscriptLine(string line)

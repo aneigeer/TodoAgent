@@ -31,6 +31,16 @@ public sealed record ProposedAction
 
     public IReadOnlyList<string>? SubTaskTitles { get; init; }
 
+    public Guid? AssigneeId { get; init; }
+
+    public string? AssigneeNameSnapshot { get; init; }
+
+    public bool ClearAssignee { get; init; }
+
+    public Guid? AssignedById { get; init; }
+
+    public string? AssignedByNameSnapshot { get; init; }
+
     public string Rationale { get; init; } = string.Empty;
 
     public bool RequiresTargetTask => Type != ProposedActionType.Create;
@@ -41,5 +51,7 @@ public sealed record ProposedAction
         || Priority is not null
         || DueDate is not null
         || ClearDueDate
-        || Tags is not null;
+        || Tags is not null
+        || AssigneeId is not null
+        || ClearAssignee;
 }

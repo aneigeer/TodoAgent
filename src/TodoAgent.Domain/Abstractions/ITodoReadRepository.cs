@@ -1,4 +1,5 @@
 using TodoAgent.Domain.Models;
+using TodoAgent.Domain.Team;
 
 namespace TodoAgent.Domain.Abstractions;
 
@@ -30,6 +31,19 @@ public interface ITodoReadRepository
         CancellationToken cancellationToken = default);
 
     Task<WorkloadSummary> GetWorkloadSummaryAsync(
+        DateOnly today,
+        Guid? assigneeId = null,
+        CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<TeamMember>> ListTeamMembersAsync(
+        bool activeOnly = true,
+        CancellationToken cancellationToken = default);
+
+    Task<TeamMember?> GetTeamMemberByIdAsync(
+        Guid id,
+        CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<TeamMemberWorkload>> GetTeamWorkloadAsync(
         DateOnly today,
         CancellationToken cancellationToken = default);
 }

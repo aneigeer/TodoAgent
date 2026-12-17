@@ -23,6 +23,10 @@ public sealed partial class TodoItemRowViewModel : ObservableObject
         IsDueToday = item.IsDueToday(today);
         SubTaskTotal = item.SubTasks.Count;
         SubTaskCompleted = item.SubTasks.Count(s => s.IsCompleted);
+        AssigneeId = item.AssigneeId;
+        AssigneeName = item.AssigneeName;
+        AssignedByName = item.AssignedByName;
+        IsDelegated = item.IsDelegated;
     }
 
     public TodoItem Model { get; }
@@ -63,6 +67,22 @@ public sealed partial class TodoItemRowViewModel : ObservableObject
     public bool HasDueDate => DueDate is not null;
 
     public bool HasTags => Tags.Count > 0;
+
+    public Guid? AssigneeId { get; }
+
+    public string? AssigneeName { get; }
+
+    public string? AssignedByName { get; }
+
+    public bool IsDelegated { get; }
+
+    public bool HasAssignee => !string.IsNullOrWhiteSpace(AssigneeName);
+
+    public string AssigneeBadgeDisplay => HasAssignee ? $"@{AssigneeName}" : string.Empty;
+
+    public string DelegatedFromDisplay => IsDelegated && !string.IsNullOrWhiteSpace(AssignedByName)
+        ? $"{AssignedByName}派发"
+        : string.Empty;
 
     public string SubTaskProgressDisplay => HasSubTasks ? $"{SubTaskCompleted}/{SubTaskTotal}" : string.Empty;
 

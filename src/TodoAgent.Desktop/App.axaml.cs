@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using Avalonia.Styling;
+using Avalonia.Threading;
 using Serilog;
 using Serilog.Core;
 using TodoAgent.Desktop.Services;
@@ -12,6 +13,7 @@ using TodoAgent.Infrastructure.Audio;
 using TodoAgent.Infrastructure.Logging;
 using TodoAgent.Infrastructure.Persistence;
 using TodoAgent.Infrastructure.Settings;
+using TodoAgent.Infrastructure.Sync;
 
 namespace TodoAgent.Desktop;
 
@@ -23,6 +25,8 @@ public sealed partial class App : Application
     private AgentRunnerFactory? _agentRunnerFactory;
     private WindowsMeetingAudioRecorder? _meetingRecorder;
     private SpeechServiceFactory? _speechServiceFactory;
+    private LanTeamSyncHost? _syncHost;
+    private LanTeamSyncClient? _syncClient;
     private MainWindowViewModel? _mainViewModel;
 
     public override void Initialize()
@@ -34,12 +38,16 @@ public sealed partial class App : Application
     {
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
-            var paths = new AppDataPaths();
+            var dataDir = AppLaunchContext.ResolveDataDirectory();
+            var paths = new AppDataPaths(dataDir);
             paths.EnsureDirectoriesExist();
 
             _logger = AppLoggerFactory.CreateLogger(paths.LogsDirectory);
             Log.Logger = _logger;
-            _logger.Information("TodoAgent Desktop starting up. DataDirectory={Dir}", paths.BaseDirectory);
+            _logger.Information(
+                "TodoAgent Desktop starting up. Profile={Profile} DataDirectory={Dir}",
+                AppLaunchContext.ProfileName ?? "default",
+                paths.BaseDirectory);
 
             AppDomain.CurrentDomain.UnhandledException += (_, args) =>
             {
@@ -62,6 +70,8 @@ public sealed partial class App : Application
             _meetingRecorder = new WindowsMeetingAudioRecorder(paths.RecordingsDirectory, _logger);
             var whisperModelManager = new WhisperModelManager(paths.ModelsDirectory);
             _speechServiceFactory = new SpeechServiceFactory(settingsStore, whisperModelManager, _logger);
+            _syncHost = new LanTeamSyncHost(_repository, TimeProvider.System, _logger);
+            _syncClient = new LanTeamSyncClient(_repository, logger: _logger);
 
             _mainViewModel = new MainWindowViewModel(
                 _repository,
@@ -72,7 +82,15 @@ public sealed partial class App : Application
                 _logger,
                 undoToastDuration: null,
                 meetingRecorder: _meetingRecorder,
-                speechServiceFactory: _speechServiceFactory);
+                speechServiceFactory: _speechServiceFactory,
+                syncHost: _syncHost,
+                syncClient: _syncClient,
+                uiDispatcher: action => Dispatcher.UIThread.Post(action));
+
+            if (!string.IsNullOrWhiteSpace(AppLaunchContext.ProfileName))
+            {
+                _mainViewModel.Title = $"TodoAgent ({AppLaunchContext.ProfileName})";
+            }
 
             _mainViewModel.ThemeChanged += (_, preference) => ApplyTheme(preference);
             ActualThemeVariantChanged += (_, _) => SyncThemeToggle();
@@ -107,6 +125,8 @@ public sealed partial class App : Application
     {
         _logger?.Information("TodoAgent Desktop shutting down.");
         _mainViewModel?.Dispose();
+        _syncClient?.Dispose();
+        _syncHost?.Dispose();
         _speechServiceFactory?.Dispose();
         _meetingRecorder?.Dispose();
         _agentRunnerFactory?.Dispose();

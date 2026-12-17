@@ -65,6 +65,21 @@ public sealed record SpeechSettings
     public string ApiTranscriptionModel { get; init; } = "whisper-1";
 }
 
+public sealed record TeamSettings
+{
+    public bool IsEnterpriseModeEnabled { get; init; }
+
+    public Guid? ActiveMemberId { get; init; }
+
+    public int SyncPort { get; init; } = 19527;
+
+    public string HostPairingCode { get; init; } = string.Empty;
+
+    public string RemoteHostUrl { get; init; } = "http://127.0.0.1:19527";
+
+    public string RemotePairingCode { get; init; } = string.Empty;
+}
+
 public sealed record AppSettings
 {
     public AppThemePreference Theme { get; init; } = AppThemePreference.System;
@@ -74,4 +89,6 @@ public sealed record AppSettings
     public LlmProviderSettings Llm { get; init; } = new();
 
     public SpeechSettings Speech { get; init; } = new();
+
+    public TeamSettings Team { get; init; } = new();
 }

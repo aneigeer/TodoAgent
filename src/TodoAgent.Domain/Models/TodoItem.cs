@@ -21,7 +21,11 @@ public sealed class TodoItem
         List<SubTaskItem> subTasks,
         DateTimeOffset createdAt,
         DateTimeOffset updatedAt,
-        DateTimeOffset? completedAt)
+        DateTimeOffset? completedAt,
+        Guid? assigneeId,
+        string? assigneeName,
+        Guid? assignedById,
+        string? assignedByName)
     {
         Id = id;
         Title = title;
@@ -34,6 +38,10 @@ public sealed class TodoItem
         CreatedAt = createdAt;
         UpdatedAt = updatedAt;
         CompletedAt = completedAt;
+        AssigneeId = assigneeId;
+        AssigneeName = assigneeName;
+        AssignedById = assignedById;
+        AssignedByName = assignedByName;
     }
 
     public Guid Id { get; }
@@ -58,6 +66,16 @@ public sealed class TodoItem
 
     public DateTimeOffset? CompletedAt { get; private set; }
 
+    public Guid? AssigneeId { get; private set; }
+
+    public string? AssigneeName { get; private set; }
+
+    public Guid? AssignedById { get; private set; }
+
+    public string? AssignedByName { get; private set; }
+
+    public bool IsDelegated => AssignedById is not null;
+
     public bool IsActive => Status is TodoStatus.Pending or TodoStatus.InProgress;
 
     public static TodoItem Create(
@@ -67,7 +85,11 @@ public sealed class TodoItem
         TodoPriority priority = TodoPriority.Medium,
         DateOnly? dueDate = null,
         IEnumerable<string>? tags = null,
-        IEnumerable<string>? subTaskTitles = null)
+        IEnumerable<string>? subTaskTitles = null,
+        Guid? assigneeId = null,
+        string? assigneeName = null,
+        Guid? assignedById = null,
+        string? assignedByName = null)
     {
         var utcNow = now.ToUniversalTime();
         var normalizedTitle = DomainRules.NormalizeAndValidateTitle(title);
@@ -103,7 +125,11 @@ public sealed class TodoItem
             subTasks,
             utcNow,
             utcNow,
-            completedAt: null);
+            completedAt: null,
+            assigneeId: assigneeId == Guid.Empty ? null : assigneeId,
+            assigneeName: string.IsNullOrWhiteSpace(assigneeName) ? null : assigneeName.Trim(),
+            assignedById: assignedById == Guid.Empty ? null : assignedById,
+            assignedByName: string.IsNullOrWhiteSpace(assignedByName) ? null : assignedByName.Trim());
     }
 
     public static TodoItem Rehydrate(
@@ -117,7 +143,11 @@ public sealed class TodoItem
         IEnumerable<SubTaskItem>? subTasks,
         DateTimeOffset createdAt,
         DateTimeOffset updatedAt,
-        DateTimeOffset? completedAt)
+        DateTimeOffset? completedAt,
+        Guid? assigneeId = null,
+        string? assigneeName = null,
+        Guid? assignedById = null,
+        string? assignedByName = null)
     {
         if (id == Guid.Empty)
         {
@@ -150,7 +180,11 @@ public sealed class TodoItem
             clonedSubTasks,
             createdAt.ToUniversalTime(),
             updatedAt.ToUniversalTime(),
-            completedAt?.ToUniversalTime());
+            completedAt?.ToUniversalTime(),
+            assigneeId: assigneeId == Guid.Empty ? null : assigneeId,
+            assigneeName: string.IsNullOrWhiteSpace(assigneeName) ? null : assigneeName.Trim(),
+            assignedById: assignedById == Guid.Empty ? null : assignedById,
+            assignedByName: string.IsNullOrWhiteSpace(assignedByName) ? null : assignedByName.Trim());
     }
 
     public static bool CanTransition(TodoStatus from, TodoStatus to)
@@ -285,6 +319,37 @@ public sealed class TodoItem
         }
     }
 
+    public void AssignTo(
+        Guid? assigneeId,
+        string? assigneeName,
+        Guid? assignedById,
+        string? assignedByName,
+        DateTimeOffset now)
+    {
+        var nextAssigneeId = assigneeId == Guid.Empty ? null : assigneeId;
+        var nextAssigneeName = nextAssigneeId is null || string.IsNullOrWhiteSpace(assigneeName)
+            ? null
+            : assigneeName.Trim();
+        var nextAssignedById = nextAssigneeId is null || assignedById == Guid.Empty ? null : assignedById;
+        var nextAssignedByName = nextAssignedById is null || string.IsNullOrWhiteSpace(assignedByName)
+            ? null
+            : assignedByName.Trim();
+
+        if (AssigneeId == nextAssigneeId
+            && string.Equals(AssigneeName, nextAssigneeName, StringComparison.Ordinal)
+            && AssignedById == nextAssignedById
+            && string.Equals(AssignedByName, nextAssignedByName, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        AssigneeId = nextAssigneeId;
+        AssigneeName = nextAssigneeName;
+        AssignedById = nextAssignedById;
+        AssignedByName = nextAssignedByName;
+        UpdatedAt = now.ToUniversalTime();
+    }
+
     public SubTaskItem AddSubTask(string title, DateTimeOffset now)
     {
         if (_subTasks.Count >= DomainRules.MaxSubTaskCount)
@@ -386,5 +451,9 @@ public sealed class TodoItem
         _subTasks.Select(s => s.Clone()).ToList(),
         CreatedAt,
         UpdatedAt,
-        CompletedAt);
+        CompletedAt,
+        AssigneeId,
+        AssigneeName,
+        AssignedById,
+        AssignedByName);
 }

@@ -1,6 +1,7 @@
 using TodoAgent.Domain.Abstractions;
 using TodoAgent.Domain.Agent;
 using TodoAgent.Domain.Models;
+using TodoAgent.Domain.Team;
 using TodoAgent.Domain.Undo;
 
 namespace TodoAgent.Tests.Domain;
@@ -82,15 +83,33 @@ public sealed class UndoServiceTests
         public Task<IReadOnlyList<TodoItem>> ListOverdueAsync(DateOnly today, int limit = 50, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<TodoItem>>([]);
 
-        public Task<WorkloadSummary> GetWorkloadSummaryAsync(DateOnly today, CancellationToken cancellationToken = default) =>
+        public Task<WorkloadSummary> GetWorkloadSummaryAsync(DateOnly today, Guid? assigneeId = null, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
+
+        public Task<IReadOnlyList<TeamMember>> ListTeamMembersAsync(bool activeOnly = true, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<TeamMember>>([]);
+
+        public Task<TeamMember?> GetTeamMemberByIdAsync(Guid id, CancellationToken cancellationToken = default) =>
+            Task.FromResult<TeamMember?>(null);
+
+        public Task<IReadOnlyList<TeamMemberWorkload>> GetTeamWorkloadAsync(DateOnly today, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<TeamMemberWorkload>>([]);
 
         public Task AddAsync(TodoItem item, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public Task UpdateAsync(TodoItem item, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
+        public Task UpsertSnapshotAsync(TodoItem item, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
         public Task<TodoItem?> DeleteAsync(Guid id, CancellationToken cancellationToken = default) =>
             Task.FromResult<TodoItem?>(null);
+
+        public Task<IReadOnlyList<TodoItem>> ListAllTasksAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<TodoItem>>([]);
+
+        public Task UpsertTeamMemberAsync(TeamMember member, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task DeleteTeamMemberAsync(Guid id, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public Task<ApplyPlanResult> ApplyPlanAsync(
             AgentActionPlan plan,

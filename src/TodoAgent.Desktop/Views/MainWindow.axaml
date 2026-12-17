@@ -134,6 +134,47 @@
                     <TextBlock Grid.Column="2" Text="{Binding ArchivedCount}" Classes="muted" />
                   </Grid>
                 </Button>
+                <Border Classes="rule" Margin="6,14,6,10" />
+                <StackPanel Spacing="6" Margin="2,0">
+                  <Button Classes="nav-item" Classes.active="{Binding IsEnterpriseModeEnabled}"
+                          Command="{Binding ToggleEnterpriseModeCommand}"
+                          ToolTip.Tip="切换安静个人模式 / 企业团队派发与局域网实时协作模式">
+                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="8">
+                      <Path Classes="glyph small" Data="M16 11 A3 3 0 1 0 15.99 11 Z M8 11 A3 3 0 1 0 7.99 11 Z M3 19 C3 16 5.5 14.5 8 14.5 C10.5 14.5 13 16 13 19 M13.5 15 C15 14.3 17 14.5 18.5 15.5 C20 16.5 21 17.5 21 19" />
+                      <TextBlock Grid.Column="1" Text="{Binding EnterpriseModeToggleText}" FontSize="12" VerticalAlignment="Center" />
+                    </Grid>
+                  </Button>
+
+                  <StackPanel IsVisible="{Binding IsEnterpriseModeEnabled}" Spacing="6" Margin="2,2,2,0">
+                    <TextBlock Classes="muted" Text="当前视角" FontSize="11" Margin="4,0,0,0" />
+                    <ComboBox ItemsSource="{Binding PersonaOptions}"
+                              SelectedItem="{Binding SelectedPersonaOption}"
+                              HorizontalAlignment="Stretch"
+                              FontSize="12"
+                              AutomationProperties.Name="切换团队视角" />
+
+                    <StackPanel IsVisible="{Binding IsEnterpriseLeader}" Spacing="4">
+                      <TextBlock Classes="muted" Text="按成员筛选" FontSize="11" Margin="4,2,0,0" />
+                      <ComboBox ItemsSource="{Binding MemberFilterOptions}"
+                                SelectedItem="{Binding SelectedMemberFilter}"
+                                HorizontalAlignment="Stretch"
+                                FontSize="12"
+                                AutomationProperties.Name="按成员筛选任务" />
+                    </StackPanel>
+
+                    <Button Classes="chip-btn"
+                            HorizontalAlignment="Stretch"
+                            HorizontalContentAlignment="Center"
+                            Click="OnOpenTeamSyncClick"
+                            ToolTip.Tip="管理成员技能，或启动局域网主机 / 双开下属窗口实时下发">
+                      <StackPanel Orientation="Horizontal" Spacing="6">
+                        <Ellipse Width="7" Height="7" Fill="{DynamicResource SuccessBrush}" IsVisible="{Binding IsSyncActive}" />
+                        <TextBlock Text="{Binding SyncStatusBadge}" FontSize="12" />
+                      </StackPanel>
+                    </Button>
+                  </StackPanel>
+                </StackPanel>
+
                 <StackPanel IsVisible="{Binding HasVisibleTags}" Margin="9,20,0,0">
                   <Border Classes="rule" Margin="0,0,9,18" />
                   <TextBlock Classes="muted" Text="标签" FontSize="12" Margin="3,0,0,12" />
@@ -220,14 +261,18 @@
                       <TextBlock Grid.Row="1" Text="{Binding NotesPreview}" Classes="muted" Margin="0,3,0,0"
                                  IsVisible="{Binding NotesPreview, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
                                  TextTrimming="CharacterEllipsis" TextWrapping="Wrap" LineHeight="19" MaxLines="2" />
-                      <Grid Grid.Row="2" ColumnDefinitions="Auto,Auto,*" Margin="0,6,0,12">
+                      <Grid Grid.Row="2" ColumnDefinitions="Auto,Auto,Auto,*" Margin="0,6,0,12">
                         <TextBlock Classes="muted" Classes.overdue="{Binding IsOverdue}" FontSize="12" Margin="0,0,10,0"
                                    IsVisible="{Binding HasDueDate}" Text="{Binding DueDateDisplay}" />
                         <StackPanel Grid.Column="1" Orientation="Horizontal" IsVisible="{Binding HasSubTasks}" Margin="-3,-3,10,-3">
                           <Path Classes="glyph small" Data="M3 6 L4.5 7.5 L7 4.5 M11 6 H21 M3 12 L4.5 13.5 L7 10.5 M11 12 H21 M3 18 L4.5 19.5 L7 16.5 M11 18 H21" />
                           <TextBlock Classes="muted" FontSize="12" Text="{Binding SubTaskProgressDisplay}" />
                         </StackPanel>
-                        <TextBlock Grid.Column="2" Text="{Binding TagsSummary}" FontSize="12" VerticalAlignment="Center"
+                        <TextBlock Grid.Column="2" Text="{Binding AssigneeBadgeDisplay}" FontSize="12" FontWeight="SemiBold"
+                                   Foreground="{DynamicResource SuccessBrush}" IsVisible="{Binding HasAssignee}"
+                                   Margin="0,0,10,0" VerticalAlignment="Center"
+                                   ToolTip.Tip="{Binding DelegatedFromDisplay}" />
+                        <TextBlock Grid.Column="3" Text="{Binding TagsSummary}" FontSize="12" VerticalAlignment="Center"
                                    Foreground="{DynamicResource AccentBrush}" TextTrimming="CharacterEllipsis" />
                       </Grid>
                     </Grid>
@@ -386,7 +431,7 @@
                 </Button>
                 <TextBlock Margin="32,4,0,0" Text="{Binding SelectedTask.TagsSummary}" TextWrapping="Wrap"
                            IsVisible="{Binding !IsPropertiesOpen}" Foreground="{DynamicResource AccentBrush}" FontSize="13" />
-                <Grid IsVisible="{Binding IsPropertiesOpen}" Margin="0,10,0,0" ColumnDefinitions="Auto,112,Auto,*" RowDefinitions="Auto,Auto,Auto" RowSpacing="15" ColumnSpacing="10">
+                <Grid IsVisible="{Binding IsPropertiesOpen}" Margin="0,10,0,0" ColumnDefinitions="Auto,112,Auto,*" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="15" ColumnSpacing="10">
                   <StackPanel Orientation="Horizontal" Spacing="7">
                     <Path Classes="glyph small" Data="M12 3 A9 9 0 1 1 11.99 3Z M12 9 A3 3 0 1 1 11.99 9Z" />
                     <TextBlock Classes="muted" Text="状态" />
@@ -432,6 +477,21 @@
                   <TextBox Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" Text="{Binding EditTagsText}"
                            Classes="paper" Watermark="用逗号或空格分隔" Foreground="{DynamicResource AccentBrush}"
                            AutomationProperties.Name="标签" ToolTip.Tip="用逗号或空格分隔标签" />
+
+                  <StackPanel Grid.Row="3" Orientation="Horizontal" Spacing="7" IsVisible="{Binding IsEnterpriseModeEnabled}">
+                    <Path Classes="glyph small" Data="M12 12 A4 4 0 1 0 11.99 12 Z M4 20 C4 16.5 7.5 14.5 12 14.5 C16.5 14.5 20 16.5 20 20" />
+                    <TextBlock Classes="muted" Text="指派人" />
+                  </StackPanel>
+                  <StackPanel Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="3" Orientation="Horizontal" Spacing="10"
+                              IsVisible="{Binding IsEnterpriseModeEnabled}">
+                    <ComboBox ItemsSource="{Binding AssigneePickerOptions}"
+                              SelectedItem="{Binding EditSelectedAssignee}"
+                              IsEnabled="{Binding IsEnterpriseLeader}"
+                              Width="150"
+                              AutomationProperties.Name="指派成员" />
+                    <TextBlock Text="{Binding SelectedTask.DelegatedFromDisplay}" Classes="muted" FontSize="12"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
                 </Grid>
               </StackPanel>
             </ScrollViewer>
@@ -461,6 +521,30 @@
           <ScrollViewer x:Name="AgentScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto">
             <StackPanel Margin="16,8,16,22" Spacing="12">
               <StackPanel IsVisible="{Binding !HasPendingPlan}" Spacing="12">
+                <!-- Enterprise Leader AI Task Split & Workload-Balanced Delegation -->
+                <StackPanel IsVisible="{Binding IsEnterpriseLeader}" Spacing="8" Margin="0,4,0,0">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Classes="heading" Text="👑 团队任务拆分与下发" />
+                    <Button Grid.Column="1" Classes="chip-btn" Padding="7,3" FontSize="11"
+                            Content="成员/联机" Click="OnOpenTeamSyncClick" />
+                  </Grid>
+                  <TextBlock Classes="muted" FontSize="12" TextWrapping="Wrap"
+                             Text="AI 自动读取成员技能与当前负载，拆分并推荐指派；确认前可在 Diff 卡片里微调指派人，并实时推送到在线下属端。" />
+                  <Button Classes="chip-btn" Background="{DynamicResource CardBgBrush}" HorizontalAlignment="Stretch"
+                          HorizontalContentAlignment="Left" Padding="10,8"
+                          Content="⚡ 示例：拆分本周版本目标并按负载下发全员"
+                          IsEnabled="{Binding !IsMeetingBusy}"
+                          Command="{Binding RunSampleTeamDelegationCommand}" />
+                  <TextBox Text="{Binding DelegationGoalPrompt}" Background="{DynamicResource CardBgBrush}"
+                           AcceptsReturn="True" VerticalContentAlignment="Top" TextWrapping="Wrap"
+                           Height="76" Watermark="输入项目目标，或每行写一件待下发事项…" />
+                  <Button Classes="primary-btn" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
+                          Content="AI 拆分并推荐指派"
+                          IsEnabled="{Binding !IsMeetingBusy}"
+                          Command="{Binding RunTeamDelegationCommand}" />
+                  <Border Classes="rule" Margin="0,6,0,2" />
+                </StackPanel>
+
                 <!-- Meeting Audio Recording -> ASR -> Guarded Action Extraction -->
                 <StackPanel Spacing="8" Margin="0,4,0,0">
                   <Grid ColumnDefinitions="*,Auto">
@@ -624,6 +708,15 @@
                                          Foreground="{DynamicResource TextSecondaryBrush}"
                                          TextWrapping="Wrap"
                                          Margin="0,2,0,0" />
+
+                              <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,4,0,0"
+                                          IsVisible="{Binding CanPickAssignee}">
+                                <TextBlock Text="指派给：" Classes="muted" FontSize="12" VerticalAlignment="Center" />
+                                <ComboBox ItemsSource="{Binding AvailableAssignees}"
+                                          SelectedItem="{Binding SelectedAssignee}"
+                                          MinWidth="128"
+                                          FontSize="12" />
+                              </StackPanel>
                             </StackPanel>
                           </Grid>
                         </Border>

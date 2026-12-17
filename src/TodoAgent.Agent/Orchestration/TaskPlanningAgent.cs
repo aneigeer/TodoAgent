@@ -3,7 +3,9 @@ using System.Globalization;
 using TodoAgent.Agent.Llm;
 using TodoAgent.Agent.Tools;
 using TodoAgent.Agent.Validation;
+using TodoAgent.Domain.Abstractions;
 using TodoAgent.Domain.Models;
+using TodoAgent.Domain.Team;
 using TodoAgent.Domain.Validation;
 
 namespace TodoAgent.Agent.Orchestration;
@@ -22,6 +24,7 @@ public sealed class TaskPlanningAgent
     private readonly ILlmClient _llmClient;
     private readonly TodoReadTools _readTools;
     private readonly ActionPlanValidator _validator;
+    private readonly ITodoReadRepository? _readRepository;
     private readonly TimeProvider _timeProvider;
     private readonly TaskPlanningAgentOptions _options;
 
@@ -30,7 +33,8 @@ public sealed class TaskPlanningAgent
         TodoReadTools readTools,
         ActionPlanValidator validator,
         TimeProvider? timeProvider = null,
-        TaskPlanningAgentOptions? options = null)
+        TaskPlanningAgentOptions? options = null,
+        ITodoReadRepository? readRepository = null)
     {
         ArgumentNullException.ThrowIfNull(llmClient);
         ArgumentNullException.ThrowIfNull(readTools);
@@ -39,6 +43,7 @@ public sealed class TaskPlanningAgent
         _llmClient = llmClient;
         _readTools = readTools;
         _validator = validator;
+        _readRepository = readRepository;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _options = options ?? new TaskPlanningAgentOptions();
     }
@@ -48,8 +53,31 @@ public sealed class TaskPlanningAgent
 
     public Task<AgentRunResult> PlanMeetingTranscriptAsync(
         string transcript,
+        CancellationToken cancellationToken = default,
+        TeamMember? delegatingLeader = null)
+        => MeetingTranscriptPlanner.PlanAsync(
+            _llmClient,
+            _readRepository ?? _readTools.ReadRepository,
+            _validator,
+            _timeProvider,
+            _options,
+            transcript,
+            delegatingLeader,
+            cancellationToken);
+
+    public Task<AgentRunResult> PlanTeamDelegationAsync(
+        string goalPrompt,
+        TeamMember leader,
         CancellationToken cancellationToken = default)
-        => MeetingTranscriptPlanner.PlanAsync(_llmClient, _validator, _timeProvider, _options, transcript, cancellationToken);
+        => TeamDelegationPlanner.PlanAsync(
+            _llmClient,
+            _readTools,
+            _validator,
+            _timeProvider,
+            _options,
+            goalPrompt,
+            leader,
+            cancellationToken);
 
     public async Task<AgentRunResult> PlanAsync(
         string userPrompt,

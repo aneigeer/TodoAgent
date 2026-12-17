@@ -3,6 +3,7 @@ using System.Text.Json;
 using TodoAgent.Domain.Abstractions;
 using TodoAgent.Domain.Agent;
 using TodoAgent.Domain.Models;
+using TodoAgent.Domain.Team;
 using TodoAgent.Domain.Validation;
 
 namespace TodoAgent.Agent.Validation;
@@ -45,7 +46,8 @@ public sealed class ActionPlanValidator
 
     public async Task<ActionPlanValidationResult> ValidateAsync(
         string? rawContent,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        TeamMember? delegatingLeader = null)
     {
         if (string.IsNullOrWhiteSpace(rawContent))
         {
@@ -133,15 +135,66 @@ public sealed class ActionPlanValidator
                     $"Plan proposes {archiveCount} Archive actions, exceeding the bulk safety limit of {_options.MaxArchiveActionsPerPlan}.");
             }
 
-            // Second pass: verify every referenced Task ID exists in SQLite & validate domain transitions.
+            // Second pass: verify every referenced Task ID and Assignee exists in SQLite & validate domain transitions.
             var existingMap = referencedIds.Count == 0
                 ? new Dictionary<Guid, TodoItem>()
                 : (await _readRepository.GetByIdsAsync(referencedIds, cancellationToken).ConfigureAwait(false))
                     .ToDictionary(item => item.Id);
 
-            var validatedActions = new List<ProposedAction>(parsedCandidates.Count);
-            foreach (var (actionIdx, candidate) in parsedCandidates)
+            var needsTeamLookup = parsedCandidates.Any(c =>
+                c.Action.AssigneeId is not null || !string.IsNullOrWhiteSpace(c.Action.AssigneeNameSnapshot));
+            var membersById = new Dictionary<Guid, TeamMember>();
+            var membersByName = new Dictionary<string, TeamMember>(StringComparer.OrdinalIgnoreCase);
+            if (needsTeamLookup)
             {
+                var teamMembers = await _readRepository
+                    .ListTeamMembersAsync(activeOnly: true, cancellationToken)
+                    .ConfigureAwait(false);
+                foreach (var m in teamMembers)
+                {
+                    membersById[m.Id] = m;
+                    membersByName[m.Name] = m;
+                }
+            }
+
+            var validatedActions = new List<ProposedAction>(parsedCandidates.Count);
+            foreach (var (actionIdx, rawCandidate) in parsedCandidates)
+            {
+                var candidate = rawCandidate;
+
+                if (candidate.AssigneeId is { } requestedAssigneeId)
+                {
+                    if (!membersById.TryGetValue(requestedAssigneeId, out var matchedMember))
+                    {
+                        errors.Add($"actions[{actionIdx}]: AssigneeId '{requestedAssigneeId}' does not exist in team_members (possible hallucination).");
+                        continue;
+                    }
+
+                    candidate = candidate with
+                    {
+                        AssigneeId = matchedMember.Id,
+                        AssigneeNameSnapshot = matchedMember.Name,
+                        AssignedById = delegatingLeader?.Id ?? candidate.AssignedById,
+                        AssignedByNameSnapshot = delegatingLeader?.Name ?? candidate.AssignedByNameSnapshot,
+                    };
+                }
+                else if (!string.IsNullOrWhiteSpace(candidate.AssigneeNameSnapshot))
+                {
+                    if (!membersByName.TryGetValue(candidate.AssigneeNameSnapshot.Trim(), out var matchedByName))
+                    {
+                        errors.Add($"actions[{actionIdx}]: AssigneeName '{candidate.AssigneeNameSnapshot}' does not match any active team member.");
+                        continue;
+                    }
+
+                    candidate = candidate with
+                    {
+                        AssigneeId = matchedByName.Id,
+                        AssigneeNameSnapshot = matchedByName.Name,
+                        AssignedById = delegatingLeader?.Id ?? candidate.AssignedById,
+                        AssignedByNameSnapshot = delegatingLeader?.Name ?? candidate.AssignedByNameSnapshot,
+                    };
+                }
+
                 if (!candidate.RequiresTargetTask)
                 {
                     validatedActions.Add(candidate);
@@ -250,6 +303,23 @@ public sealed class ActionPlanValidator
         var notes = ReadOptionalString(el, "notes");
         var rationale = ReadOptionalString(el, "rationale") ?? string.Empty;
         var clearDueDate = el.TryGetProperty("clearDueDate", out var clearEl) && clearEl.ValueKind == JsonValueKind.True;
+        var clearAssignee = el.TryGetProperty("clearAssignee", out var clearAsgEl) && clearAsgEl.ValueKind == JsonValueKind.True;
+        var assigneeName = ReadOptionalString(el, "assigneeName");
+
+        Guid? assigneeId = null;
+        if (el.TryGetProperty("assigneeId", out var asgIdEl) && asgIdEl.ValueKind != JsonValueKind.Null)
+        {
+            if (asgIdEl.ValueKind != JsonValueKind.String
+                || !Guid.TryParse(asgIdEl.GetString(), out var parsedAsgId)
+                || parsedAsgId == Guid.Empty)
+            {
+                errors.Add($"actions[{index}]: 'assigneeId' must be a valid non-empty GUID.");
+            }
+            else
+            {
+                assigneeId = parsedAsgId;
+            }
+        }
 
         TodoPriority? priority = null;
         if (el.TryGetProperty("priority", out var prioEl) && prioEl.ValueKind != JsonValueKind.Null)
@@ -402,6 +472,9 @@ public sealed class ActionPlanValidator
             ClearDueDate = clearDueDate,
             Tags = tags,
             SubTaskTitles = subTaskTitles,
+            AssigneeId = assigneeId,
+            AssigneeNameSnapshot = assigneeName,
+            ClearAssignee = clearAssignee,
             Rationale = rationale,
         };
 

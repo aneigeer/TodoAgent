@@ -19,6 +19,7 @@ public sealed class AppSettingsStore
     private readonly string _settingsPath;
     private readonly Func<string, string?> _environmentReader;
     private readonly ILogger? _logger;
+    private readonly SemaphoreSlim _saveGate = new(1, 1);
 
     public AppSettingsStore(
         string settingsPath,
@@ -59,17 +60,25 @@ public sealed class AppSettingsStore
     {
         ArgumentNullException.ThrowIfNull(settings);
 
-        var sanitized = Sanitize(settings);
-        var directory = Path.GetDirectoryName(_settingsPath);
-        if (!string.IsNullOrWhiteSpace(directory))
+        await _saveGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            Directory.CreateDirectory(directory);
-        }
+            var sanitized = Sanitize(settings);
+            var directory = Path.GetDirectoryName(_settingsPath);
+            if (!string.IsNullOrWhiteSpace(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
 
-        var tempPath = $"{_settingsPath}.{Guid.NewGuid():N}.tmp";
-        var json = JsonSerializer.Serialize(sanitized, JsonOptions);
-        await File.WriteAllTextAsync(tempPath, json, cancellationToken).ConfigureAwait(false);
-        File.Move(tempPath, _settingsPath, overwrite: true);
+            var tempPath = $"{_settingsPath}.{Guid.NewGuid():N}.tmp";
+            var json = JsonSerializer.Serialize(sanitized, JsonOptions);
+            await File.WriteAllTextAsync(tempPath, json, cancellationToken).ConfigureAwait(false);
+            File.Move(tempPath, _settingsPath, overwrite: true);
+        }
+        finally
+        {
+            _saveGate.Release();
+        }
     }
 
     public (string ApiKey, ApiKeySource Source) ResolveApiKey(AppSettings settings)
@@ -101,6 +110,7 @@ public sealed class AppSettingsStore
         var window = settings.Window ?? new WindowSettings();
         var llm = settings.Llm ?? new LlmProviderSettings();
         var speech = settings.Speech ?? new SpeechSettings();
+        var team = settings.Team ?? new TeamSettings();
 
         var clampedWidth = Math.Clamp(window.Width, 920, 3840);
         var clampedHeight = Math.Clamp(window.Height, 600, 2160);
@@ -145,6 +155,13 @@ public sealed class AppSettingsStore
                 ApiTranscriptionModel = string.IsNullOrWhiteSpace(speech.ApiTranscriptionModel)
                     ? "whisper-1"
                     : speech.ApiTranscriptionModel.Trim(),
+            },
+            Team = team with
+            {
+                SyncPort = Math.Clamp(team.SyncPort, 1024, 65535),
+                RemoteHostUrl = string.IsNullOrWhiteSpace(team.RemoteHostUrl)
+                    ? "http://127.0.0.1:19527"
+                    : team.RemoteHostUrl.Trim().TrimEnd('/'),
             },
         };
     }

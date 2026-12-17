@@ -10,10 +10,12 @@ using TodoAgent.Domain.Abstractions;
 using TodoAgent.Domain.Agent;
 using TodoAgent.Domain.Models;
 using TodoAgent.Domain.Speech;
+using TodoAgent.Domain.Team;
 using TodoAgent.Domain.Undo;
 using TodoAgent.Domain.Validation;
 using TodoAgent.Infrastructure.Persistence;
 using TodoAgent.Infrastructure.Settings;
+using TodoAgent.Infrastructure.Sync;
 
 namespace TodoAgent.Desktop.ViewModels;
 
@@ -21,6 +23,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 {
     public const string SamplePromptOverdueTriage = "整理逾期任务并重排今日优先级";
     public const string SamplePromptSplitComplex = "帮我把最复杂的任务拆解为可执行子任务";
+    public const string SamplePromptTeamDelegation = "本周完成 TodoAgent 正式发布：包括 Avalonia 前端深浅色走查、SQLite FTS5 性能压测与 AI Agent 回归测试";
 
     private readonly ITodoRepository _repository;
     private readonly IUndoService _undoService;
@@ -28,6 +31,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private readonly IAgentRunnerFactory _agentRunnerFactory;
     private readonly IMeetingAudioRecorder? _meetingRecorder;
     private readonly ISpeechServiceFactory? _speechServiceFactory;
+    private readonly LanTeamSyncHost? _syncHost;
+    private readonly LanTeamSyncClient? _syncClient;
+    private readonly Action<Action> _uiDispatcher;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger? _logger;
     private readonly TimeSpan _undoToastDuration;
@@ -213,6 +219,41 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private string _speechEngineBadgeText = "Demo 示例转写";
 
+    // Enterprise / Team delegation & LAN sync state
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsEnterpriseLeader))]
+    [NotifyPropertyChangedFor(nameof(IsEnterpriseSubordinate))]
+    [NotifyPropertyChangedFor(nameof(IsCurrentUserLeader))]
+    [NotifyPropertyChangedFor(nameof(EnterpriseModeToggleText))]
+    private bool _isEnterpriseModeEnabled;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsEnterpriseLeader))]
+    [NotifyPropertyChangedFor(nameof(IsEnterpriseSubordinate))]
+    [NotifyPropertyChangedFor(nameof(IsCurrentUserLeader))]
+    [NotifyPropertyChangedFor(nameof(ActivePersonaBadge))]
+    private TeamMember? _activeTeamMember;
+
+    [ObservableProperty]
+    private AssigneeOptionViewModel? _selectedPersonaOption;
+
+    [ObservableProperty]
+    private AssigneeOptionViewModel? _selectedMemberFilter;
+
+    [ObservableProperty]
+    private AssigneeOptionViewModel? _editSelectedAssignee;
+
+    [ObservableProperty]
+    private string _delegationGoalPrompt = string.Empty;
+
+    [ObservableProperty]
+    private string _syncStatusBadge = "单机模式";
+
+    [ObservableProperty]
+    private bool _isSyncActive;
+
+    private bool _suppressTeamSelectionEvents;
+
     public MainWindowViewModel(
         ITodoRepository repository,
         IUndoService undoService,
@@ -222,7 +263,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         ILogger? logger = null,
         TimeSpan? undoToastDuration = null,
         IMeetingAudioRecorder? meetingRecorder = null,
-        ISpeechServiceFactory? speechServiceFactory = null)
+        ISpeechServiceFactory? speechServiceFactory = null,
+        LanTeamSyncHost? syncHost = null,
+        LanTeamSyncClient? syncClient = null,
+        Action<Action>? uiDispatcher = null)
     {
         ArgumentNullException.ThrowIfNull(repository);
         ArgumentNullException.ThrowIfNull(undoService);
@@ -235,11 +279,24 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         _agentRunnerFactory = agentRunnerFactory;
         _meetingRecorder = meetingRecorder;
         _speechServiceFactory = speechServiceFactory;
+        _syncHost = syncHost;
+        _syncClient = syncClient;
+        _uiDispatcher = uiDispatcher ?? (action => action());
         _timeProvider = timeProvider ?? TimeProvider.System;
         _logger = logger;
         _undoToastDuration = undoToastDuration ?? TimeSpan.FromSeconds(5);
 
         _undoService.StateChanged += OnUndoStateChanged;
+        if (_syncHost is not null)
+        {
+            _syncHost.RemoteTaskUpdated += OnRemoteTaskUpdated;
+        }
+
+        if (_syncClient is not null)
+        {
+            _syncClient.SnapshotApplied += OnRemoteSnapshotApplied;
+        }
+
         CanUndo = _undoService.CanUndo;
     }
 
@@ -252,6 +309,28 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     public ObservableCollection<ProposedActionItemViewModel> ProposedActions { get; } = [];
 
     public ObservableCollection<TraceStepViewModel> TraceSteps { get; } = [];
+
+    public ObservableCollection<TeamMember> TeamMembers { get; } = [];
+
+    public ObservableCollection<AssigneeOptionViewModel> PersonaOptions { get; } = [];
+
+    public ObservableCollection<AssigneeOptionViewModel> MemberFilterOptions { get; } = [];
+
+    public ObservableCollection<AssigneeOptionViewModel> AssigneePickerOptions { get; } = [];
+
+    public bool IsCurrentUserLeader => !IsEnterpriseModeEnabled || ActiveTeamMember?.IsLeader != false;
+
+    public bool IsEnterpriseLeader => IsEnterpriseModeEnabled && ActiveTeamMember?.IsLeader == true;
+
+    public bool IsEnterpriseSubordinate => IsEnterpriseModeEnabled && ActiveTeamMember is { IsLeader: false };
+
+    public string EnterpriseModeToggleText => IsEnterpriseModeEnabled ? "企业协作：已开启" : "开启企业协作";
+
+    public string ActivePersonaBadge => ActiveTeamMember is null
+        ? "个人模式"
+        : ActiveTeamMember.IsLeader
+            ? $"👑 {ActiveTeamMember.Name} · 领导"
+            : $"👤 {ActiveTeamMember.Name} · 下属";
 
     public AppSettings CurrentSettings => _currentSettings;
 
@@ -426,6 +505,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             }
         }
 
+        if (IsEnterpriseModeEnabled)
+        {
+            await SampleDataSeeder.SeedDefaultTeamIfEmptyAsync(_repository, _timeProvider.GetUtcNow(), cancellationToken)
+                .ConfigureAwait(true);
+            await RefreshTeamRosterAsync(_currentSettings.Team.ActiveMemberId, cancellationToken).ConfigureAwait(true);
+        }
+
+        UpdateSyncStatusIndicators();
         await RefreshTasksAsync(preserveSelectionId: null, cancellationToken).ConfigureAwait(true);
     }
 
@@ -437,12 +524,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         var version = ++_refreshVersion;
         var today = DomainRules.GetLocalToday(_timeProvider);
         var search = SearchText?.Trim() ?? string.Empty;
+        var effectiveAssigneeId = GetEffectiveAssigneeFilterId();
         var query = search.StartsWith('#') && search.Length > 1
-            ? new TodoQuery(view: SelectedView, tag: search)
-            : new TodoQuery(view: SelectedView, searchText: search);
+            ? new TodoQuery(view: SelectedView, tag: search, assigneeId: effectiveAssigneeId)
+            : new TodoQuery(view: SelectedView, searchText: search, assigneeId: effectiveAssigneeId);
 
         var items = await _repository.QueryAsync(query, today, cancellationToken).ConfigureAwait(true);
-        var summary = await _repository.GetWorkloadSummaryAsync(today, cancellationToken).ConfigureAwait(true);
+        var summary = await _repository
+            .GetWorkloadSummaryAsync(today, effectiveAssigneeId, cancellationToken)
+            .ConfigureAwait(true);
         if (version != _refreshVersion)
         {
             return;
@@ -513,13 +603,25 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 : TodoPriority.Medium;
 
             DateOnly? defaultDueDate = SelectedView == TodoViewFilter.Today ? today : null;
+            Guid? defaultAssigneeId = IsEnterpriseSubordinate
+                ? ActiveTeamMember?.Id
+                : SelectedMemberFilter?.MemberId;
+            string? defaultAssigneeName = IsEnterpriseSubordinate
+                ? ActiveTeamMember?.Name
+                : TeamMembers.FirstOrDefault(m => m.Id == defaultAssigneeId)?.Name;
+
             var item = TodoItem.Create(
                 title: QuickAddTitle,
                 now: _timeProvider.GetUtcNow(),
                 priority: priority,
-                dueDate: defaultDueDate);
+                dueDate: defaultDueDate,
+                assigneeId: defaultAssigneeId,
+                assigneeName: defaultAssigneeName,
+                assignedById: IsEnterpriseLeader && defaultAssigneeId is not null ? ActiveTeamMember?.Id : null,
+                assignedByName: IsEnterpriseLeader && defaultAssigneeId is not null ? ActiveTeamMember?.Name : null);
 
             await _repository.AddAsync(item).ConfigureAwait(true);
+            await NotifySyncAfterLocalMutationAsync(item).ConfigureAwait(true);
             QuickAddTitle = string.Empty;
             SetSearchTextWithoutAutoRefresh(string.Empty);
             IsAgentSelected = false;
@@ -565,6 +667,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         }
 
         await _repository.UpdateAsync(item).ConfigureAwait(true);
+        await NotifySyncAfterLocalMutationAsync(item).ConfigureAwait(true);
         await RefreshTasksAsync(preserveSelectionId: item.Id).ConfigureAwait(true);
     }
 
@@ -625,7 +728,22 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 item.TransitionTo(targetStatus, now);
             }
 
+            if (IsEnterpriseLeader && EditSelectedAssignee is not null)
+            {
+                var chosenId = EditSelectedAssignee.MemberId;
+                var chosenName = chosenId is null
+                    ? null
+                    : TeamMembers.FirstOrDefault(m => m.Id == chosenId)?.Name ?? EditSelectedAssignee.DisplayName;
+                item.AssignTo(
+                    chosenId,
+                    chosenName,
+                    chosenId is null ? null : ActiveTeamMember?.Id,
+                    chosenId is null ? null : ActiveTeamMember?.Name,
+                    now);
+            }
+
             await _repository.UpdateAsync(item).ConfigureAwait(true);
+            await NotifySyncAfterLocalMutationAsync(item).ConfigureAwait(true);
             await RefreshTasksAsync(preserveSelectionId: item.Id).ConfigureAwait(true);
             StatusMessage = $"已保存「{item.Title}」";
         }
@@ -701,6 +819,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private async Task SaveChecklistAsync(TodoItem item, string? addedTitle = null)
     {
         await _repository.UpdateAsync(item).ConfigureAwait(true);
+        await NotifySyncAfterLocalMutationAsync(item).ConfigureAwait(true);
         if (SelectedTask?.Id == item.Id && addedTitle == NewSubTaskTitle)
         {
             NewSubTaskTitle = string.Empty;
@@ -718,12 +837,19 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             return;
         }
 
+        if (IsEnterpriseSubordinate && target.IsDelegated)
+        {
+            StatusMessage = $"「{target.Title}」由领导 {target.AssignedByName} 下发，下属不可直接删除";
+            return;
+        }
+
         var deleted = await _repository.DeleteAsync(target.Id).ConfigureAwait(true);
         if (deleted is null)
         {
             return;
         }
 
+        _syncHost?.NotifyLocalDataChanged();
         var undoBatch = UndoBatch.ForDeletedTask(deleted, _timeProvider.GetUtcNow());
         _undoService.Push(undoBatch);
         await RefreshTasksAsync().ConfigureAwait(true);
@@ -741,6 +867,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             return;
         }
 
+        _syncHost?.NotifyLocalDataChanged();
         DismissUndoToast();
         await RefreshTasksAsync().ConfigureAwait(true);
         StatusMessage = "已撤回上次操作";
@@ -922,8 +1049,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         try
         {
             var agent = _agentRunnerFactory.Create(_currentSettings);
+            var delegatingLeader = IsEnterpriseLeader ? ActiveTeamMember : null;
             var result = await agent
-                .PlanMeetingTranscriptAsync(MeetingTranscript, _agentCts.Token)
+                .PlanMeetingTranscriptAsync(MeetingTranscript, _agentCts.Token, delegatingLeader: delegatingLeader)
                 .ConfigureAwait(true);
 
             PopulateTrace(result.Trace);
@@ -941,9 +1069,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             _pendingPlan = result.Plan;
             CurrentPlanSummary = result.Plan.Summary;
             ProposedActions.Clear();
+            var assignees = IsEnterpriseLeader ? AssigneePickerOptions.ToList() : null;
             foreach (var action in result.Plan.Actions)
             {
-                ProposedActions.Add(new ProposedActionItemViewModel(action, RecalculateProposalSelection));
+                ProposedActions.Add(new ProposedActionItemViewModel(action, RecalculateProposalSelection, false, assignees));
             }
 
             HasPendingPlan = true;
@@ -1186,6 +1315,357 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
+    private async Task ToggleEnterpriseModeAsync()
+    {
+        var nextEnabled = !IsEnterpriseModeEnabled;
+        if (nextEnabled)
+        {
+            await SampleDataSeeder.SeedDefaultTeamIfEmptyAsync(_repository, _timeProvider.GetUtcNow()).ConfigureAwait(true);
+        }
+
+        IsEnterpriseModeEnabled = nextEnabled;
+        if (nextEnabled)
+        {
+            await RefreshTeamRosterAsync(_currentSettings.Team.ActiveMemberId).ConfigureAwait(true);
+        }
+        else
+        {
+            SelectedMemberFilter = null;
+            ActiveTeamMember = null;
+        }
+
+        await ApplySettingsAsync(_currentSettings with
+        {
+            Team = _currentSettings.Team with
+            {
+                IsEnterpriseModeEnabled = nextEnabled,
+                ActiveMemberId = ActiveTeamMember?.Id,
+            },
+        }).ConfigureAwait(true);
+
+        await RefreshTasksAsync().ConfigureAwait(true);
+        StatusMessage = nextEnabled
+            ? $"已开启企业协作模式（当前视角：{ActivePersonaBadge}）"
+            : "已切换回安静个人模式";
+    }
+
+    [RelayCommand]
+    private Task RunSampleTeamDelegationAsync()
+    {
+        IsAgentSelected = true;
+        DelegationGoalPrompt = SamplePromptTeamDelegation;
+        return RunTeamDelegationAsync();
+    }
+
+    [RelayCommand]
+    private async Task RunTeamDelegationAsync()
+    {
+        if (IsAgentRunning || IsTranscribing)
+        {
+            return;
+        }
+
+        IsAgentSelected = true;
+        if (!IsEnterpriseLeader || ActiveTeamMember is null)
+        {
+            AgentErrorMessage = "请先开启「企业协作」并切换到「领导」身份后再进行团队任务拆分下发。";
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(DelegationGoalPrompt))
+        {
+            AgentErrorMessage = "请输入团队目标或点击上方「一键示例」体验技能+负载均衡拆分下发。";
+            return;
+        }
+
+        _agentCts?.Cancel();
+        _agentCts?.Dispose();
+        _agentCts = new CancellationTokenSource();
+
+        IsAgentRunning = true;
+        AgentErrorMessage = null;
+        ClearPendingProposal();
+        StatusMessage = "AI 正在读取全员技能与当前任务负载，生成拆分与派发提案…";
+
+        try
+        {
+            var agent = _agentRunnerFactory.Create(_currentSettings);
+            var result = await agent
+                .PlanTeamDelegationAsync(DelegationGoalPrompt, ActiveTeamMember, _agentCts.Token)
+                .ConfigureAwait(true);
+
+            PopulateTrace(result.Trace);
+
+            if (!result.Succeeded || result.Plan is null)
+            {
+                AgentErrorMessage = result.ErrorMessage ?? "团队任务拆分失败。";
+                StatusMessage = "本次未下发任何任务";
+                return;
+            }
+
+            _checklistTarget = null;
+            _checklistSource = null;
+            IsChecklistPlan = false;
+            _pendingPlan = result.Plan;
+            CurrentPlanSummary = result.Plan.Summary;
+            ProposedActions.Clear();
+            var assignees = AssigneePickerOptions.ToList();
+            foreach (var action in result.Plan.Actions)
+            {
+                ProposedActions.Add(new ProposedActionItemViewModel(action, RecalculateProposalSelection, false, assignees));
+            }
+
+            HasPendingPlan = true;
+            RecalculateProposalSelection();
+            StatusMessage = $"已生成 {result.Plan.Actions.Count} 条待下发任务，可在卡片内微调指派人后确认下发";
+        }
+        catch (Exception ex)
+        {
+            _logger?.Error(ex, "Unexpected error during team delegation");
+            AgentErrorMessage = $"团队拆分异常：{ex.Message}";
+            StatusMessage = "团队拆分执行出错";
+        }
+        finally
+        {
+            IsAgentRunning = false;
+            OnPropertyChanged(nameof(CanApplyProposal));
+            OnPropertyChanged(nameof(IsMeetingBusy));
+        }
+    }
+
+    public async Task RefreshTeamRosterAsync(Guid? preferredActiveMemberId = null, CancellationToken cancellationToken = default)
+    {
+        var members = await _repository.ListTeamMembersAsync(activeOnly: true, cancellationToken).ConfigureAwait(true);
+
+        _suppressTeamSelectionEvents = true;
+        try
+        {
+            TeamMembers.Clear();
+            PersonaOptions.Clear();
+            MemberFilterOptions.Clear();
+            AssigneePickerOptions.Clear();
+
+            MemberFilterOptions.Add(new AssigneeOptionViewModel(null, "全部成员"));
+            AssigneePickerOptions.Add(new AssigneeOptionViewModel(null, "未指派"));
+
+            foreach (var member in members)
+            {
+                TeamMembers.Add(member);
+                var personaLabel = member.IsLeader ? $"👑 {member.Name}（领导）" : $"👤 {member.Name}（下属）";
+                PersonaOptions.Add(new AssigneeOptionViewModel(member.Id, personaLabel, member.Role));
+                MemberFilterOptions.Add(new AssigneeOptionViewModel(member.Id, member.Name, member.Role));
+                AssigneePickerOptions.Add(new AssigneeOptionViewModel(member.Id, member.Name, member.Role));
+            }
+
+            var targetId = preferredActiveMemberId ?? ActiveTeamMember?.Id ?? _currentSettings.Team.ActiveMemberId;
+            var active = TeamMembers.FirstOrDefault(m => m.Id == targetId)
+                ?? TeamMembers.FirstOrDefault(m => m.IsLeader)
+                ?? TeamMembers.FirstOrDefault();
+
+            ActiveTeamMember = active;
+            SelectedPersonaOption = PersonaOptions.FirstOrDefault(p => p.MemberId == active?.Id);
+
+            var currentFilterId = SelectedMemberFilter?.MemberId;
+            SelectedMemberFilter = MemberFilterOptions.FirstOrDefault(f => f.MemberId == currentFilterId)
+                ?? MemberFilterOptions.FirstOrDefault();
+
+            if (SelectedTask is not null)
+            {
+                EditSelectedAssignee = AssigneePickerOptions.FirstOrDefault(a => a.MemberId == SelectedTask.AssigneeId)
+                    ?? AssigneePickerOptions.FirstOrDefault();
+            }
+        }
+        finally
+        {
+            _suppressTeamSelectionEvents = false;
+        }
+
+        UpdateSyncStatusIndicators();
+    }
+
+    public TeamSyncDialogViewModel? CreateTeamSyncDialogViewModel()
+    {
+        if (_syncHost is null || _syncClient is null)
+        {
+            return null;
+        }
+
+        return new TeamSyncDialogViewModel(
+            _repository,
+            _syncHost,
+            _syncClient,
+            _currentSettings,
+            _timeProvider,
+            async updatedSettings =>
+            {
+                await ApplySettingsAsync(updatedSettings).ConfigureAwait(true);
+            },
+            async connectedMemberId =>
+            {
+                if (!IsEnterpriseModeEnabled && (_syncHost.IsRunning || _syncClient.IsConnected))
+                {
+                    IsEnterpriseModeEnabled = true;
+                }
+
+                await RefreshTeamRosterAsync(connectedMemberId).ConfigureAwait(true);
+                await RefreshTasksAsync().ConfigureAwait(true);
+            });
+    }
+
+    private Guid? GetEffectiveAssigneeFilterId()
+    {
+        if (!IsEnterpriseModeEnabled)
+        {
+            return null;
+        }
+
+        if (IsEnterpriseSubordinate)
+        {
+            return ActiveTeamMember?.Id;
+        }
+
+        return SelectedMemberFilter?.MemberId;
+    }
+
+    private async Task NotifySyncAfterLocalMutationAsync(TodoItem item)
+    {
+        if (_syncHost is { IsRunning: true })
+        {
+            _syncHost.NotifyLocalDataChanged();
+        }
+
+        if (_syncClient is { IsConnected: true })
+        {
+            try
+            {
+                await _syncClient.PushTaskUpdateAsync(item).ConfigureAwait(true);
+            }
+            catch (Exception ex)
+            {
+                _logger?.Warning(ex, "Failed to push task update to LAN host");
+                StatusMessage = $"已本地保存，但同步到领导主机失败：{ex.Message}";
+            }
+        }
+    }
+
+    private void UpdateSyncStatusIndicators()
+    {
+        if (_syncHost is { IsRunning: true })
+        {
+            IsSyncActive = true;
+            SyncStatusBadge = $"主机在线 :{_syncHost.BoundPort}";
+        }
+        else if (_syncClient is { IsConnected: true })
+        {
+            IsSyncActive = true;
+            SyncStatusBadge = "已连领导主机";
+        }
+        else
+        {
+            IsSyncActive = false;
+            SyncStatusBadge = "局域网联机";
+        }
+    }
+
+    private void OnRemoteTaskUpdated(object? sender, RemoteTaskUpdatedEventArgs e)
+    {
+        _uiDispatcher(() =>
+        {
+            _ = RefreshTasksAsync();
+            StatusMessage = $"📡 {e.ActorName} 更新了「{e.TaskTitle}」（{e.Status}）";
+        });
+    }
+
+    private void OnRemoteSnapshotApplied(object? sender, SyncAppliedEventArgs e)
+    {
+        _uiDispatcher(() =>
+        {
+            _ = HandleRemoteSnapshotOnUiAsync(e);
+        });
+    }
+
+    private async Task HandleRemoteSnapshotOnUiAsync(SyncAppliedEventArgs e)
+    {
+        await RefreshTeamRosterAsync(_syncClient?.ConnectedMemberId).ConfigureAwait(true);
+        await RefreshTasksAsync().ConfigureAwait(true);
+
+        if (e.NewlyDelegatedTitles.Count > 0)
+        {
+            var preview = e.NewlyDelegatedTitles[0];
+            StatusMessage = e.NewlyDelegatedTitles.Count == 1
+                ? $"📩 收到领导新派发任务：「{preview}」"
+                : $"📩 收到领导下发的 {e.NewlyDelegatedTitles.Count} 条新任务（含「{preview}」）";
+        }
+        else if (e.AddedCount > 0 || e.UpdatedCount > 0)
+        {
+            StatusMessage = $"📡 已同步领导端最新变更（+{e.AddedCount} / ~{e.UpdatedCount}）";
+        }
+    }
+
+    public async Task SwitchActiveMemberAsync(Guid memberId)
+    {
+        var nextMember = TeamMembers.FirstOrDefault(m => m.Id == memberId);
+        if (nextMember is null)
+        {
+            return;
+        }
+
+        _suppressTeamSelectionEvents = true;
+        try
+        {
+            ActiveTeamMember = nextMember;
+            SelectedPersonaOption = PersonaOptions.FirstOrDefault(p => p.MemberId == memberId);
+        }
+        finally
+        {
+            _suppressTeamSelectionEvents = false;
+        }
+
+        await PersistActiveMemberAndRefreshAsync(nextMember).ConfigureAwait(true);
+    }
+
+    partial void OnSelectedPersonaOptionChanged(AssigneeOptionViewModel? value)
+    {
+        if (_suppressTeamSelectionEvents || value?.MemberId is not { } id)
+        {
+            return;
+        }
+
+        var nextMember = TeamMembers.FirstOrDefault(m => m.Id == id);
+        if (nextMember is null)
+        {
+            return;
+        }
+
+        ActiveTeamMember = nextMember;
+        _ = PersistActiveMemberAndRefreshAsync(nextMember);
+    }
+
+    partial void OnSelectedMemberFilterChanged(AssigneeOptionViewModel? value)
+    {
+        if (_suppressTeamSelectionEvents)
+        {
+            return;
+        }
+
+        _ = RefreshTasksAsync();
+    }
+
+    private async Task PersistActiveMemberAndRefreshAsync(TeamMember member)
+    {
+        await ApplySettingsAsync(_currentSettings with
+        {
+            Team = _currentSettings.Team with
+            {
+                IsEnterpriseModeEnabled = true,
+                ActiveMemberId = member.Id,
+            },
+        }).ConfigureAwait(true);
+        await RefreshTasksAsync().ConfigureAwait(true);
+        StatusMessage = $"已切换当前视角：{ActivePersonaBadge}";
+    }
+
+    [RelayCommand]
     private async Task ApplySelectedProposalsAsync()
     {
         if (_pendingPlan is null)
@@ -1199,23 +1679,41 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var selectedIds = ProposedActions
-            .Where(p => p.IsSelected)
-            .Select(p => p.ActionId)
-            .ToHashSet();
-
-        if (selectedIds.Count == 0)
+        var selectedItems = ProposedActions.Where(p => p.IsSelected).ToList();
+        if (selectedItems.Count == 0)
         {
             AgentErrorMessage = "请至少勾选 1 项变更再应用。";
             return;
         }
 
+        var effectiveActions = selectedItems
+            .Select(item =>
+            {
+                var action = item.BuildEffectiveAction();
+                if (IsEnterpriseLeader && action.AssigneeId is not null && action.AssignedById is null)
+                {
+                    action = action with
+                    {
+                        AssignedById = ActiveTeamMember?.Id,
+                        AssignedByNameSnapshot = ActiveTeamMember?.Name,
+                    };
+                }
+
+                return action;
+            })
+            .ToList();
+
+        var effectivePlan = _pendingPlan with { Actions = effectiveActions };
+        var selectedIds = effectiveActions.Select(a => a.ActionId).ToHashSet();
+
         AgentErrorMessage = null;
         try
         {
             var result = await _repository
-                .ApplyPlanAsync(_pendingPlan, selectedIds, _timeProvider.GetUtcNow())
+                .ApplyPlanAsync(effectivePlan, selectedIds, _timeProvider.GetUtcNow())
                 .ConfigureAwait(true);
+
+            _syncHost?.NotifyLocalDataChanged();
 
             if (!result.UndoBatch.IsEmpty)
             {
@@ -1223,12 +1721,19 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             }
 
             var keepDraft = IsChecklistPlan;
+            var delegatedCount = effectiveActions.Count(a => a.AssigneeId is not null);
             ClearPendingProposal();
             await ReloadTasksAsync(null, keepDraft, CancellationToken.None).ConfigureAwait(true);
 
-            var msg = keepDraft ? $"已添加 {result.AppliedCount} 条待办" : $"已应用 AI 提案（{result.AppliedCount} 项变更）";
+            var msg = keepDraft
+                ? $"已添加 {result.AppliedCount} 条待办"
+                : delegatedCount > 0
+                    ? $"已下发 {result.AppliedCount} 项团队任务"
+                    : $"已应用 AI 提案（{result.AppliedCount} 项变更）";
             ShowUndoToast(msg);
-            StatusMessage = $"{msg} · 可按 Ctrl+Z 一键整批撤回";
+            StatusMessage = _syncHost is { IsRunning: true } && delegatedCount > 0
+                ? $"{msg} · 已实时推送至在线下属端（可按 Ctrl+Z 撤回）"
+                : $"{msg} · 可按 Ctrl+Z 一键整批撤回";
         }
         catch (DomainException ex)
         {
@@ -1280,6 +1785,16 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         _undoService.StateChanged -= OnUndoStateChanged;
+        if (_syncHost is not null)
+        {
+            _syncHost.RemoteTaskUpdated -= OnRemoteTaskUpdated;
+        }
+
+        if (_syncClient is not null)
+        {
+            _syncClient.SnapshotApplied -= OnRemoteSnapshotApplied;
+        }
+
         StopRecordingTimer();
         _agentCts?.Cancel();
         _agentCts?.Dispose();
@@ -1342,6 +1857,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         EditPriorityIndex = (int)item.Priority;
         EditDueDateText = item.DueDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? string.Empty;
         EditTagsText = string.Join(", ", item.Tags);
+        EditSelectedAssignee = AssigneePickerOptions.FirstOrDefault(a => a.MemberId == item.AssigneeId)
+            ?? AssigneePickerOptions.FirstOrDefault();
 
         foreach (var sub in item.SubTasks)
         {
@@ -1381,6 +1898,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         ModeBadgeText = _agentRunnerFactory.FormatModeBadge(settings);
         SpeechEngineBadgeText = _speechServiceFactory?.FormatEngineBadge(settings) ?? "Demo 示例转写";
         MeetingCaptureSourceIndex = (int)settings.Speech.CaptureSource;
+        IsEnterpriseModeEnabled = settings.Team.IsEnterpriseModeEnabled;
         IsDarkTheme = settings.Theme == AppThemePreference.Dark;
         ThemeChanged?.Invoke(this, settings.Theme);
     }

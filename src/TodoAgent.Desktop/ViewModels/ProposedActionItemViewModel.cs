@@ -11,7 +11,14 @@ public sealed partial class ProposedActionItemViewModel : ObservableObject
     [ObservableProperty]
     private bool _isSelected = true;
 
-    public ProposedActionItemViewModel(ProposedAction action, Action onSelectionChanged, bool isChecklistPlan = false)
+    [ObservableProperty]
+    private AssigneeOptionViewModel? _selectedAssignee;
+
+    public ProposedActionItemViewModel(
+        ProposedAction action,
+        Action onSelectionChanged,
+        bool isChecklistPlan = false,
+        IReadOnlyList<AssigneeOptionViewModel>? availableAssignees = null)
     {
         ArgumentNullException.ThrowIfNull(action);
         ArgumentNullException.ThrowIfNull(onSelectionChanged);
@@ -19,6 +26,15 @@ public sealed partial class ProposedActionItemViewModel : ObservableObject
         Action = action;
         IsSingleStep = isChecklistPlan && action.Type == ProposedActionType.SplitSubtasks && action.SubTaskTitles?.Count == 1;
         _onSelectionChanged = onSelectionChanged;
+        AvailableAssignees = availableAssignees ?? [];
+        CanPickAssignee = AvailableAssignees.Count > 0 && action.Type is ProposedActionType.Create or ProposedActionType.Update;
+
+        if (CanPickAssignee)
+        {
+            _selectedAssignee = AvailableAssignees.FirstOrDefault(a => a.MemberId == action.AssigneeId)
+                ?? AvailableAssignees.FirstOrDefault();
+        }
+
         DiffLines = BuildDiffLines(action);
     }
 
@@ -40,11 +56,15 @@ public sealed partial class ProposedActionItemViewModel : ObservableObject
 
     public bool IsSingleStep { get; }
 
+    public bool CanPickAssignee { get; }
+
+    public IReadOnlyList<AssigneeOptionViewModel> AvailableAssignees { get; }
+
     public string HeaderTitle => IsSingleStep
         ? Action.SubTaskTitles![0]
         : Type == ProposedActionType.Create
-        ? Action.Title ?? "(未命名任务)"
-        : Action.TargetTaskTitleSnapshot ?? Action.TargetTaskId?.ToString("D") ?? "(未知任务)";
+            ? Action.Title ?? "(未命名任务)"
+            : Action.TargetTaskTitleSnapshot ?? Action.TargetTaskId?.ToString("D") ?? "(未知任务)";
 
     public IReadOnlyList<string> DiffLines { get; }
 
@@ -58,6 +78,31 @@ public sealed partial class ProposedActionItemViewModel : ObservableObject
 
     public bool IsComplete => Type == ProposedActionType.Complete;
 
+    public ProposedAction BuildEffectiveAction()
+    {
+        if (!CanPickAssignee || SelectedAssignee is null)
+        {
+            return Action;
+        }
+
+        if (SelectedAssignee.MemberId is null)
+        {
+            return Action with
+            {
+                AssigneeId = null,
+                AssigneeNameSnapshot = null,
+                ClearAssignee = Action.Type == ProposedActionType.Update,
+            };
+        }
+
+        return Action with
+        {
+            AssigneeId = SelectedAssignee.MemberId,
+            AssigneeNameSnapshot = SelectedAssignee.DisplayName,
+            ClearAssignee = false,
+        };
+    }
+
     partial void OnIsSelectedChanged(bool value) => _onSelectionChanged();
 
     private static List<string> BuildDiffLines(ProposedAction action)
@@ -67,6 +112,11 @@ public sealed partial class ProposedActionItemViewModel : ObservableObject
         if (action.Type == ProposedActionType.Update && action.Title is not null)
         {
             lines.Add($"标题 → {action.Title}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(action.AssigneeNameSnapshot))
+        {
+            lines.Add($"指派给 → @{action.AssigneeNameSnapshot}");
         }
 
         if (action.Priority is { } prio)

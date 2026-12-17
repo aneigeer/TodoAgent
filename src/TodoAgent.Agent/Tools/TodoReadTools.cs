@@ -30,6 +30,8 @@ public sealed class TodoReadTools
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
+    internal ITodoReadRepository ReadRepository => _readRepository;
+
     public IReadOnlyList<LlmToolDefinition> Definitions { get; } =
     [
         new LlmToolDefinition(
@@ -66,6 +68,24 @@ public sealed class TodoReadTools
                   "properties": {}
                 }
                 """),
+        new LlmToolDefinition(
+            Name: "list_team_members",
+            Description: "List active team members with their role (Leader/Member) and skill tags. Read-only.",
+            ParametersSchemaJson: """
+                {
+                  "type": "object",
+                  "properties": {}
+                }
+                """),
+        new LlmToolDefinition(
+            Name: "get_team_workload",
+            Description: "Get per-member active, overdue, urgent/high, and completed task counts plus skills for workload-balanced delegation. Read-only.",
+            ParametersSchemaJson: """
+                {
+                  "type": "object",
+                  "properties": {}
+                }
+                """),
     ];
 
     public async Task<ToolExecutionResult> ExecuteAsync(
@@ -81,6 +101,8 @@ public sealed class TodoReadTools
                 "search_tasks" => await ExecuteSearchTasksAsync(toolCall.ArgumentsJson, cancellationToken).ConfigureAwait(false),
                 "list_overdue_tasks" => await ExecuteListOverdueAsync(toolCall.ArgumentsJson, cancellationToken).ConfigureAwait(false),
                 "get_workload_summary" => await ExecuteWorkloadSummaryAsync(cancellationToken).ConfigureAwait(false),
+                "list_team_members" => await ExecuteListTeamMembersAsync(cancellationToken).ConfigureAwait(false),
+                "get_team_workload" => await ExecuteTeamWorkloadAsync(cancellationToken).ConfigureAwait(false),
                 _ => new ToolExecutionResult(
                     Succeeded: false,
                     JsonPayload: JsonSerializer.Serialize(new { error = $"Tool '{toolCall.Name}' is not permitted or does not exist. Only read-only tools are available." }, JsonOptions),
@@ -186,7 +208,7 @@ public sealed class TodoReadTools
     {
         var today = DomainRules.GetLocalToday(_timeProvider);
         var summary = await _readRepository
-            .GetWorkloadSummaryAsync(today, cancellationToken)
+            .GetWorkloadSummaryAsync(today, assigneeId: null, cancellationToken)
             .ConfigureAwait(false);
 
         var payload = JsonSerializer.Serialize(
@@ -208,6 +230,68 @@ public sealed class TodoReadTools
             Succeeded: true,
             JsonPayload: payload,
             OutputSummary: $"Active={summary.TotalActiveCount}, Today={summary.DueTodayCount}, Overdue={summary.OverdueCount}");
+    }
+
+    private async Task<ToolExecutionResult> ExecuteListTeamMembersAsync(CancellationToken cancellationToken)
+    {
+        var members = await _readRepository
+            .ListTeamMembersAsync(activeOnly: true, cancellationToken)
+            .ConfigureAwait(false);
+
+        var payload = JsonSerializer.Serialize(
+            new
+            {
+                count = members.Count,
+                members = members.Select(m => new
+                {
+                    id = m.Id.ToString("D"),
+                    name = m.Name,
+                    role = m.Role.ToString(),
+                    skills = m.Skills,
+                }).ToList(),
+            },
+            JsonOptions);
+
+        return new ToolExecutionResult(
+            Succeeded: true,
+            JsonPayload: payload,
+            OutputSummary: $"Listed {members.Count} active team member(s)");
+    }
+
+    private async Task<ToolExecutionResult> ExecuteTeamWorkloadAsync(CancellationToken cancellationToken)
+    {
+        var today = DomainRules.GetLocalToday(_timeProvider);
+        var workloads = await _readRepository
+            .GetTeamWorkloadAsync(today, cancellationToken)
+            .ConfigureAwait(false);
+
+        var payload = JsonSerializer.Serialize(
+            new
+            {
+                asOfDate = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                members = workloads.Select(w => new
+                {
+                    id = w.MemberId.ToString("D"),
+                    name = w.MemberName,
+                    role = w.Role.ToString(),
+                    skills = w.Skills,
+                    activeCount = w.ActiveCount,
+                    overdueCount = w.OverdueCount,
+                    urgentOrHighCount = w.UrgentOrHighCount,
+                    completedCount = w.CompletedCount,
+                    loadScore = w.LoadScore,
+                }).ToList(),
+            },
+            JsonOptions);
+
+        var summaryText = workloads.Count == 0
+            ? "No team members configured"
+            : string.Join(", ", workloads.Select(w => $"{w.MemberName}:{w.ActiveCount}"));
+
+        return new ToolExecutionResult(
+            Succeeded: true,
+            JsonPayload: payload,
+            OutputSummary: $"Workload [{summaryText}]");
     }
 
     private static object ProjectTask(TodoItem item) => new
