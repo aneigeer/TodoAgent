@@ -92,6 +92,67 @@ public sealed class AppSettingsStoreTests
 
             Assert.True(settings.Llm.UseDemoMode);
             Assert.Equal(1240, settings.Window.Width);
+            Assert.NotEmpty(Directory.GetFiles(tempDir, "settings.json.corrupt.*.bak"));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task SaveAndLoad_ShouldEncryptAllFiveLocalSecretsAtRest_AndRecoverFromBackupOnCorruption()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"todoagent-sec-{Guid.NewGuid():N}");
+        var settingsPath = Path.Combine(tempDir, "settings.json");
+
+        try
+        {
+            using var store = new AppSettingsStore(settingsPath);
+            var original = new AppSettings
+            {
+                Llm = new LlmProviderSettings
+                {
+                    UseDemoMode = false,
+                    Model = "deepseek-chat",
+                    ApiKey = "sk-super-secret-api-key",
+                },
+                Team = new TeamSettings
+                {
+                    HostPairingCode = "987654",
+                    RemotePairingCode = "123456",
+                    RemoteSessionToken = "sess-secret-token-xyz",
+                    ClientDeviceSecret = "device-secret-token-abc",
+                },
+            };
+
+            await store.SaveAsync(original);
+            // Save a second time so settings.json.bak is populated.
+            await store.SaveAsync(original);
+
+            var rawDiskJson = await File.ReadAllTextAsync(settingsPath);
+            Assert.DoesNotContain("sk-super-secret-api-key", rawDiskJson, StringComparison.Ordinal);
+            Assert.DoesNotContain("987654", rawDiskJson, StringComparison.Ordinal);
+            Assert.DoesNotContain("123456", rawDiskJson, StringComparison.Ordinal);
+            Assert.DoesNotContain("sess-secret-token-xyz", rawDiskJson, StringComparison.Ordinal);
+            Assert.DoesNotContain("device-secret-token-abc", rawDiskJson, StringComparison.Ordinal);
+
+            var loaded = await store.LoadAsync();
+            Assert.Equal("sk-super-secret-api-key", loaded.Llm.ApiKey);
+            Assert.Equal("987654", loaded.Team.HostPairingCode);
+            Assert.Equal("123456", loaded.Team.RemotePairingCode);
+            Assert.Equal("sess-secret-token-xyz", loaded.Team.RemoteSessionToken);
+            Assert.Equal("device-secret-token-abc", loaded.Team.ClientDeviceSecret);
+
+            // Corrupt primary file -> must quarantine corrupt file AND automatically recover from .bak!
+            await File.WriteAllTextAsync(settingsPath, "{{{ corrupted");
+            var recovered = await store.LoadAsync();
+            Assert.Equal("deepseek-chat", recovered.Llm.Model);
+            Assert.Equal("sk-super-secret-api-key", recovered.Llm.ApiKey);
+            Assert.NotEmpty(Directory.GetFiles(tempDir, "settings.json.corrupt.*.bak"));
         }
         finally
         {

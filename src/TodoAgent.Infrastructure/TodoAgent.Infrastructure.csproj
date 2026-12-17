@@ -3,7 +3,13 @@
   <PropertyGroup>
     <AssemblyName>TodoAgent.Infrastructure</AssemblyName>
     <RootNamespace>TodoAgent.Infrastructure</RootNamespace>
+    <DefineConstants Condition="$([MSBuild]::IsOSPlatform('Windows'))">$(DefineConstants);ENABLE_WINDOWS_WASAPI</DefineConstants>
+    <IncludeLocalWhisperRuntime Condition="'$(IncludeLocalWhisperRuntime)' == ''">true</IncludeLocalWhisperRuntime>
   </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\TodoAgent.Domain\TodoAgent.Domain.csproj" />
@@ -11,12 +17,16 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.15" />
-    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.14" />
+    <PackageReference Include="System.Text.Json" Version="10.0.16" />
+    <PackageReference Include="NAudio.Core" Version="2.2.1" />
+    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" Condition="$([MSBuild]::IsOSPlatform('Windows'))" />
     <PackageReference Include="Serilog" Version="4.2.0" />
     <PackageReference Include="Serilog.Sinks.Debug" Version="3.0.0" />
     <PackageReference Include="Serilog.Sinks.File" Version="6.0.0" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
     <PackageReference Include="Whisper.net" Version="1.9.1" />
-    <PackageReference Include="Whisper.net.Runtime" Version="1.9.1" />
+    <PackageReference Include="Whisper.net.Runtime" Version="1.9.1" Condition="'$(IncludeLocalWhisperRuntime)' == 'true'" />
   </ItemGroup>
 
 </Project>

@@ -137,6 +137,28 @@ public sealed class MeetingAudioRecorderTests
         }
     }
 
+    [Fact]
+    public void CleanupOrphanedTempTracks_ShouldDeleteStaleTmpFilesAndPreserveRecentOnes()
+    {
+        var directory = Directory.CreateTempSubdirectory("todo-orphan-wav-");
+        try
+        {
+            var staleFile = Path.Combine(directory.FullName, "tmp-sys-old.wav");
+            var freshFile = Path.Combine(directory.FullName, "tmp-mic-new.wav");
+            File.WriteAllBytes(staleFile, [1, 2, 3]);
+            File.WriteAllBytes(freshFile, [4, 5, 6]);
+            File.SetLastWriteTimeUtc(staleFile, DateTime.UtcNow.AddHours(-3));
+
+            using var recorder = new WindowsMeetingAudioRecorder(directory.FullName);
+            Assert.False(File.Exists(staleFile));
+            Assert.True(File.Exists(freshFile));
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
+    }
+
     private sealed class TestInput(bool fail) : IWaveIn
     {
         public WaveFormat WaveFormat { get; set; } = new(48000, 16, 2);

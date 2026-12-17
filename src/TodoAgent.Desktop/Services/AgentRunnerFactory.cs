@@ -3,6 +3,7 @@ using TodoAgent.Agent.Orchestration;
 using TodoAgent.Agent.Tools;
 using TodoAgent.Agent.Validation;
 using TodoAgent.Domain.Abstractions;
+using TodoAgent.Domain.Search;
 using TodoAgent.Infrastructure.Settings;
 
 namespace TodoAgent.Desktop.Services;
@@ -19,12 +20,14 @@ public sealed class AgentRunnerFactory : IAgentRunnerFactory, IDisposable
     private readonly ITodoReadRepository _readRepository;
     private readonly AppSettingsStore _settingsStore;
     private readonly TimeProvider _timeProvider;
-    private readonly HttpClient _httpClient = new();
+    private readonly IHybridSearchService? _hybridSearch;
+    private readonly HttpClient _httpClient;
 
     public AgentRunnerFactory(
         ITodoReadRepository readRepository,
         AppSettingsStore settingsStore,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IHybridSearchService? hybridSearch = null)
     {
         ArgumentNullException.ThrowIfNull(readRepository);
         ArgumentNullException.ThrowIfNull(settingsStore);
@@ -32,6 +35,10 @@ public sealed class AgentRunnerFactory : IAgentRunnerFactory, IDisposable
         _readRepository = readRepository;
         _settingsStore = settingsStore;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _hybridSearch = hybridSearch;
+        _httpClient = new HttpClient(
+            new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(2) },
+            disposeHandler: true);
     }
 
     public TaskPlanningAgent Create(AppSettings settings)
@@ -54,7 +61,7 @@ public sealed class AgentRunnerFactory : IAgentRunnerFactory, IDisposable
             llmClient = new OpenAiCompatibleLlmClient(_httpClient, options);
         }
 
-        var readTools = new TodoReadTools(_readRepository, _timeProvider);
+        var readTools = new TodoReadTools(_readRepository, _timeProvider, _hybridSearch);
         var validator = new ActionPlanValidator(_readRepository, timeProvider: _timeProvider);
         return new TaskPlanningAgent(llmClient, readTools, validator, _timeProvider);
     }

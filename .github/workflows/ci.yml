@@ -8,7 +8,7 @@ on:
 
 jobs:
   build-and-test:
-    name: Build & Test (${{ matrix.os }})
+    name: Build, Test & Coverage (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -24,11 +24,55 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Restore dependencies
         run: dotnet restore TodoAgent.sln
 
       - name: Build (Release, warnings as errors)
         run: dotnet build TodoAgent.sln --configuration Release --no-restore -warnaserror
 
-      - name: Run unit & integration tests
-        run: dotnet test TodoAgent.sln --configuration Release --no-build --verbosity normal
+      - name: Check NuGet package vulnerabilities
+        shell: python
+        run: |
+          import json, subprocess, sys
+          res = subprocess.run(
+              ["dotnet", "list", "TodoAgent.sln", "package", "--vulnerable", "--include-transitive", "--format", "json"],
+              capture_output=True, text=True, check=True
+          )
+          data = json.loads(res.stdout)
+          vulns = []
+          for proj in data.get("projects", []):
+              for fw in proj.get("frameworks", []):
+                  for kind in ("topLevelPackages", "transitivePackages"):
+                      for pkg in fw.get(kind, []):
+                          for v in pkg.get("vulnerabilities", []):
+                              vulns.append((proj.get("path"), pkg.get("id"), pkg.get("resolvedVersion"), v.get("severity")))
+          if vulns:
+              print("Vulnerable packages detected:", vulns, file=sys.stderr)
+              sys.exit(1)
+          print("Zero vulnerable NuGet packages detected across solution.")
+
+      - name: Run unit & integration tests with XPlat Code Coverage
+        run: dotnet test TodoAgent.sln --configuration Release --no-build --collect:"XPlat Code Coverage" --results-directory TestResults --verbosity normal
+
+      - name: Enforce coverage threshold gate
+        shell: python
+        run: |
+          import glob, sys, xml.etree.ElementTree as ET
+          files = glob.glob("TestResults/**/coverage.cobertura.xml", recursive=True)
+          assert files, "No coverage.cobertura.xml report generated"
+          tree = ET.parse(files[0])
+          line_rate = float(tree.getroot().attrib.get("line-rate", "0"))
+          print(f"Solution Line Coverage: {line_rate:.2%}")
+          if line_rate < 0.60:
+              print(f"Coverage {line_rate:.2%} is below minimum 60% gate", file=sys.stderr)
+              sys.exit(1)
+
+      - name: Run Python Hybrid Search & Agent Golden Dataset Evals
+        run: |
+          python evals/eval_search.py
+          python evals/eval_agent.py --model gpt-4o-mini

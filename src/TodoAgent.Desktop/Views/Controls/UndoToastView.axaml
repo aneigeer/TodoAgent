@@ -1,0 +1,18 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:TodoAgent.Desktop.ViewModels"
+             x:Class="TodoAgent.Desktop.Views.Controls.UndoToastView"
+             x:DataType="vm:MainWindowViewModel">
+  <Border IsVisible="{Binding IsUndoToastVisible}" Background="{DynamicResource ToastBgBrush}" CornerRadius="13"
+          Padding="15,9" Margin="0,0,0,28" MaxWidth="520" VerticalAlignment="Bottom" HorizontalAlignment="Center"
+          BoxShadow="0 6 20 0 #30000000">
+    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="12">
+      <TextBlock Text="{Binding UndoToastMessage}" Foreground="{DynamicResource ToastFgBrush}"
+                 TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+      <Button Grid.Column="1" Classes="primary-btn" Content="撤回 (Ctrl+Z)" Command="{Binding UndoLatestCommand}" />
+      <Button Grid.Column="2" Classes="icon" Command="{Binding DismissUndoToastCommand}" AutomationProperties.Name="关闭提示">
+        <Path Classes="glyph small" Data="M6 6 L18 18 M18 6 L6 18" Stroke="{DynamicResource ToastFgBrush}" />
+      </Button>
+    </Grid>
+  </Border>
+</UserControl>

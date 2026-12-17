@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Platform.Storage;
+using Serilog;
 using TodoAgent.Desktop.ViewModels;
 
 namespace TodoAgent.Desktop.Views;
@@ -42,27 +43,35 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        await _viewModel.InitializeAsync(seedIfEmpty: true).ConfigureAwait(true);
-
-        if (!_boundsRestored)
+        try
         {
-            _boundsRestored = true;
-            var window = _viewModel.CurrentSettings.Window;
-            Width = Math.Clamp(window.Width, MinWidth, 3840);
-            Height = Math.Clamp(window.Height, MinHeight, 2160);
+            await _viewModel.InitializeAsync(seedIfEmpty: true).ConfigureAwait(true);
 
-            if (window.PositionX is { } x && window.PositionY is { } y
-                && x is >= -2000 and <= 8000
-                && y is >= -2000 and <= 4000)
+            if (!_boundsRestored)
             {
-                WindowStartupLocation = WindowStartupLocation.Manual;
-                Position = new PixelPoint(x, y);
-            }
+                _boundsRestored = true;
+                var window = _viewModel.CurrentSettings.Window;
+                Width = Math.Clamp(window.Width, MinWidth, 3840);
+                Height = Math.Clamp(window.Height, MinHeight, 2160);
 
-            if (window.IsMaximized)
-            {
-                WindowState = WindowState.Maximized;
+                if (window.PositionX is { } x && window.PositionY is { } y
+                    && x is >= -2000 and <= 8000
+                    && y is >= -2000 and <= 4000)
+                {
+                    WindowStartupLocation = WindowStartupLocation.Manual;
+                    Position = new PixelPoint(x, y);
+                }
+
+                if (window.IsMaximized)
+                {
+                    WindowState = WindowState.Maximized;
+                }
             }
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "Unhandled error during MainWindow initialization");
+            _viewModel.StatusMessage = $"初始化异常：{ex.Message}";
         }
     }
 
@@ -91,9 +100,9 @@ public sealed partial class MainWindow : Window
         {
             await _viewModel.SaveWindowBoundsAsync(width, height, posX, posY, isMaximized).ConfigureAwait(true);
         }
-        catch (IOException)
+        catch (Exception ex)
         {
-            // Avoid blocking app shutdown if local disk is temporarily unavailable.
+            Log.Warning(ex, "Failed to save window bounds on exit");
         }
         finally
         {
@@ -182,6 +191,17 @@ public sealed partial class MainWindow : Window
                 SearchTextBox.Focus();
                 SearchTextBox.SelectAll();
                 e.Handled = true;
+                break;
+
+            case Key.Z when e.KeyModifiers.HasFlag(KeyModifiers.Shift):
+            case Key.Y:
+                if (TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement() is not TextBox
+                    && _viewModel.RedoLatestCommand.CanExecute(null))
+                {
+                    _viewModel.RedoLatestCommand.Execute(null);
+                    e.Handled = true;
+                }
+
                 break;
 
             case Key.Z:
@@ -276,21 +296,29 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        try
         {
-            Title = "选择会议录音 WAV 文件",
-            AllowMultiple = false,
-            FileTypeFilter =
-            [
-                new FilePickerFileType("WAV 音频文件") { Patterns = ["*.wav"] },
-            ],
-        }).ConfigureAwait(true);
+            var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "选择会议录音 WAV 文件",
+                AllowMultiple = false,
+                FileTypeFilter =
+                [
+                    new FilePickerFileType("WAV 音频文件") { Patterns = ["*.wav"] },
+                ],
+            }).ConfigureAwait(true);
 
-        var file = files.FirstOrDefault();
-        var path = file?.TryGetLocalPath();
-        if (!string.IsNullOrWhiteSpace(path))
+            var file = files.FirstOrDefault();
+            var path = file?.TryGetLocalPath();
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                await _viewModel.ImportMeetingAudioAsync(path).ConfigureAwait(true);
+            }
+        }
+        catch (Exception ex)
         {
-            await _viewModel.ImportMeetingAudioAsync(path).ConfigureAwait(true);
+            Log.Error(ex, "Unhandled error while importing meeting audio");
+            _viewModel.StatusMessage = $"导入音频失败：{ex.Message}";
         }
     }
 
@@ -301,14 +329,22 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var dialogVm = _viewModel.CreateTeamSyncDialogViewModel();
-        if (dialogVm is null)
+        try
         {
-            return;
-        }
+            var dialogVm = _viewModel.CreateTeamSyncDialogViewModel();
+            if (dialogVm is null)
+            {
+                return;
+            }
 
-        var dialog = new TeamSyncWindow(dialogVm);
-        await dialog.ShowDialog(this).ConfigureAwait(true);
+            var dialog = new TeamSyncWindow(dialogVm);
+            await dialog.ShowDialog(this).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "Unhandled error while opening Team Sync dialog");
+            _viewModel.StatusMessage = $"打开团队联机设置失败：{ex.Message}";
+        }
     }
 
     private async void OnOpenSettingsClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
@@ -318,12 +354,20 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        using var dialogVm = _viewModel.CreateSettingsDialogViewModel();
-        var dialog = new SettingsWindow(dialogVm);
-        var saved = await dialog.ShowDialog<bool>(this).ConfigureAwait(true);
-        if (saved)
+        try
         {
-            await _viewModel.ApplySettingsAsync(dialogVm.BuildUpdatedSettings()).ConfigureAwait(true);
+            using var dialogVm = _viewModel.CreateSettingsDialogViewModel();
+            var dialog = new SettingsWindow(dialogVm);
+            var saved = await dialog.ShowDialog<bool>(this).ConfigureAwait(true);
+            if (saved)
+            {
+                await _viewModel.ApplySettingsAsync(dialogVm.BuildUpdatedSettings()).ConfigureAwait(true);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "Unhandled error while opening Settings dialog");
+            _viewModel.StatusMessage = $"打开设置失败：{ex.Message}";
         }
     }
 }

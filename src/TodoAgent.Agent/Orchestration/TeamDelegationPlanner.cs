@@ -31,166 +31,68 @@ internal static class TeamDelegationPlanner
     {
         ArgumentNullException.ThrowIfNull(leader);
 
-        var totalSw = Stopwatch.StartNew();
-        var steps = new List<AgentTraceStep>();
-        var stepNumber = 1;
-        var retryCount = 0;
-        var promptTokens = 0;
-        var completionTokens = 0;
-        var tokensEstimated = true;
-        var activeModel = client.ModelName;
-
-        AgentTrace BuildTrace() => new(
+        AgentTrace BuildEmptyTrace() => new(
             ModeName: client.ModeName,
-            ModelName: activeModel,
-            TotalDurationMs: totalSw.ElapsedMilliseconds,
-            RetryCount: retryCount,
-            EstimatedPromptTokens: promptTokens,
-            EstimatedCompletionTokens: completionTokens,
-            TokensAreEstimated: tokensEstimated,
-            Steps: steps);
+            ModelName: client.ModelName,
+            TotalDurationMs: 0,
+            RetryCount: 0,
+            EstimatedPromptTokens: 0,
+            EstimatedCompletionTokens: 0,
+            TokensAreEstimated: true,
+            Steps: []);
 
         if (string.IsNullOrWhiteSpace(goalPrompt))
         {
-            totalSw.Stop();
-            return AgentRunResult.Failure("请输入需要拆分并下发的团队目标或项目需求。", BuildTrace());
+            return AgentRunResult.Failure("请输入需要拆分并下发的团队目标或项目需求。", BuildEmptyTrace());
         }
 
         if (!leader.IsLeader)
         {
-            totalSw.Stop();
-            return AgentRunResult.Failure("仅「领导」角色可以执行团队任务拆分与批量下发。", BuildTrace());
+            return AgentRunResult.Failure("仅「领导」角色可以执行团队任务拆分与批量下发。", BuildEmptyTrace());
         }
 
         var today = DomainRules.GetLocalToday(timeProvider);
 
-        try
+        // Unified ILlmClient pipeline (no DemoLlmClient bypass): tool calling + validator gate + self-repair loop.
+        var messages = new List<LlmMessage>
         {
-            if (client is DemoLlmClient)
-            {
-                // Execute real read-only tools so Trace & workload matching reflect live SQLite state.
-                var toolSw = Stopwatch.StartNew();
-                var workloadResult = await readTools
-                    .ExecuteAsync(new LlmToolCall("delegation_call_1", "get_team_workload", "{}"), cancellationToken)
-                    .ConfigureAwait(false);
-                toolSw.Stop();
+            new(LlmRole.System, BuildSystemPrompt(today, leader)),
+            new(LlmRole.User, goalPrompt.Trim()),
+        };
 
-                steps.Add(new AgentTraceStep(
-                    stepNumber++,
-                    AgentTraceStepKind.ToolCall,
-                    "get_team_workload",
-                    toolSw.ElapsedMilliseconds,
-                    "{}",
-                    workloadResult.OutputSummary,
-                    workloadResult.Succeeded));
-
-                var members = ParseWorkloadSnapshots(workloadResult.JsonPayload);
-                if (members.Count == 0)
-                {
-                    totalSw.Stop();
-                    return AgentRunResult.Failure("当前团队还没有配置成员，请先在「团队与联机」中添加下属成员。", BuildTrace());
-                }
-
-                var planSw = Stopwatch.StartNew();
-                var planJson = BuildDemoDelegationJson(goalPrompt.Trim(), leader, members, today);
-                planSw.Stop();
-
-                steps.Add(new AgentTraceStep(
-                    stepNumber++,
-                    AgentTraceStepKind.LlmCall,
-                    "Workload-Aware Delegation (Local)",
-                    planSw.ElapsedMilliseconds,
-                    $"Goal={goalPrompt.Trim().Length} chars, Members={members.Count}",
-                    "Matched skills & balanced active/overdue load across team",
-                    Succeeded: true));
-
-                var valSw = Stopwatch.StartNew();
-                var validation = await validator.ValidateAsync(planJson, cancellationToken, delegatingLeader: leader)
-                    .ConfigureAwait(false);
-                valSw.Stop();
-
-                if (!validation.IsValid || validation.Plan is null)
-                {
-                    steps.Add(new AgentTraceStep(
-                        stepNumber++,
-                        AgentTraceStepKind.Validation,
-                        "ActionPlanValidator",
-                        valSw.ElapsedMilliseconds,
-                        "Verify assignee IDs & schema",
-                        $"Blocked: {string.Join("; ", validation.Errors)}",
-                        Succeeded: false));
-
-                    totalSw.Stop();
-                    return AgentRunResult.Failure(
-                        $"团队派发提案未通过校验：{string.Join(" | ", validation.Errors)}",
-                        BuildTrace(),
-                        validation.Errors);
-                }
-
-                steps.Add(new AgentTraceStep(
-                    stepNumber++,
-                    AgentTraceStepKind.Validation,
-                    "ActionPlanValidator",
-                    valSw.ElapsedMilliseconds,
-                    "Verify assignee IDs, dates & Create-only gate",
-                    $"Passed ({validation.Plan.Actions.Count} delegated task(s))",
-                    Succeeded: true));
-
-                totalSw.Stop();
-                return AgentRunResult.Success(validation.Plan, BuildTrace());
-            }
-
-            // Real LLM mode: shared bounded tool calling + validator gate + self-repair loop.
-            var messages = new List<LlmMessage>
-            {
-                new(LlmRole.System, BuildSystemPrompt(today, leader)),
-                new(LlmRole.User, goalPrompt.Trim()),
-            };
-
-            return await AgentLoopRunner.RunAsync(
-                new AgentLoopRequest(
-                    Client: client,
-                    Validator: validator,
-                    Options: options,
-                    Messages: messages,
-                    Temperature: 0.2,
-                    ReadTools: readTools,
-                    DelegatingLeader: leader,
-                    ExtraPlanGuard: plan => plan.Actions.Any(a => a.Type != ProposedActionType.Create && a.Type != ProposedActionType.Update)
-                        ? ["Team delegation plans may only Create or Update tasks."]
-                        : [],
-                    ToolRoundStepPrefix: "LLM Delegation Tool Round (#",
-                    PlanStepName: "LLM Delegation Plan",
-                    ValidationInputSummary: "Verify assignee IDs & schema",
-                    ValidationPassedNoun: "delegated task(s)",
-                    RetryOutputSummary: "Requesting repaired delegation JSON",
-                    CancelledMessage: "已取消团队任务拆分。",
-                    FailureMessagePrefix: "团队任务拆分失败：",
-                    MaxRetriesFailurePrefix: "团队派发提案未通过校验门禁：",
-                    IncludeRetryCountInMaxFailure: false,
-                    RepairPromptBuilder: errs =>
-                        "Your delegation JSON failed validation:\n- "
-                        + string.Join("\n- ", errs)
-                        + "\nUse real member IDs from get_team_workload and return ONLY valid JSON."),
-                cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            totalSw.Stop();
-            steps.Add(new AgentTraceStep(stepNumber, AgentTraceStepKind.Error, "Cancelled", 0, "User cancelled", "Stopped", false));
-            return AgentRunResult.Failure("已取消团队任务拆分。", BuildTrace());
-        }
-        catch (Exception ex) when (ex is JsonException or TimeoutException or HttpRequestException or InvalidOperationException)
-        {
-            totalSw.Stop();
-            steps.Add(new AgentTraceStep(stepNumber, AgentTraceStepKind.Error, ex.GetType().Name, 0, "Runtime error", ex.Message, false));
-            return AgentRunResult.Failure($"团队任务拆分失败：{ex.Message}", BuildTrace());
-        }
+        return await AgentLoopRunner.RunAsync(
+            new AgentLoopRequest(
+                Client: client,
+                Validator: validator,
+                Options: options,
+                Messages: messages,
+                Temperature: 0.2,
+                ReadTools: readTools,
+                DelegatingLeader: leader,
+                ExtraPlanGuard: plan => plan.Actions.Any(a => a.Type != ProposedActionType.Create && a.Type != ProposedActionType.Update)
+                    ? ["Team delegation plans may only Create or Update tasks."]
+                    : [],
+                RejectEmptyActions: true,
+                EmptyActionsMessage: "当前团队还没有配置成员，请先在「团队与联机」中添加下属成员。",
+                ToolRoundStepPrefix: "LLM Delegation Tool Round (#",
+                PlanStepName: "LLM Delegation Plan",
+                ValidationInputSummary: "Verify assignee IDs & schema",
+                ValidationPassedNoun: "delegated task(s)",
+                RetryOutputSummary: "Requesting repaired delegation JSON",
+                CancelledMessage: "已取消团队任务拆分。",
+                FailureMessagePrefix: "团队任务拆分失败：",
+                MaxRetriesFailurePrefix: "团队派发提案未通过校验门禁：",
+                IncludeRetryCountInMaxFailure: false,
+                RepairPromptBuilder: errs =>
+                    "Your delegation JSON failed validation:\n- "
+                    + string.Join("\n- ", errs)
+                    + "\nUse real member IDs from get_team_workload and return ONLY valid JSON."),
+            cancellationToken).ConfigureAwait(false);
     }
 
-    private static string BuildDemoDelegationJson(
+    internal static string BuildDemoDelegationJson(
         string goalPrompt,
-        TeamMember leader,
+        string leaderName,
         List<MemberWorkloadSnapshot> allMembers,
         DateOnly today)
     {
@@ -239,7 +141,7 @@ internal static class TeamDelegationPlanner
 
         var plan = new JsonObject
         {
-            ["summary"] = $"已由 {leader.Name} 将目标拆解为 {actions.Count} 项可执行任务，并结合技能标签与当前负载推荐指派人（确认前可在卡片内微调）。",
+            ["summary"] = $"已由 {leaderName} 将目标拆解为 {actions.Count} 项可执行任务，并结合技能标签与当前负载推荐指派人（确认前可在卡片内微调）。",
             ["actions"] = actions,
         };
 
@@ -341,7 +243,7 @@ internal static class TeamDelegationPlanner
         return (best, bestSkill);
     }
 
-    private static List<MemberWorkloadSnapshot> ParseWorkloadSnapshots(string json)
+    internal static List<MemberWorkloadSnapshot> ParseWorkloadSnapshots(string json)
     {
         var list = new List<MemberWorkloadSnapshot>();
         try
@@ -426,7 +328,7 @@ internal static class TeamDelegationPlanner
             """;
     }
 
-    private sealed record MemberWorkloadSnapshot(
+    internal sealed record MemberWorkloadSnapshot(
         string Id,
         string Name,
         bool IsLeader,

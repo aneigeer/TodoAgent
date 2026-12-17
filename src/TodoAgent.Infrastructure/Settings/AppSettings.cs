@@ -86,13 +86,15 @@ public sealed record TeamSettings
 
     public string HostPairingCode { get; init; } = string.Empty;
 
-    public string RemoteHostUrl { get; init; } = "http://127.0.0.1:19527";
+    public string RemoteHostUrl { get; init; } = "https://127.0.0.1:19527";
 
     public string RemotePairingCode { get; init; } = string.Empty;
 
     public string RemoteSessionToken { get; init; } = string.Empty;
 
     public string ClientDeviceSecret { get; init; } = string.Empty;
+
+    public string RemoteCertificateFingerprint { get; init; } = string.Empty;
 }
 
 public sealed record AppSettings

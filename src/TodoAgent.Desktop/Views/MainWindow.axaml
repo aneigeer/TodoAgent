@@ -1,6 +1,7 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="using:TodoAgent.Desktop.ViewModels"
+        xmlns:controls="using:TodoAgent.Desktop.Views.Controls"
         xmlns:domain="using:TodoAgent.Domain.Models"
         x:Class="TodoAgent.Desktop.Views.MainWindow"
         x:DataType="vm:MainWindowViewModel"
@@ -812,49 +813,8 @@
                 </StackPanel>
               </Border>
 
-              <!-- Collapsible Trace Diagnostic Panel -->
-              <Expander IsVisible="{Binding HasTrace}"
-                        HorizontalAlignment="Stretch"
-                        IsExpanded="False">
-                <Expander.Header>
-                  <TextBlock Classes="muted" Text="运行详情" />
-                </Expander.Header>
-                <StackPanel>
-                  <TextBlock Text="{Binding TraceSummaryLine}" Classes="muted" TextWrapping="Wrap" />
-                <ItemsControl ItemsSource="{Binding TraceSteps}" Margin="0,8,0,0">
-                  <ItemsControl.ItemTemplate>
-                    <DataTemplate x:DataType="vm:TraceStepViewModel">
-                      <Border Background="{DynamicResource SubtleSurfaceBrush}"
-                              BorderBrush="{DynamicResource HairlineBorderBrush}"
-                              BorderThickness="1"
-                              CornerRadius="6"
-                              Padding="8,6"
-                              Margin="0,0,0,6">
-                        <StackPanel Spacing="3">
-                          <DockPanel>
-                            <TextBlock DockPanel.Dock="Right"
-                                       Text="{Binding DurationDisplay}"
-                                       FontSize="10"
-                                       Foreground="{DynamicResource TextSecondaryBrush}" />
-                            <StackPanel Orientation="Horizontal" Spacing="6">
-                              <TextBlock Text="{Binding StatusMark}" FontSize="12" FontWeight="Bold" />
-                              <Border Background="{DynamicResource AccentSoftBrush}" CornerRadius="3" Padding="4,1">
-                                <TextBlock Text="{Binding KindBadge}" FontSize="9" FontWeight="Bold"
-                                           Foreground="{DynamicResource AccentBrush}" />
-                              </Border>
-                              <TextBlock Text="{Binding Name}" FontSize="12" FontWeight="SemiBold" />
-                            </StackPanel>
-                          </DockPanel>
-                          <TextBlock Text="{Binding InputSummary}" FontSize="10"
-                                     Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" />
-                          <TextBlock Text="{Binding OutputSummary}" FontSize="12" TextWrapping="Wrap" />
-                        </StackPanel>
-                      </Border>
-                    </DataTemplate>
-                  </ItemsControl.ItemTemplate>
-                </ItemsControl>
-                </StackPanel>
-              </Expander>
+              <!-- Collapsible Trace Diagnostic Panel (UserControl bound directly to Assistant sub-VM) -->
+              <controls:TraceDiagnosticsView DataContext="{Binding Assistant}" />
             </StackPanel>
           </ScrollViewer>
           <Grid Grid.Row="4" Margin="18,8,18,18" IsVisible="{Binding HasPendingPlan}" ColumnDefinitions="*,Auto" ColumnSpacing="8">
@@ -901,17 +861,6 @@
                  Text="Ctrl+S 保存便签  ·  留空标题时使用正文首行" />
     </Grid>
 
-    <Border IsVisible="{Binding IsUndoToastVisible}" Background="{DynamicResource ToastBgBrush}" CornerRadius="13"
-            Padding="15,9" Margin="0,0,0,28" MaxWidth="520" VerticalAlignment="Bottom" HorizontalAlignment="Center"
-            BoxShadow="0 6 20 0 #30000000">
-      <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="12">
-        <TextBlock Text="{Binding UndoToastMessage}" Foreground="{DynamicResource ToastFgBrush}"
-                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-        <Button Grid.Column="1" Classes="primary-btn" Content="撤回 (Ctrl+Z)" Command="{Binding UndoLatestCommand}" />
-        <Button Grid.Column="2" Classes="icon" Command="{Binding DismissUndoToastCommand}" AutomationProperties.Name="关闭提示">
-          <Path Classes="glyph small" Data="M6 6 L18 18 M18 6 L6 18" Stroke="{DynamicResource ToastFgBrush}" />
-        </Button>
-      </Grid>
-    </Border>
+    <controls:UndoToastView />
   </Grid>
 </Window>

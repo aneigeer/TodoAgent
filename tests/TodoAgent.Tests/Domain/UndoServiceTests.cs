@@ -83,6 +83,9 @@ public sealed class UndoServiceTests
         public Task<IReadOnlyList<TodoItem>> ListOverdueAsync(DateOnly today, int limit = 50, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<TodoItem>>([]);
 
+        public Task<IReadOnlyList<TodoItem>> ListTasksByAssigneeAsync(Guid assigneeId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<TodoItem>>([]);
+
         public Task<WorkloadSummary> GetWorkloadSummaryAsync(DateOnly today, Guid? assigneeId = null, CancellationToken cancellationToken = default, bool includeUnassigned = false) =>
             throw new NotSupportedException();
 

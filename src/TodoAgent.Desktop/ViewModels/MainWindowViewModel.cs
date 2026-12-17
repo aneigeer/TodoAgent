@@ -1,12 +1,17 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Globalization;
+using System.Text.Json;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using CommunityToolkit.Mvvm.Messaging;
 using Serilog;
+using TodoAgent.Agent.Orchestration;
 using TodoAgent.Agent.Speech;
+using TodoAgent.Desktop.Messages;
 using TodoAgent.Desktop.Services;
 using TodoAgent.Domain.Abstractions;
+using TodoAgent.Domain.Agent;
 using TodoAgent.Domain.Models;
 using TodoAgent.Domain.Speech;
 using TodoAgent.Domain.Team;
@@ -33,6 +38,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private readonly AppSettingsStore _settingsStore;
     private readonly IAgentRunnerFactory _agentRunnerFactory;
     private readonly ISpeechServiceFactory? _speechServiceFactory;
+    private readonly IMessenger _messenger;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger? _logger;
     private readonly TimeSpan _undoToastDuration;
@@ -71,6 +77,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private bool _canUndo;
 
     [ObservableProperty]
+    private bool _canRedo;
+
+    [ObservableProperty]
     private string _modeBadgeText = "Demo 本地引擎";
 
     [ObservableProperty]
@@ -89,7 +98,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         ISpeechServiceFactory? speechServiceFactory = null,
         LanTeamSyncHost? syncHost = null,
         LanTeamSyncClient? syncClient = null,
-        Action<Action>? uiDispatcher = null)
+        Action<Action>? uiDispatcher = null,
+        IMessenger? messenger = null)
     {
         ArgumentNullException.ThrowIfNull(repository);
         ArgumentNullException.ThrowIfNull(undoService);
@@ -101,6 +111,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         _settingsStore = settingsStore;
         _agentRunnerFactory = agentRunnerFactory;
         _speechServiceFactory = speechServiceFactory;
+        _messenger = messenger ?? new WeakReferenceMessenger();
         _timeProvider = timeProvider ?? TimeProvider.System;
         _logger = logger;
         _undoToastDuration = undoToastDuration ?? TimeSpan.FromSeconds(5);
@@ -110,6 +121,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         Assistant = new AssistantPanelViewModel();
         Meeting = new MeetingRecorderViewModel(meetingRecorder, speechServiceFactory, _timeProvider, logger);
         Team = new TeamCollaborationViewModel(repository, syncHost, syncClient, dispatcher, _timeProvider, logger);
+
+        _messenger.Register<MainWindowViewModel, TasksRefreshRequestedMessage>(
+            this,
+            static (r, m) => _ = r.RefreshTasksAsync(m.PreserveSelectionId));
+        _messenger.Register<MainWindowViewModel, StatusMessageChangedMessage>(
+            this,
+            static (r, m) => r.StatusMessage = m.Message);
 
         TaskWorkspace.PropertyChanged += OnTaskWorkspacePropertyChanged;
         TaskWorkspace.SearchTextAutoRefreshRequested += OnSearchTextAutoRefreshRequested;
@@ -124,6 +142,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
         _undoService.StateChanged += OnUndoStateChanged;
         CanUndo = _undoService.CanUndo;
+        CanRedo = _undoService.CanRedo;
     }
 
     public event EventHandler<AppThemePreference>? ThemeChanged;
@@ -153,6 +172,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         SyncSettingsToUi(_currentSettings);
 
         await _repository.InitializeAsync(cancellationToken).ConfigureAwait(true);
+        if (_undoService is UndoService concreteUndo)
+        {
+            await concreteUndo.LoadPersistedHistoryAsync(cancellationToken).ConfigureAwait(true);
+        }
+
+        if (_repository is SqliteTodoRepository sqliteRepo)
+        {
+            await RestorePersistedPendingPlanAsync(sqliteRepo, cancellationToken).ConfigureAwait(true);
+        }
         if (seedIfEmpty)
         {
             var today = DomainRules.GetLocalToday(_timeProvider);
@@ -605,17 +633,46 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task UndoLatestAsync()
     {
-        var undone = await _undoService.UndoLatestAsync().ConfigureAwait(true);
-        if (undone is null)
+        try
         {
-            StatusMessage = "没有可撤回的操作";
-            return;
-        }
+            var undone = await _undoService.UndoLatestAsync().ConfigureAwait(true);
+            if (undone is null)
+            {
+                StatusMessage = "没有可撤回的操作";
+                return;
+            }
 
-        Team.NotifyHostDataChanged();
-        DismissUndoToast();
-        await RefreshTasksAsync().ConfigureAwait(true);
-        StatusMessage = "已撤回上次操作";
+            Team.NotifyHostDataChanged();
+            DismissUndoToast();
+            await RefreshTasksAsync().ConfigureAwait(true);
+            StatusMessage = "已撤回上次操作（可按 Ctrl+Y 重做）";
+        }
+        catch (DomainException ex)
+        {
+            StatusMessage = ex.Message;
+        }
+    }
+
+    [RelayCommand]
+    private async Task RedoLatestAsync()
+    {
+        try
+        {
+            var redone = await _undoService.RedoLatestAsync().ConfigureAwait(true);
+            if (redone is null)
+            {
+                StatusMessage = "没有可重做的操作";
+                return;
+            }
+
+            Team.NotifyHostDataChanged();
+            await RefreshTasksAsync().ConfigureAwait(true);
+            StatusMessage = "已重做上次撤回的操作";
+        }
+        catch (DomainException ex)
+        {
+            StatusMessage = ex.Message;
+        }
     }
 
     [RelayCommand]
@@ -975,6 +1032,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             }
 
             Assistant.ClearPendingProposal();
+            await ClearPersistedPendingPlanAsync().ConfigureAwait(true);
             await ReloadTasksAsync(null, keepDraft, CancellationToken.None).ConfigureAwait(true);
 
             var msg = keepDraft
@@ -998,11 +1056,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     private void DismissProposal()
     {
         Assistant.ClearPendingProposal();
+        _ = ClearPersistedPendingPlanAsync();
         StatusMessage = "已放弃本次 AI 变更提案";
     }
 
     public void Dispose()
     {
+        _messenger.UnregisterAll(this);
         _undoService.StateChanged -= OnUndoStateChanged;
         TaskWorkspace.PropertyChanged -= OnTaskWorkspacePropertyChanged;
         TaskWorkspace.SearchTextAutoRefreshRequested -= OnSearchTextAutoRefreshRequested;
@@ -1090,6 +1150,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 isChecklistPlan: note is not null,
                 checklistTargetId: note?.Id,
                 checklistSourceSnapshot: note is null ? null : snapshot);
+            if (note is null)
+            {
+                await PersistPendingPlanAsync(result.Plan, result.Trace).ConfigureAwait(true);
+            }
 
             StatusMessage = note is null
                 ? $"有 {result.Plan.Actions.Count} 项变更待确认"
@@ -1167,11 +1231,86 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void OnUndoStateChanged(object? sender, EventArgs e) => CanUndo = _undoService.CanUndo;
+    private void OnUndoStateChanged(object? sender, EventArgs e)
+    {
+        CanUndo = _undoService.CanUndo;
+        CanRedo = _undoService.CanRedo;
+    }
 
-    private void OnSearchTextAutoRefreshRequested(object? sender, EventArgs e) => _ = RefreshTasksAsync();
+    private async Task PersistPendingPlanAsync(AgentActionPlan plan, AgentTrace trace)
+    {
+        if (_repository is not SqliteTodoRepository sqliteRepo)
+        {
+            return;
+        }
 
-    private void OnTeamMemberFilterChanged(object? sender, EventArgs e) => _ = RefreshTasksAsync();
+        try
+        {
+            var opts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+            await sqliteRepo.SavePendingAgentRunAsync(
+                plan.PlanId,
+                JsonSerializer.Serialize(plan, opts),
+                JsonSerializer.Serialize(trace, opts),
+                _timeProvider.GetUtcNow()).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(ex, "Failed to persist pending agent plan");
+        }
+    }
+
+    private async Task ClearPersistedPendingPlanAsync()
+    {
+        if (_repository is not SqliteTodoRepository sqliteRepo)
+        {
+            return;
+        }
+
+        try
+        {
+            await sqliteRepo.ClearPendingAgentRunsAsync().ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(ex, "Failed to clear persisted pending agent plan");
+        }
+    }
+
+    private async Task RestorePersistedPendingPlanAsync(SqliteTodoRepository sqliteRepo, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var persisted = await sqliteRepo.LoadLatestPendingAgentRunAsync(cancellationToken).ConfigureAwait(true);
+            if (persisted is null)
+            {
+                return;
+            }
+
+            var opts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+            var plan = JsonSerializer.Deserialize<AgentActionPlan>(persisted.Value.PlanJson, opts);
+            var trace = JsonSerializer.Deserialize<AgentTrace>(persisted.Value.TraceJson, opts);
+            if (plan is not null && plan.Actions.Count > 0)
+            {
+                Assistant.SetPendingPlan(plan);
+                if (trace is not null)
+                {
+                    Assistant.PopulateTrace(trace);
+                }
+
+                StatusMessage = $"已恢复上次未确认的 AI 提案（{plan.Actions.Count} 项变更）";
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.Debug(ex, "Failed to restore persisted pending agent plan");
+        }
+    }
+
+    private void OnSearchTextAutoRefreshRequested(object? sender, EventArgs e) =>
+        _messenger.Send(new TasksRefreshRequestedMessage());
+
+    private void OnTeamMemberFilterChanged(object? sender, EventArgs e) =>
+        _messenger.Send(new TasksRefreshRequestedMessage());
 
     private void OnHostRemoteTaskUpdated(object? sender, RemoteTaskUpdatedEventArgs e)
     {

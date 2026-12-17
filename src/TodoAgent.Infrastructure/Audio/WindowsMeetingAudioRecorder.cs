@@ -1,4 +1,6 @@
+#if ENABLE_WINDOWS_WASAPI
 using NAudio.CoreAudioApi;
+#endif
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
 using Serilog;
@@ -9,15 +11,19 @@ namespace TodoAgent.Infrastructure.Audio;
 /// <summary>
 /// Captures Windows system meeting audio (WASAPI Loopback) and/or microphone audio via NAudio,
 /// then mixes and resamples the result into 16 kHz / 16-bit / Mono PCM WAV ready for Whisper &amp; cloud ASR.
-/// On non-Windows platforms, compiles cleanly and degrades gracefully (file import and Demo remain available).
+/// On non-Windows platforms, compiles cleanly without Windows-only WASAPI dependencies and degrades gracefully.
 /// </summary>
 public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDisposable
 {
     public const int TargetSampleRate = 16_000;
+    public const long DefaultMinFreeDiskBytes = 200L * 1024 * 1024;
+    public const long DefaultMaxBytesPerTrack = 512L * 1024 * 1024;
 
     private readonly string _recordingsDirectory;
     private readonly ILogger? _logger;
     private readonly Func<AudioCaptureSource, IWaveIn>? _captureFactory;
+    private readonly long _maxBytesPerTrack;
+    private readonly long _minFreeDiskBytes;
     private readonly object _sync = new();
 
     private CaptureTrack? _systemTrack;
@@ -25,8 +31,12 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
     private AudioCaptureSource _activeSource;
     private bool _isRecording;
 
-    public WindowsMeetingAudioRecorder(string recordingsDirectory, ILogger? logger = null,
-        Func<AudioCaptureSource, IWaveIn>? captureFactory = null)
+    public WindowsMeetingAudioRecorder(
+        string recordingsDirectory,
+        ILogger? logger = null,
+        Func<AudioCaptureSource, IWaveIn>? captureFactory = null,
+        long maxBytesPerTrack = DefaultMaxBytesPerTrack,
+        long minFreeDiskBytes = DefaultMinFreeDiskBytes)
     {
         if (string.IsNullOrWhiteSpace(recordingsDirectory))
         {
@@ -36,9 +46,20 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
         _recordingsDirectory = recordingsDirectory;
         _logger = logger;
         _captureFactory = captureFactory;
+        _maxBytesPerTrack = Math.Max(64 * 1024, maxBytesPerTrack);
+        _minFreeDiskBytes = Math.Max(0, minFreeDiskBytes);
+
+        CleanupOrphanedTempTracks(TimeSpan.FromHours(1));
     }
 
-    public bool IsSupported => _captureFactory is not null || OperatingSystem.IsWindows();
+    public bool IsSupported => _captureFactory is not null || (OperatingSystem.IsWindows() && HasWindowsWasapiSupport);
+
+    private static bool HasWindowsWasapiSupport =>
+#if ENABLE_WINDOWS_WASAPI
+        true;
+#else
+        false;
+#endif
 
     public bool IsRecording
     {
@@ -72,6 +93,7 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
             }
 
             Directory.CreateDirectory(_recordingsDirectory);
+            EnsureSufficientDiskSpace(_recordingsDirectory, _minFreeDiskBytes);
             var sessionId = Guid.NewGuid().ToString("N");
 
             CaptureTrack? sysTrack = null;
@@ -277,12 +299,80 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
         }
     }
 
+    public int CleanupOrphanedTempTracks(TimeSpan olderThan)
+    {
+        if (!Directory.Exists(_recordingsDirectory))
+        {
+            return 0;
+        }
+
+        var cutoffUtc = DateTime.UtcNow - olderThan;
+        var deleted = 0;
+        foreach (var pattern in new[] { "tmp-sys-*.wav", "tmp-mic-*.wav", "*.partial" })
+        {
+            foreach (var file in Directory.EnumerateFiles(_recordingsDirectory, pattern))
+            {
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(file) <= cutoffUtc)
+                    {
+                        File.Delete(file);
+                        deleted++;
+                    }
+                }
+                catch (IOException)
+                {
+                    // Skip files locked by another session.
+                }
+            }
+        }
+
+        if (deleted > 0)
+        {
+            _logger?.Information("Cleaned up {Count} orphaned temporary audio file(s) from {Dir}", deleted, _recordingsDirectory);
+        }
+
+        return deleted;
+    }
+
+    private static void EnsureSufficientDiskSpace(string directory, long minFreeBytes)
+    {
+        if (minFreeBytes <= 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var root = Path.GetPathRoot(Path.GetFullPath(directory));
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                return;
+            }
+
+            var drive = new DriveInfo(root);
+            if (drive.IsReady && drive.AvailableFreeSpace < minFreeBytes)
+            {
+                var freeMb = drive.AvailableFreeSpace / (1024 * 1024);
+                var reqMb = minFreeBytes / (1024 * 1024);
+                throw new IOException($"录音目录所在磁盘剩余空间不足（仅剩 {freeMb} MB，至少需要 {reqMb} MB）。");
+            }
+        }
+        catch (Exception ex) when (ex is ArgumentException or UnauthorizedAccessException)
+        {
+            // Ignore virtual/network paths where DriveInfo is unsupported.
+        }
+    }
+
     private CaptureTrack? TryCreateLoopbackTrack(string filePath)
     {
         try
         {
-            var capture = _captureFactory?.Invoke(AudioCaptureSource.SystemAudioOnly) ?? new WasapiLoopbackCapture();
-            return new CaptureTrack(capture, filePath);
+            IWaveIn? capture = _captureFactory?.Invoke(AudioCaptureSource.SystemAudioOnly);
+#if ENABLE_WINDOWS_WASAPI
+            capture ??= new WasapiLoopbackCapture();
+#endif
+            return capture is null ? null : new CaptureTrack(capture, filePath, _maxBytesPerTrack);
         }
         catch (Exception ex)
         {
@@ -295,8 +385,11 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
     {
         try
         {
-            var capture = _captureFactory?.Invoke(AudioCaptureSource.MicrophoneOnly) ?? new WasapiCapture();
-            return new CaptureTrack(capture, filePath);
+            IWaveIn? capture = _captureFactory?.Invoke(AudioCaptureSource.MicrophoneOnly);
+#if ENABLE_WINDOWS_WASAPI
+            capture ??= new WasapiCapture();
+#endif
+            return capture is null ? null : new CaptureTrack(capture, filePath, _maxBytesPerTrack);
         }
         catch (Exception ex)
         {
@@ -390,13 +483,17 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
     {
         private readonly IWaveIn _capture;
         private readonly WaveFileWriter _writer;
+        private readonly long _maxBytes;
         private readonly TaskCompletionSource _stoppedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly object _writeSync = new();
+        private long _bytesWritten;
+        private bool _capReached;
         private bool _disposed;
 
-        public CaptureTrack(IWaveIn capture, string filePath)
+        public CaptureTrack(IWaveIn capture, string filePath, long maxBytes)
         {
             _capture = capture;
+            _maxBytes = maxBytes;
             FilePath = filePath;
             _writer = new WaveFileWriter(filePath, capture.WaveFormat);
 
@@ -440,11 +537,42 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
                 return;
             }
 
+            var shouldStop = false;
             lock (_writeSync)
             {
-                if (!_disposed)
+                if (_disposed || _capReached)
                 {
-                    _writer.Write(e.Buffer, 0, e.BytesRecorded);
+                    return;
+                }
+
+                var remaining = _maxBytes - _bytesWritten;
+                if (remaining <= 0)
+                {
+                    _capReached = true;
+                    shouldStop = true;
+                }
+                else
+                {
+                    var toWrite = (int)Math.Min(e.BytesRecorded, remaining);
+                    _writer.Write(e.Buffer, 0, toWrite);
+                    _bytesWritten += toWrite;
+                    if (_bytesWritten >= _maxBytes)
+                    {
+                        _capReached = true;
+                        shouldStop = true;
+                    }
+                }
+            }
+
+            if (shouldStop)
+            {
+                try
+                {
+                    _capture.StopRecording();
+                }
+                catch
+                {
+                    // Ignore duplicate stop errors.
                 }
             }
         }

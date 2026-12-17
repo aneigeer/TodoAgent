@@ -3,15 +3,21 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using Avalonia.Styling;
 using Avalonia.Threading;
+using CommunityToolkit.Mvvm.Messaging;
+using Microsoft.Extensions.DependencyInjection;
 using Serilog;
 using Serilog.Core;
 using TodoAgent.Desktop.Services;
 using TodoAgent.Desktop.ViewModels;
 using TodoAgent.Desktop.Views;
+using TodoAgent.Domain.Abstractions;
+using TodoAgent.Domain.Search;
+using TodoAgent.Domain.Speech;
 using TodoAgent.Domain.Undo;
 using TodoAgent.Infrastructure.Audio;
 using TodoAgent.Infrastructure.Logging;
 using TodoAgent.Infrastructure.Persistence;
+using TodoAgent.Infrastructure.Search;
 using TodoAgent.Infrastructure.Settings;
 using TodoAgent.Infrastructure.Sync;
 
@@ -19,14 +25,8 @@ namespace TodoAgent.Desktop;
 
 public sealed partial class App : Application
 {
+    private ServiceProvider? _serviceProvider;
     private Logger? _logger;
-    private SqliteTodoRepository? _repository;
-    private UndoService? _undoService;
-    private AgentRunnerFactory? _agentRunnerFactory;
-    private WindowsMeetingAudioRecorder? _meetingRecorder;
-    private SpeechServiceFactory? _speechServiceFactory;
-    private LanTeamSyncHost? _syncHost;
-    private LanTeamSyncClient? _syncClient;
     private MainWindowViewModel? _mainViewModel;
 
     public override void Initialize()
@@ -63,30 +63,11 @@ public sealed partial class App : Application
                 args.SetObserved();
             };
 
-            _repository = SqliteTodoRepository.FromDatabasePath(paths.DatabasePath, _logger);
-            _undoService = new UndoService(_repository);
-            var settingsStore = new AppSettingsStore(paths.SettingsPath, logger: _logger);
-            _agentRunnerFactory = new AgentRunnerFactory(_repository, settingsStore, TimeProvider.System);
-            _meetingRecorder = new WindowsMeetingAudioRecorder(paths.RecordingsDirectory, _logger);
-            var whisperModelManager = new WhisperModelManager(paths.ModelsDirectory);
-            _speechServiceFactory = new SpeechServiceFactory(settingsStore, whisperModelManager, _logger);
-            _syncHost = new LanTeamSyncHost(_repository, TimeProvider.System, _logger);
-            _syncClient = new LanTeamSyncClient(_repository, logger: _logger);
+            var services = new ServiceCollection();
+            ConfigureServices(services, paths, _logger);
+            _serviceProvider = services.BuildServiceProvider();
 
-            _mainViewModel = new MainWindowViewModel(
-                _repository,
-                _undoService,
-                settingsStore,
-                _agentRunnerFactory,
-                TimeProvider.System,
-                _logger,
-                undoToastDuration: null,
-                meetingRecorder: _meetingRecorder,
-                speechServiceFactory: _speechServiceFactory,
-                syncHost: _syncHost,
-                syncClient: _syncClient,
-                uiDispatcher: action => Dispatcher.UIThread.Post(action));
-
+            _mainViewModel = _serviceProvider.GetRequiredService<MainWindowViewModel>();
             if (!string.IsNullOrWhiteSpace(AppLaunchContext.ProfileName))
             {
                 _mainViewModel.Title = $"TodoAgent ({AppLaunchContext.ProfileName})";
@@ -95,11 +76,73 @@ public sealed partial class App : Application
             _mainViewModel.ThemeChanged += (_, preference) => ApplyTheme(preference);
             ActualThemeVariantChanged += (_, _) => SyncThemeToggle();
 
-            desktop.MainWindow = new MainWindow(_mainViewModel);
+            desktop.MainWindow = _serviceProvider.GetRequiredService<MainWindow>();
             desktop.Exit += (_, _) => DisposeServices();
         }
 
         base.OnFrameworkInitializationCompleted();
+    }
+
+    private static void ConfigureServices(IServiceCollection services, AppDataPaths paths, Logger logger)
+    {
+        services.AddSingleton(TimeProvider.System);
+        services.AddSingleton<Serilog.ILogger>(logger);
+        services.AddSingleton<IMessenger>(new WeakReferenceMessenger());
+
+        services.AddSingleton(_ => SqliteTodoRepository.FromDatabasePath(paths.DatabasePath, logger));
+        services.AddSingleton<ITodoRepository>(sp => sp.GetRequiredService<SqliteTodoRepository>());
+        services.AddSingleton<ITodoReadRepository>(sp => sp.GetRequiredService<SqliteTodoRepository>());
+        services.AddSingleton<ITeamSyncSessionStore>(sp => sp.GetRequiredService<SqliteTodoRepository>());
+        services.AddSingleton<IUndoHistoryStore>(sp => sp.GetRequiredService<SqliteTodoRepository>());
+
+        services.AddSingleton<IEmbeddingProvider, LocalHashEmbeddingProvider>();
+        services.AddSingleton<IHybridSearchService, SqliteHybridSearchService>();
+
+        services.AddSingleton<UndoService>(sp => new UndoService(
+            sp.GetRequiredService<ITodoRepository>(),
+            historyStore: sp.GetRequiredService<IUndoHistoryStore>()));
+        services.AddSingleton<IUndoService>(sp => sp.GetRequiredService<UndoService>());
+
+        services.AddSingleton(_ => new AppSettingsStore(paths.SettingsPath, logger: logger));
+        services.AddSingleton<IAgentRunnerFactory>(sp => new AgentRunnerFactory(
+            sp.GetRequiredService<ITodoReadRepository>(),
+            sp.GetRequiredService<AppSettingsStore>(),
+            sp.GetRequiredService<TimeProvider>(),
+            sp.GetRequiredService<IHybridSearchService>()));
+
+        services.AddSingleton<IMeetingAudioRecorder>(_ => new WindowsMeetingAudioRecorder(paths.RecordingsDirectory, logger));
+        services.AddSingleton(_ => new WhisperModelManager(paths.ModelsDirectory));
+        services.AddSingleton<ISpeechServiceFactory>(sp => new SpeechServiceFactory(
+            sp.GetRequiredService<AppSettingsStore>(),
+            sp.GetRequiredService<WhisperModelManager>(),
+            logger));
+
+        services.AddSingleton(sp => new LanTeamSyncHost(
+            sp.GetRequiredService<ITodoRepository>(),
+            sp.GetRequiredService<TimeProvider>(),
+            logger,
+            sp.GetRequiredService<ITeamSyncSessionStore>()));
+
+        services.AddSingleton(sp => new LanTeamSyncClient(
+            sp.GetRequiredService<ITodoRepository>(),
+            logger: logger));
+
+        services.AddSingleton(sp => new MainWindowViewModel(
+            sp.GetRequiredService<ITodoRepository>(),
+            sp.GetRequiredService<IUndoService>(),
+            sp.GetRequiredService<AppSettingsStore>(),
+            sp.GetRequiredService<IAgentRunnerFactory>(),
+            sp.GetRequiredService<TimeProvider>(),
+            logger,
+            undoToastDuration: null,
+            meetingRecorder: sp.GetRequiredService<IMeetingAudioRecorder>(),
+            speechServiceFactory: sp.GetRequiredService<ISpeechServiceFactory>(),
+            syncHost: sp.GetRequiredService<LanTeamSyncHost>(),
+            syncClient: sp.GetRequiredService<LanTeamSyncClient>(),
+            uiDispatcher: action => Dispatcher.UIThread.Post(action),
+            messenger: sp.GetRequiredService<IMessenger>()));
+
+        services.AddSingleton<MainWindow>();
     }
 
     private void ApplyTheme(AppThemePreference preference)
@@ -123,15 +166,10 @@ public sealed partial class App : Application
 
     private void DisposeServices()
     {
-        _logger?.Information("TodoAgent Desktop shutting down.");
-        _mainViewModel?.Dispose();
-        _syncClient?.Dispose();
-        _syncHost?.Dispose();
-        _speechServiceFactory?.Dispose();
-        _meetingRecorder?.Dispose();
-        _agentRunnerFactory?.Dispose();
-        _undoService?.Dispose();
-        _repository?.Dispose();
+        _serviceProvider?.Dispose();
+        _serviceProvider = null;
+        _logger?.Information("TodoAgent Desktop shutting down cleanly.");
         _logger?.Dispose();
+        _logger = null;
     }
 }

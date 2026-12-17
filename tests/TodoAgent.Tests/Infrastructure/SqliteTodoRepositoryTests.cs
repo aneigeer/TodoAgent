@@ -350,4 +350,106 @@ public sealed class SqliteTodoRepositoryTests
         await repo.AddAsync(followUp);
         Assert.Single(await repo.ListAllTasksAsync());
     }
+
+    [Fact]
+    public async Task ConcurrentFileBackedWrites_WithWalAndBeginImmediate_ShouldNeverThrowSqliteBusy()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"todoagent-wal-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var dbPath = Path.Combine(tempDir, "concurrent.db");
+
+        try
+        {
+            using var repo = SqliteTodoRepository.FromDatabasePath(dbPath);
+            await repo.InitializeAsync();
+
+            var writes = Enumerable.Range(1, 16).Select(i =>
+                repo.AddAsync(TodoItem.Create($"Concurrent Task {i}", Now.AddSeconds(i))));
+            await Task.WhenAll(writes);
+
+            var all = await repo.ListAllTasksAsync();
+            Assert.Equal(16, all.Count);
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task TeamMemberRenameTrigger_ShouldKeepTodoAssigneeNameSynchronized()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+
+        var member = TodoAgent.Domain.Team.TeamMember.Create("旧名字", TodoAgent.Domain.Team.TeamRole.Member, Now);
+        await repo.UpsertTeamMemberAsync(member);
+
+        var task = TodoItem.Create("指派任务", Now, assigneeId: member.Id, assigneeName: member.Name);
+        await repo.AddAsync(task);
+
+        member.UpdateProfile("新名字", TodoAgent.Domain.Team.TeamRole.Member, ["SQLite"], isActive: true);
+        await repo.UpsertTeamMemberAsync(member);
+
+        var reloaded = (await repo.GetByIdAsync(task.Id))!;
+        Assert.Equal("新名字", reloaded.AssigneeName);
+    }
+
+    [Fact]
+    public async Task UndoService_ShouldDetectConflictOnNewerModification_SupportRedo_AndPersistAcrossRestarts()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+
+        var task = TodoItem.Create("原始任务", Now);
+        await repo.AddAsync(task);
+
+        var plan = new AgentActionPlan(
+            Guid.NewGuid(),
+            "Update title",
+            [
+                new ProposedAction
+                {
+                    Type = ProposedActionType.Update,
+                    TargetTaskId = task.Id,
+                    Title = "计划修改后标题",
+                    ExpectedUpdatedAt = task.UpdatedAt,
+                },
+            ],
+            Now);
+
+        var applied = await repo.ApplyPlanAsync(plan, selectedActionIds: null, Now.AddMinutes(1));
+        using var undo1 = new UndoService(repo);
+        undo1.Push(applied.UndoBatch);
+
+        // Wait briefly for best-effort persistence, then verify Undo + Redo works cleanly.
+        Assert.True(undo1.CanUndo);
+        Assert.False(undo1.CanRedo);
+
+        await undo1.UndoLatestAsync();
+        Assert.Equal("原始任务", (await repo.GetByIdAsync(task.Id))!.Title);
+        Assert.True(undo1.CanRedo);
+
+        await undo1.RedoLatestAsync();
+        Assert.Equal("计划修改后标题", (await repo.GetByIdAsync(task.Id))!.Title);
+        Assert.True(undo1.CanUndo);
+
+        // Reload persisted Undo stack into a fresh UndoService instance (simulating restart).
+        using var undo2 = new UndoService(repo);
+        await undo2.LoadPersistedHistoryAsync();
+        Assert.True(undo2.CanUndo);
+
+        // Simulate subordinate syncing a newer change -> Undo MUST throw UNDO_CONFLICT instead of clobbering!
+        var latestTask = (await repo.GetByIdAsync(task.Id))!;
+        latestTask.Complete(Now.AddMinutes(5));
+        await repo.UpdateAsync(latestTask);
+
+        var conflict = await Assert.ThrowsAsync<DomainException>(() => undo2.UndoLatestAsync());
+        Assert.Equal("UNDO_CONFLICT", conflict.Code);
+        Assert.Equal(TodoStatus.Completed, (await repo.GetByIdAsync(task.Id))!.Status);
+    }
 }

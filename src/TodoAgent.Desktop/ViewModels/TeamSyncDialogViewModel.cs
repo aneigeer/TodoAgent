@@ -450,7 +450,15 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
                 ? LeaderPasscodeHasher.GenerateSessionToken()
                 : _settings.Team.ClientDeviceSecret;
             var (joined, initialSync) = await _syncClient
-                .JoinAndStartAsync(RemoteHostUrl, RemotePairingCode, JoinMemberName, skills, deviceCredential: deviceSecret)
+                .JoinAndStartAsync(
+                    RemoteHostUrl,
+                    RemotePairingCode,
+                    JoinMemberName,
+                    skills,
+                    deviceCredential: deviceSecret,
+                    expectedCertificateFingerprint: string.IsNullOrWhiteSpace(_settings.Team.RemoteCertificateFingerprint)
+                        ? null
+                        : _settings.Team.RemoteCertificateFingerprint)
                 .ConfigureAwait(true);
 
             IsLeaderUnlocked = false;
@@ -465,6 +473,7 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
                     RemotePairingCode = RemotePairingCode.Trim(),
                     RemoteSessionToken = joined.SessionToken,
                     ClientDeviceSecret = deviceSecret,
+                    RemoteCertificateFingerprint = _syncClient.PinnedCertificateFingerprint ?? _settings.Team.RemoteCertificateFingerprint,
                 },
             };
             await _saveTeamSettingsAsync(_settings).ConfigureAwait(true);

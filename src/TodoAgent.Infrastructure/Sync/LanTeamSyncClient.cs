@@ -1,17 +1,19 @@
 using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using Serilog;
 using TodoAgent.Domain.Abstractions;
 using TodoAgent.Domain.Models;
-using TodoAgent.Domain.Team;
 
 namespace TodoAgent.Infrastructure.Sync;
 
 /// <summary>
-/// Connects a subordinate desktop instance to a Leader's <see cref="LanTeamSyncHost"/> over loopback or LAN.
-/// Uses a device-bound credential to join safely, serializes pulls with a semaphore, applies snapshots
-/// atomically in a single SQLite transaction, and protects newer/unpushed local edits from stale overwrite.
+/// Connects a subordinate desktop instance to a Leader's HTTPS Kestrel <see cref="LanTeamSyncHost"/> over loopback or LAN.
+/// Uses TLS with SHA-256 certificate fingerprint pinning (explicit or TOFU), SocketsHttpHandler connection pooling,
+/// optimistic concurrency (ExpectedUpdatedAt -> 409 Conflict), single-transaction snapshot application, and local edit protection.
 /// </summary>
 public sealed class LanTeamSyncClient : IDisposable
 {
@@ -23,25 +25,52 @@ public sealed class LanTeamSyncClient : IDisposable
     private readonly ILogger? _logger;
     private readonly SemaphoreSlim _pullLock = new(1, 1);
     private readonly ConcurrentDictionary<Guid, byte> _pendingPushTaskIds = new();
+    private readonly ConcurrentDictionary<Guid, DateTimeOffset> _lastSyncedServerUpdatedAt = new();
+    private readonly object _pinLock = new();
 
     private CancellationTokenSource? _pollCts;
     private long _lastRevision;
     private string _deviceCredential;
+    private string? _pinnedCertificateFingerprint;
 
     public LanTeamSyncClient(
         ITodoRepository localRepository,
         HttpClient? httpClient = null,
         ILogger? logger = null,
-        string? deviceCredential = null)
+        string? deviceCredential = null,
+        string? expectedCertificateFingerprint = null)
     {
         ArgumentNullException.ThrowIfNull(localRepository);
         _localRepository = localRepository;
-        _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-        _ownsHttpClient = httpClient is null;
         _logger = logger;
         _deviceCredential = string.IsNullOrWhiteSpace(deviceCredential)
             ? LeaderPasscodeHasher.GenerateSessionToken()
             : deviceCredential.Trim();
+        _pinnedCertificateFingerprint = string.IsNullOrWhiteSpace(expectedCertificateFingerprint)
+            ? null
+            : expectedCertificateFingerprint.Trim().ToUpperInvariant();
+
+        if (httpClient is not null)
+        {
+            _httpClient = httpClient;
+            _ownsHttpClient = false;
+        }
+        else
+        {
+            var handler = new SocketsHttpHandler
+            {
+                PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                SslOptions = new SslClientAuthenticationOptions
+                {
+                    RemoteCertificateValidationCallback = ValidateHostCertificate,
+                },
+            };
+            _httpClient = new HttpClient(handler, disposeHandler: true)
+            {
+                Timeout = TimeSpan.FromSeconds(10),
+            };
+            _ownsHttpClient = true;
+        }
     }
 
     public event EventHandler<SyncAppliedEventArgs>? SnapshotApplied;
@@ -58,11 +87,32 @@ public sealed class LanTeamSyncClient : IDisposable
 
     public string DeviceCredential => _deviceCredential;
 
+    public string? PinnedCertificateFingerprint
+    {
+        get
+        {
+            lock (_pinLock)
+            {
+                return _pinnedCertificateFingerprint;
+            }
+        }
+    }
+
     public Guid ConnectedMemberId { get; private set; }
 
     public string ConnectedMemberName { get; private set; } = string.Empty;
 
     public IReadOnlyCollection<Guid> PendingPushTaskIds => _pendingPushTaskIds.Keys.ToArray();
+
+    public void SetExpectedCertificateFingerprint(string? sha256Fingerprint)
+    {
+        lock (_pinLock)
+        {
+            _pinnedCertificateFingerprint = string.IsNullOrWhiteSpace(sha256Fingerprint)
+                ? null
+                : sha256Fingerprint.Trim().ToUpperInvariant();
+        }
+    }
 
     public void MarkLocalChangePending(Guid taskId)
     {
@@ -94,7 +144,8 @@ public sealed class LanTeamSyncClient : IDisposable
         IReadOnlyList<string> skills,
         TimeSpan? pollInterval = null,
         CancellationToken cancellationToken = default,
-        string? deviceCredential = null)
+        string? deviceCredential = null,
+        string? expectedCertificateFingerprint = null)
     {
         if (string.IsNullOrWhiteSpace(memberName))
         {
@@ -106,6 +157,11 @@ public sealed class LanTeamSyncClient : IDisposable
         if (!string.IsNullOrWhiteSpace(deviceCredential))
         {
             _deviceCredential = deviceCredential.Trim();
+        }
+
+        if (expectedCertificateFingerprint is not null)
+        {
+            SetExpectedCertificateFingerprint(expectedCertificateFingerprint);
         }
 
         var normalizedUrl = NormalizeHostUrl(hostUrl);
@@ -138,10 +194,11 @@ public sealed class LanTeamSyncClient : IDisposable
         _ = Task.Run(() => PollLoopAsync(interval, pollToken), CancellationToken.None);
 
         _logger?.Information(
-            "Joined LAN Sync Host {Host} as Member={MemberName} ({MemberId})",
+            "Joined HTTPS LAN Sync Host {Host} as Member={MemberName} ({MemberId}, Cert={Cert})",
             ConnectedHostUrl,
             joined.MemberName,
-            joined.MemberId);
+            joined.MemberId,
+            PinnedCertificateFingerprint ?? "custom-http-client");
 
         return (joined, initialApplied);
     }
@@ -168,7 +225,6 @@ public sealed class LanTeamSyncClient : IDisposable
                 return new SyncAppliedEventArgs(_lastRevision, 0, 0, []);
             }
 
-            // Flush any previously queued offline/failed local edits before pulling remote snapshots.
             await FlushPendingPushesCoreAsync(hostUrl, sessionToken, cancellationToken).ConfigureAwait(false);
 
             var url = $"{hostUrl}/api/sync/snapshot?since={_lastRevision}";
@@ -205,6 +261,7 @@ public sealed class LanTeamSyncClient : IDisposable
                 if (!existingTasks.TryGetValue(remoteTask.Id, out var localTask))
                 {
                     tasksToUpsert.Add(remoteTask);
+                    _lastSyncedServerUpdatedAt[remoteTask.Id] = remoteTask.UpdatedAt;
                     added++;
                     if (remoteTask.IsDelegated)
                     {
@@ -227,13 +284,11 @@ public sealed class LanTeamSyncClient : IDisposable
                             $"任务「{localTask.Title}」存在未推送的本地修改，已保留本地版本避免被远端覆盖。"));
                     }
 
-                    // Preserve unpushed local edit; do not silently overwrite.
                     continue;
                 }
 
                 if (localTask.UpdatedAt > remoteTask.UpdatedAt)
                 {
-                    // Local copy is strictly newer than server snapshot: queue for push instead of overwriting.
                     _pendingPushTaskIds[localTask.Id] = 0;
                     continue;
                 }
@@ -241,7 +296,12 @@ public sealed class LanTeamSyncClient : IDisposable
                 if (remoteTask.UpdatedAt > localTask.UpdatedAt)
                 {
                     tasksToUpsert.Add(remoteTask);
+                    _lastSyncedServerUpdatedAt[remoteTask.Id] = remoteTask.UpdatedAt;
                     updated++;
+                }
+                else
+                {
+                    _lastSyncedServerUpdatedAt[remoteTask.Id] = remoteTask.UpdatedAt;
                 }
             }
 
@@ -261,11 +321,11 @@ public sealed class LanTeamSyncClient : IDisposable
                     }
 
                     taskIdsToDelete.Add(local.Id);
+                    _lastSyncedServerUpdatedAt.TryRemove(local.Id, out _);
                     updated++;
                 }
             }
 
-            // Apply all member upserts, task upserts, and task deletions atomically in a single SQLite transaction.
             await _localRepository
                 .ApplySyncSnapshotAsync(membersToUpsert, tasksToUpsert, taskIdsToDelete, cancellationToken)
                 .ConfigureAwait(false);
@@ -291,7 +351,10 @@ public sealed class LanTeamSyncClient : IDisposable
         }
     }
 
-    public async Task<bool> PushTaskUpdateAsync(TodoItem updatedTask, CancellationToken cancellationToken = default)
+    public async Task<bool> PushTaskUpdateAsync(
+        TodoItem updatedTask,
+        CancellationToken cancellationToken = default,
+        DateTimeOffset? expectedServerUpdatedAt = null)
     {
         ArgumentNullException.ThrowIfNull(updatedTask);
         var hostUrl = ConnectedHostUrl;
@@ -304,7 +367,7 @@ public sealed class LanTeamSyncClient : IDisposable
 
         try
         {
-            return await SendTaskUpdateCoreAsync(hostUrl, sessionToken, updatedTask, cancellationToken)
+            return await SendTaskUpdateCoreAsync(hostUrl, sessionToken, updatedTask, expectedServerUpdatedAt, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is HttpRequestException or TimeoutException or IOException
@@ -322,6 +385,31 @@ public sealed class LanTeamSyncClient : IDisposable
         if (_ownsHttpClient)
         {
             _httpClient.Dispose();
+        }
+    }
+
+    private bool ValidateHostCertificate(
+        object sender,
+        X509Certificate? certificate,
+        X509Chain? chain,
+        SslPolicyErrors sslPolicyErrors)
+    {
+        if (certificate is null)
+        {
+            return false;
+        }
+
+        var actualFingerprint = LanTlsCertificateHelper.ComputeSha256Fingerprint(certificate);
+        lock (_pinLock)
+        {
+            if (string.IsNullOrEmpty(_pinnedCertificateFingerprint))
+            {
+                // TOFU (Trust-On-First-Use) for zero-admin LAN pairing: pin the first seen certificate.
+                _pinnedCertificateFingerprint = actualFingerprint;
+                return true;
+            }
+
+            return string.Equals(_pinnedCertificateFingerprint, actualFingerprint, StringComparison.OrdinalIgnoreCase);
         }
     }
 
@@ -346,7 +434,7 @@ public sealed class LanTeamSyncClient : IDisposable
 
             try
             {
-                var accepted = await SendTaskUpdateCoreAsync(hostUrl, sessionToken, localTask, cancellationToken)
+                var accepted = await SendTaskUpdateCoreAsync(hostUrl, sessionToken, localTask, null, cancellationToken)
                     .ConfigureAwait(false);
                 if (accepted)
                 {
@@ -356,13 +444,11 @@ public sealed class LanTeamSyncClient : IDisposable
             catch (Exception ex) when (ex is HttpRequestException or TimeoutException or IOException
                                        || (ex is TaskCanceledException && !cancellationToken.IsCancellationRequested))
             {
-                // Transient transport error: keep queued for next poll cycle.
                 _logger?.Debug(ex, "Deferred pending sync push for task {TaskId}", taskId);
                 break;
             }
             catch (InvalidOperationException ex)
             {
-                // Server rejected the update (400/403/401); surface conflict/error instead of looping silently.
                 _logger?.Warning(ex, "Pending sync push rejected for task {TaskId}", taskId);
                 SyncConflictDetected?.Invoke(this, new SyncConflictEventArgs(
                     localTask.Id,
@@ -378,15 +464,34 @@ public sealed class LanTeamSyncClient : IDisposable
         string hostUrl,
         string sessionToken,
         TodoItem updatedTask,
+        DateTimeOffset? explicitExpectedUpdatedAt,
         CancellationToken cancellationToken)
     {
-        var payload = new SyncTaskUpdateRequest(TeamSyncMapper.ToDto(updatedTask));
+        DateTimeOffset? expected = explicitExpectedUpdatedAt;
+        if (expected is null && _lastSyncedServerUpdatedAt.TryGetValue(updatedTask.Id, out var knownServerUpdatedAt))
+        {
+            expected = knownServerUpdatedAt;
+        }
+
+        var payload = new SyncTaskUpdateRequest(TeamSyncMapper.ToDto(updatedTask), expected);
         var json = JsonSerializer.Serialize(payload, JsonOptions);
 
         using var req = CreateMemberRequest(HttpMethod.Post, $"{hostUrl}/api/sync/task-update", sessionToken);
         req.Content = new StringContent(json, Encoding.UTF8, "application/json");
 
         using var resp = await _httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
+        if (resp.StatusCode == HttpStatusCode.Conflict)
+        {
+            var conflictErr = await ExtractErrorMessageAsync(resp, cancellationToken).ConfigureAwait(false);
+            SyncConflictDetected?.Invoke(this, new SyncConflictEventArgs(
+                updatedTask.Id,
+                updatedTask.Title,
+                updatedTask.UpdatedAt,
+                DateTimeOffset.UtcNow,
+                conflictErr));
+            throw new InvalidOperationException(conflictErr);
+        }
+
         await EnsureSuccessAsync(resp, cancellationToken).ConfigureAwait(false);
 
         var body = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
@@ -398,28 +503,31 @@ public sealed class LanTeamSyncClient : IDisposable
 
         _pendingPushTaskIds.TryRemove(updatedTask.Id, out _);
 
-        if (result.ServerUpdatedAt is { } serverUpdatedAt && serverUpdatedAt != updatedTask.UpdatedAt)
+        if (result.ServerUpdatedAt is { } serverUpdatedAt)
         {
-            var aligned = TodoItem.Rehydrate(
-                updatedTask.Id,
-                updatedTask.Title,
-                updatedTask.Notes,
-                updatedTask.Status,
-                updatedTask.Priority,
-                updatedTask.DueDate,
-                updatedTask.Tags,
-                updatedTask.SubTasks,
-                updatedTask.CreatedAt,
-                serverUpdatedAt,
-                updatedTask.CompletedAt,
-                updatedTask.AssigneeId,
-                updatedTask.AssigneeName,
-                updatedTask.AssignedById,
-                updatedTask.AssignedByName);
-            await _localRepository.UpsertSnapshotAsync(aligned, cancellationToken).ConfigureAwait(false);
+            _lastSyncedServerUpdatedAt[updatedTask.Id] = serverUpdatedAt;
+            if (serverUpdatedAt != updatedTask.UpdatedAt)
+            {
+                var aligned = TodoItem.Rehydrate(
+                    updatedTask.Id,
+                    updatedTask.Title,
+                    updatedTask.Notes,
+                    updatedTask.Status,
+                    updatedTask.Priority,
+                    updatedTask.DueDate,
+                    updatedTask.Tags,
+                    updatedTask.SubTasks,
+                    updatedTask.CreatedAt,
+                    serverUpdatedAt,
+                    updatedTask.CompletedAt,
+                    updatedTask.AssigneeId,
+                    updatedTask.AssigneeName,
+                    updatedTask.AssignedById,
+                    updatedTask.AssignedByName);
+                await _localRepository.UpsertSnapshotAsync(aligned, cancellationToken).ConfigureAwait(false);
+            }
         }
 
-        // Only an applied snapshot covers other assignments made before this acknowledgement.
         return true;
     }
 
@@ -461,10 +569,13 @@ public sealed class LanTeamSyncClient : IDisposable
     private static string NormalizeHostUrl(string hostUrl)
     {
         var trimmed = hostUrl.Trim().TrimEnd('/');
-        if (!trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-            && !trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
         {
-            trimmed = "http://" + trimmed;
+            trimmed = "https://" + trimmed["http://".Length..];
+        }
+        else if (!trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = "https://" + trimmed;
         }
 
         return trimmed;
@@ -477,13 +588,18 @@ public sealed class LanTeamSyncClient : IDisposable
             return;
         }
 
+        throw new InvalidOperationException(await ExtractErrorMessageAsync(response, cancellationToken).ConfigureAwait(false));
+    }
+
+    private static async Task<string> ExtractErrorMessageAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
         var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             using var doc = JsonDocument.Parse(body);
             if (doc.RootElement.TryGetProperty("error", out var errEl) && errEl.ValueKind == JsonValueKind.String)
             {
-                throw new InvalidOperationException(errEl.GetString() ?? $"HTTP {(int)response.StatusCode}");
+                return errEl.GetString() ?? $"HTTP {(int)response.StatusCode}";
             }
         }
         catch (JsonException)
@@ -491,6 +607,6 @@ public sealed class LanTeamSyncClient : IDisposable
             // Fallback to raw HTTP error.
         }
 
-        throw new InvalidOperationException($"主机返回 HTTP {(int)response.StatusCode} ({response.ReasonPhrase})。");
+        return $"主机返回 HTTP {(int)response.StatusCode} ({response.ReasonPhrase})。";
     }
 }

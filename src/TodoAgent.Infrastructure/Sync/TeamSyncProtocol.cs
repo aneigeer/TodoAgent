@@ -64,7 +64,9 @@ public sealed record SyncSnapshotResponse(
     IReadOnlyList<SyncTeamMemberDto> Members,
     IReadOnlyList<SyncTaskDto> Tasks);
 
-public sealed record SyncTaskUpdateRequest(SyncTaskDto Task);
+public sealed record SyncTaskUpdateRequest(
+    SyncTaskDto Task,
+    DateTimeOffset? ExpectedUpdatedAt = null);
 
 public sealed record SyncTaskUpdateResponse(
     bool Accepted,
@@ -180,9 +182,9 @@ public static class LanNetworkHelper
         return value.ToString(CultureInfo.InvariantCulture);
     }
 
-    public static IReadOnlyList<string> GetBindableUrls(int port)
+    public static IReadOnlyList<IPAddress> GetBindableIpAddresses()
     {
-        var urls = new List<string> { $"http://127.0.0.1:{port}" };
+        var ips = new List<IPAddress> { IPAddress.Loopback };
 
         try
         {
@@ -197,22 +199,25 @@ public static class LanNetworkHelper
                 foreach (var unicast in nic.GetIPProperties().UnicastAddresses)
                 {
                     if (unicast.Address.AddressFamily == AddressFamily.InterNetwork
-                        && !IPAddress.IsLoopback(unicast.Address))
+                        && !IPAddress.IsLoopback(unicast.Address)
+                        && !ips.Contains(unicast.Address))
                     {
-                        var url = $"http://{unicast.Address}:{port}";
-                        if (!urls.Contains(url, StringComparer.OrdinalIgnoreCase))
-                        {
-                            urls.Add(url);
-                        }
+                        ips.Add(unicast.Address);
                     }
                 }
             }
         }
         catch (NetworkInformationException)
         {
-            // Keep loopback URL when network enumeration is unavailable.
+            // Keep loopback IP when network enumeration is unavailable.
         }
 
-        return urls;
+        return ips;
     }
+
+    public static IReadOnlyList<string> GetBindableUrls(int port) =>
+        GetBindableIpAddresses()
+            .Select(ip => $"https://{ip}:{port}")
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
 }

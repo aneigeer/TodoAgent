@@ -14,7 +14,7 @@ namespace TodoAgent.Infrastructure.Persistence;
 /// delegating to focused domain stores (<see cref="SqliteTodoTaskStore"/>, <see cref="SqliteTeamMemberStore"/>,
 /// and <see cref="SqlitePlanTransactionStore"/>).
 /// </summary>
-public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStore, IDisposable
+public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStore, IUndoHistoryStore, IDisposable
 {
     private readonly SqliteConnectionContext _context;
     private readonly SqliteTodoTaskStore _tasks;
@@ -84,6 +84,11 @@ public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStor
         int limit = 50,
         CancellationToken cancellationToken = default) =>
         _tasks.ListOverdueAsync(today, limit, cancellationToken);
+
+    public Task<IReadOnlyList<TodoItem>> ListTasksByAssigneeAsync(
+        Guid assigneeId,
+        CancellationToken cancellationToken = default) =>
+        _tasks.ListTasksByAssigneeAsync(assigneeId, cancellationToken);
 
     public Task<WorkloadSummary> GetWorkloadSummaryAsync(
         DateOnly today,
@@ -159,6 +164,53 @@ public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStor
         Guid memberId,
         CancellationToken cancellationToken = default) =>
         _team.DeleteSessionByMemberIdAsync(memberId, cancellationToken);
+
+    public Task<AtomicJoinResult> AtomicJoinSubordinateAsync(
+        string requestedName,
+        IReadOnlyList<string> skills,
+        string deviceCredentialHash,
+        string sessionTokenHash,
+        DateTimeOffset now,
+        DateTimeOffset expiresAt,
+        CancellationToken cancellationToken = default) =>
+        _team.AtomicJoinSubordinateAsync(requestedName, skills, deviceCredentialHash, sessionTokenHash, now, expiresAt, cancellationToken);
+
+    public Task<(IReadOnlyList<UndoBatch> UndoStack, IReadOnlyList<UndoBatch> RedoStack)> LoadUndoHistoryAsync(
+        CancellationToken cancellationToken = default) =>
+        _transactions.LoadUndoHistoryAsync(cancellationToken);
+
+    public Task SaveUndoHistoryAsync(
+        IReadOnlyList<UndoBatch> undoStack,
+        IReadOnlyList<UndoBatch> redoStack,
+        CancellationToken cancellationToken = default) =>
+        _transactions.SaveUndoHistoryAsync(undoStack, redoStack, cancellationToken);
+
+    internal Task<Dictionary<Guid, (string ContentHash, float[] Vector)>> LoadTaskEmbeddingsAsync(
+        string modelName,
+        CancellationToken cancellationToken = default) =>
+        _tasks.LoadTaskEmbeddingsAsync(modelName, cancellationToken);
+
+    internal Task UpsertTaskEmbeddingsAsync(
+        string modelName,
+        IReadOnlyList<(Guid TaskId, string ContentHash, float[] Vector)> entries,
+        DateTimeOffset now,
+        CancellationToken cancellationToken = default) =>
+        _tasks.UpsertTaskEmbeddingsAsync(modelName, entries, now, cancellationToken);
+
+    public Task SavePendingAgentRunAsync(
+        Guid runId,
+        string planJson,
+        string traceJson,
+        DateTimeOffset now,
+        CancellationToken cancellationToken = default) =>
+        _transactions.SavePendingAgentRunAsync(runId, planJson, traceJson, now, cancellationToken);
+
+    public Task<(Guid RunId, string PlanJson, string TraceJson)?> LoadLatestPendingAgentRunAsync(
+        CancellationToken cancellationToken = default) =>
+        _transactions.LoadLatestPendingAgentRunAsync(cancellationToken);
+
+    public Task ClearPendingAgentRunsAsync(CancellationToken cancellationToken = default) =>
+        _transactions.ClearPendingAgentRunsAsync(cancellationToken);
 
     public void Dispose() => _context.Dispose();
 }

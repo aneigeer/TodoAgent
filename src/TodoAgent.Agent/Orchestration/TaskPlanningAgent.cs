@@ -11,7 +11,11 @@ namespace TodoAgent.Agent.Orchestration;
 
 public sealed record TaskPlanningAgentOptions(
     int MaxToolRounds = 4,
-    int MaxValidationRetries = 2);
+    int MaxValidationRetries = 2,
+    int MaxToolCallsPerRound = 6,
+    int MaxTotalTokens = 32_000,
+    int MaxContextChars = 48_000,
+    TimeSpan? MaxTotalDuration = null);
 
 /// <summary>
 /// Deterministic planning state machine:

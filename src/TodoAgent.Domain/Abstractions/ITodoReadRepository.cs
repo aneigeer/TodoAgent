@@ -30,6 +30,10 @@ public interface ITodoReadRepository
         int limit = 50,
         CancellationToken cancellationToken = default);
 
+    Task<IReadOnlyList<TodoItem>> ListTasksByAssigneeAsync(
+        Guid assigneeId,
+        CancellationToken cancellationToken = default);
+
     Task<WorkloadSummary> GetWorkloadSummaryAsync(
         DateOnly today,
         Guid? assigneeId = null,

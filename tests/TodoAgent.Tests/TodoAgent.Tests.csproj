@@ -20,6 +20,7 @@
     <ProjectReference Include="..\..\src\TodoAgent.Domain\TodoAgent.Domain.csproj" />
     <ProjectReference Include="..\..\src\TodoAgent.Infrastructure\TodoAgent.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\TodoAgent.Agent\TodoAgent.Agent.csproj" />
+    <ProjectReference Include="..\..\src\TodoAgent.McpServer\TodoAgent.McpServer.csproj" />
     <ProjectReference Include="..\..\src\TodoAgent.Desktop\TodoAgent.Desktop.csproj" />
   </ItemGroup>
 

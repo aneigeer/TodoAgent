@@ -105,6 +105,64 @@ public sealed class OpenAiCompatibleLlmClientTests
         Assert.Contains("\"summary\":\"ok\"", response.Content, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task CompleteAsync_ShouldRejectTruncatedFinishReasonAndMissingMessageSafely()
+    {
+        using var lengthHandler = new StubHttpMessageHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                """{"model":"gpt-4o-mini","choices":[{"finish_reason":"length","message":{"role":"assistant","content":"{\"partial"}}]}""",
+                Encoding.UTF8,
+                "application/json"),
+        }));
+        using var http1 = new HttpClient(lengthHandler);
+        var client1 = new OpenAiCompatibleLlmClient(http1, new LlmClientOptions("https://api.example.com/v1", "gpt-4o-mini", "sk"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client1.CompleteAsync(new LlmCompletionRequest([new(LlmRole.User, "hi")], [])));
+
+        using var badShapeHandler = new StubHttpMessageHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"model":"gpt-4o-mini","choices":[{}]}""", Encoding.UTF8, "application/json"),
+        }));
+        using var http2 = new HttpClient(badShapeHandler);
+        var client2 = new OpenAiCompatibleLlmClient(http2, new LlmClientOptions("https://api.example.com/v1", "gpt-4o-mini", "sk"));
+        // Must throw JsonException (never KeyNotFoundException).
+        await Assert.ThrowsAsync<System.Text.Json.JsonException>(() =>
+            client2.CompleteAsync(new LlmCompletionRequest([new(LlmRole.User, "hi")], [])));
+    }
+
+    [Fact]
+    public async Task CompleteAsync_WithOnStreamChunk_ShouldParseSseEventsIncrementally()
+    {
+        var ssePayload =
+            "data: {\"model\":\"gpt-4o-mini\",\"choices\":[{\"delta\":{\"content\":\"{\\\"summary\\\":\\\"\"}}]}\n\n" +
+            "data: {\"model\":\"gpt-4o-mini\",\"choices\":[{\"delta\":{\"content\":\"ok\\\",\\\"actions\\\":[]}\"},\"finish_reason\":\"stop\"}]}\n\n" +
+            "data: [DONE]\n\n";
+
+        using var handler = new StubHttpMessageHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(ssePayload, Encoding.UTF8, "text/event-stream"),
+        }));
+        using var http = new HttpClient(handler);
+        var client = new OpenAiCompatibleLlmClient(http, new LlmClientOptions("https://api.example.com/v1", "gpt-4o-mini", "sk"));
+
+        var chunks = new List<string>();
+        var progress = new SyncProgress(c => chunks.Add(c));
+        var result = await client.CompleteAsync(new LlmCompletionRequest(
+            [new(LlmRole.User, "stream")],
+            Tools: [],
+            OnStreamChunk: progress));
+
+        Assert.Equal(2, chunks.Count);
+        Assert.Equal("""{"summary":"ok","actions":[]}""", result.Content);
+        Assert.Equal("stop", result.FinishReason);
+    }
+
+    private sealed class SyncProgress(Action<string> callback) : IProgress<string>
+    {
+        public void Report(string value) => callback(value);
+    }
+
     private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> handler)
         : HttpMessageHandler
     {

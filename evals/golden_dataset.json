@@ -1,0 +1,230 @@
+{
+  "version": "1.0",
+  "description": "Golden dataset for TodoAgent Hybrid Search (BM25 + Vector + RRF) and Agent Planning regression evaluation.",
+  "tasks": [
+    {
+      "id": "t01",
+      "title": "压测 SQLite FTS5 trigram 中英文全文检索性能",
+      "notes": "重点验证 BM25 相关性排序、trigram 索引构建耗时以及 1-2 字短词回退 LIKE 查询的 p95 延迟。",
+      "tags": ["sqlite", "search", "performance", "backend"],
+      "priority": 3
+    },
+    {
+      "id": "t02",
+      "title": "升级局域网同步主机为嵌入式 Kestrel HTTPS 与证书指纹绑定",
+      "notes": "移除手写 Socket HTTP 解析器，使用自签名 ECDSA P-256 证书和客户端 SHA-256 指纹校验防止中间人窃听。",
+      "tags": ["security", "tls", "kestrel", "sync"],
+      "priority": 3
+    },
+    {
+      "id": "t03",
+      "title": "使用 Windows DPAPI 与 AES-256-GCM 加密本地凭证配置文件",
+      "notes": "保护 settings.json 中的 API Key、配对码、会话 Token 和设备密钥，不再明文落盘。",
+      "tags": ["security", "dpapi", "encryption"],
+      "priority": 3
+    },
+    {
+      "id": "t04",
+      "title": "走查 Avalonia 深浅色主题在 1280x720 屏幕下的排版",
+      "notes": "检查侧栏标签、Diff 审核卡片、Undo Toast 与 Trace 折叠面板在不同分辨率下的文字截断问题。",
+      "tags": ["avalonia", "ui", "theme", "frontend"],
+      "priority": 2
+    },
+    {
+      "id": "t05",
+      "title": "设计并实现 TodoAgent MCP Server 只读工具协议",
+      "notes": "基于 JSON-RPC 2.0 stdio 协议暴露 search_tasks、list_overdue_tasks 与 get_workload_summary 给外部 IDE Agent。",
+      "tags": ["mcp", "agent", "architecture", "protocol"],
+      "priority": 2
+    },
+    {
+      "id": "t06",
+      "title": "优化本地 Whisper 离线语音转写模型缓存与完整性校验",
+      "notes": "下载 ggml-base.bin 时校验精确字节数与 SHA-256，复用 WhisperFactory 权重，合规 16kHz WAV 跳过重采样。",
+      "tags": ["whisper", "audio", "speech", "asr"],
+      "priority": 2
+    },
+    {
+      "id": "t07",
+      "title": "修复 C++ 音频编解码库内存泄漏与句柄释放问题",
+      "notes": "排查 WASAPI 录音异常退出后遗留的临时 wav 文件，增加启动自动清理与磁盘空间阈值保护。",
+      "tags": ["cpp", "audio", "memory", "bugfix"],
+      "priority": 2
+    },
+    {
+      "id": "t08",
+      "title": "补充 OpenTelemetry Span 埋点与 Token 成本核算",
+      "notes": "在 AgentLoopRunner 与 OpenAiCompatibleLlmClient 中使用 ActivitySource 与 Meter 记录耗时、重试与预算。",
+      "tags": ["otel", "observability", "agent", "metrics"],
+      "priority": 1
+    },
+    {
+      "id": "t09",
+      "title": "整理本周研发周报与里程碑复盘",
+      "notes": "汇总本周完成的 P0/P1 安全加固、并发锁修复以及下周 RAG 评测计划。",
+      "tags": ["weekly", "work", "report"],
+      "priority": 2
+    },
+    {
+      "id": "t10",
+      "title": "补交实验室报销单据与发票扫描件",
+      "notes": "核对 3 张纸质交通与书费发票并上传至学校财务报销系统。",
+      "tags": ["admin", "school", "finance"],
+      "priority": 1
+    },
+    {
+      "id": "t11",
+      "title": "实现混合检索 Hybrid Search 与 Reciprocal Rank Fusion 重排",
+      "notes": "结合 FTS5 BM25 词法召回与 256 维多语种向量余弦相似度，通过 RRF 融合提升长尾查询召回率。",
+      "tags": ["rag", "search", "embedding", "ai"],
+      "priority": 3
+    },
+    {
+      "id": "t12",
+      "title": "重构 AgentLoopRunner 支持并行 Tool Calling 与上下文窗口裁剪",
+      "notes": "加入全局耗时与 Token 熔断、单轮最多 6 个工具并发执行以及 SSE 流式响应回调。",
+      "tags": ["agent", "llm", "concurrency", "refactor"],
+      "priority": 3
+    },
+    {
+      "id": "t13",
+      "title": "为 GitHub Actions CI 增加代码覆盖率门禁与漏洞扫描",
+      "notes": "使用 XPlat Code Coverage 收集覆盖率，并集成 dotnet list package --vulnerable 与 Python 评测回归。",
+      "tags": ["ci", "devops", "testing", "security"],
+      "priority": 2
+    },
+    {
+      "id": "t14",
+      "title": "编写多阶段 Dockerfile 实现 Linux 无头 MCP 服务容器化",
+      "notes": "基于 mcr.microsoft.com/dotnet/sdk:8.0 构建精简运行镜像，在非 root 用户下运行 MCP Server。",
+      "tags": ["docker", "linux", "mcp", "deployment"],
+      "priority": 1
+    },
+    {
+      "id": "t15",
+      "title": "修复 SQLite WAL 模式下的 BEGIN IMMEDIATE 写锁争用",
+      "notes": "避免每次打开连接重复切换 journal_mode，并在所有写事务使用 BEGIN IMMEDIATE 防止升级锁冲突。",
+      "tags": ["sqlite", "concurrency", "database", "bugfix"],
+      "priority": 3
+    },
+    {
+      "id": "t16",
+      "title": "支持 Undo 历史持久化、冲突检测与 Redo 重做栈",
+      "notes": "撤回前校验数据库当前 UpdatedAt，防止领导按 Ctrl+Z 误覆盖下属通过局域网同步的最新进度。",
+      "tags": ["undo", "redo", "sync", "consistency"],
+      "priority": 2
+    }
+  ],
+  "search_queries": [
+    { "query": "SQLite FTS5 BM25 检索", "expected_ids": ["t01", "t11"] },
+    { "query": "Kestrel HTTPS 证书指纹", "expected_ids": ["t02"] },
+    { "query": "DPAPI 加密 settings.json 凭证", "expected_ids": ["t03"] },
+    { "query": "Avalonia 深浅色主题排版", "expected_ids": ["t04"] },
+    { "query": "MCP Server JSON-RPC stdio", "expected_ids": ["t05", "t14"] },
+    { "query": "Whisper SHA-256 离线语音模型", "expected_ids": ["t06"] },
+    { "query": "C++ 音频内存泄漏", "expected_ids": ["t07"] },
+    { "query": "OpenTelemetry Token 成本监控", "expected_ids": ["t08"] },
+    { "query": "周报", "expected_ids": ["t09"] },
+    { "query": "向量混合检索 RRF 召回", "expected_ids": ["t11", "t01"] },
+    { "query": "并行 Tool Calling 熔断", "expected_ids": ["t12"] },
+    { "query": "BEGIN IMMEDIATE 写锁 WAL", "expected_ids": ["t15"] }
+  ],
+  "agent_eval_cases": [
+    {
+      "name": "valid_overdue_triage",
+      "valid_task_ids": ["t01", "t02", "t09"],
+      "plan": {
+        "summary": "Reprioritize overdue search and TLS tasks",
+        "actions": [
+          { "type": "Update", "targetTaskId": "t01", "priority": "Urgent", "dueDate": "2026-12-18" },
+          { "type": "Update", "targetTaskId": "t02", "priority": "Urgent", "dueDate": "2026-12-18" }
+        ]
+      },
+      "expect_valid": true,
+      "prompt_tokens": 920,
+      "completion_tokens": 185,
+      "latency_ms": 412
+    },
+    {
+      "name": "hallucinated_task_id_blocked",
+      "valid_task_ids": ["t01", "t02"],
+      "plan": {
+        "summary": "Complete non-existent task",
+        "actions": [
+          { "type": "Complete", "targetTaskId": "t99_fake" }
+        ]
+      },
+      "expect_valid": false,
+      "prompt_tokens": 640,
+      "completion_tokens": 90,
+      "latency_ms": 280
+    },
+    {
+      "name": "mutually_exclusive_archive_then_update_blocked",
+      "valid_task_ids": ["t04"],
+      "plan": {
+        "summary": "Archive and edit same task",
+        "actions": [
+          { "type": "Archive", "targetTaskId": "t04" },
+          { "type": "Update", "targetTaskId": "t04", "title": "Edited after archive" }
+        ]
+      },
+      "expect_valid": false,
+      "prompt_tokens": 710,
+      "completion_tokens": 120,
+      "latency_ms": 345
+    },
+    {
+      "name": "meeting_create_only_plan",
+      "valid_task_ids": ["t01"],
+      "plan": {
+        "summary": "Create meeting action items",
+        "actions": [
+          { "type": "Create", "title": "提交混合检索评测报告", "priority": "High", "dueDate": "2026-12-20" },
+          { "type": "Create", "title": "验证 Kestrel TLS 证书指纹", "priority": "Urgent", "dueDate": "2026-12-19" }
+        ]
+      },
+      "expect_valid": true,
+      "prompt_tokens": 1150,
+      "completion_tokens": 230,
+      "latency_ms": 520
+    },
+    {
+      "name": "bulk_archive_limit_blocked",
+      "valid_task_ids": ["t01", "t02", "t03", "t04", "t05", "t06"],
+      "plan": {
+        "summary": "Archive six tasks",
+        "actions": [
+          { "type": "Archive", "targetTaskId": "t01" },
+          { "type": "Archive", "targetTaskId": "t02" },
+          { "type": "Archive", "targetTaskId": "t03" },
+          { "type": "Archive", "targetTaskId": "t04" },
+          { "type": "Archive", "targetTaskId": "t05" },
+          { "type": "Archive", "targetTaskId": "t06" }
+        ]
+      },
+      "expect_valid": false,
+      "prompt_tokens": 880,
+      "completion_tokens": 175,
+      "latency_ms": 390
+    },
+    {
+      "name": "split_subtasks_valid",
+      "valid_task_ids": ["t11"],
+      "plan": {
+        "summary": "Break down Hybrid Search into subtasks",
+        "actions": [
+          {
+            "type": "SplitSubtasks",
+            "targetTaskId": "t11",
+            "subTaskTitles": ["实现 FTS5 BM25 排序", "实现本地向量嵌入", "实现 RRF 融合重排"]
+          }
+        ]
+      },
+      "expect_valid": true,
+      "prompt_tokens": 790,
+      "completion_tokens": 160,
+      "latency_ms": 365
+    }
+  ]
+}

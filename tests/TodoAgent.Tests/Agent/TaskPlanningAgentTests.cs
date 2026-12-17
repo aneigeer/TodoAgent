@@ -283,6 +283,81 @@ public sealed class TaskPlanningAgentTests
         Assert.Contains(result.Trace.Steps, s => s.Kind == AgentTraceStepKind.Error && s.Name == nameof(System.Text.Json.JsonException));
     }
 
+    [Fact]
+    public async Task PlanAsync_WhenFirstRoundHasExactUsageAndSecondRoundEstimates_ShouldMarkTokensAsEstimated()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+
+        var mock = new ScriptedLlmClient(
+            _ => Task.FromResult(new LlmCompletionResponse(
+                null,
+                [new LlmToolCall("c1", "get_workload_summary", "{}")],
+                "mock-model",
+                Usage: new LlmUsage(100, 20, IsEstimated: false))),
+            _ => Task.FromResult(new LlmCompletionResponse(
+                """{"summary":"Done","actions":[]}""",
+                [],
+                "mock-model",
+                Usage: null))); // Missing usage -> falls back to estimation
+
+        var agent = new TaskPlanningAgent(mock, new TodoReadTools(repo), new ActionPlanValidator(repo));
+        var result = await agent.PlanAsync("Check workload");
+
+        Assert.True(result.Succeeded);
+        Assert.True(result.Trace.TokensAreEstimated);
+    }
+
+    [Fact]
+    public async Task PlanAsync_ShouldEnforceTokenBudgetAndCapToolCallsPerRound()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+
+        // 1. Per-round tool call cap (MaxToolCallsPerRound = 2, LLM requests 4)
+        var toolMock = new ScriptedLlmClient(
+            _ => Task.FromResult(new LlmCompletionResponse(
+                null,
+                [
+                    new LlmToolCall("t1", "get_workload_summary", "{}"),
+                    new LlmToolCall("t2", "list_overdue_tasks", "{}"),
+                    new LlmToolCall("t3", "search_tasks", "{\"query\":\"\"}"),
+                    new LlmToolCall("t4", "list_team_members", "{}"),
+                ],
+                "mock-model")),
+            _ => Task.FromResult(new LlmCompletionResponse("""{"summary":"Capped ok","actions":[]}""", [], "mock-model")));
+
+        var cappedAgent = new TaskPlanningAgent(
+            toolMock,
+            new TodoReadTools(repo),
+            new ActionPlanValidator(repo),
+            options: new TaskPlanningAgentOptions(MaxToolCallsPerRound: 2));
+
+        var cappedResult = await cappedAgent.PlanAsync("Inspect everything");
+        Assert.True(cappedResult.Succeeded);
+        Assert.Equal(2, cappedResult.Trace.Steps.Count(s => s.Kind == AgentTraceStepKind.ToolCall && s.Succeeded));
+        Assert.Equal(2, cappedResult.Trace.Steps.Count(s => s.Kind == AgentTraceStepKind.ToolCall && !s.Succeeded));
+
+        // 2. Global token budget circuit breaker
+        var heavyMock = new ScriptedLlmClient(
+            _ => Task.FromResult(new LlmCompletionResponse(
+                null,
+                [new LlmToolCall("h1", "get_workload_summary", "{}")],
+                "mock-model",
+                Usage: new LlmUsage(400, 300, IsEstimated: false))),
+            _ => Task.FromResult(new LlmCompletionResponse("""{"summary":"Should not reach","actions":[]}""", [], "mock-model")));
+
+        var budgetAgent = new TaskPlanningAgent(
+            heavyMock,
+            new TodoReadTools(repo),
+            new ActionPlanValidator(repo),
+            options: new TaskPlanningAgentOptions(MaxTotalTokens: 600));
+
+        var budgetResult = await budgetAgent.PlanAsync("Heavy run");
+        Assert.False(budgetResult.Succeeded);
+        Assert.Contains("token budget", budgetResult.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+    }
+
     private sealed class ScriptedLlmClient(params Func<LlmCompletionRequest, Task<LlmCompletionResponse>>[] handlers)
         : ILlmClient
     {

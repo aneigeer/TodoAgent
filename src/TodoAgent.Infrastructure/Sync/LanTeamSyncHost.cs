@@ -1,10 +1,16 @@
 using System.Collections.Concurrent;
 using System.Net;
-using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
-using Serilog;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using TodoAgent.Domain.Abstractions;
 using TodoAgent.Domain.Models;
 using TodoAgent.Domain.Team;
@@ -13,17 +19,22 @@ using TodoAgent.Domain.Validation;
 namespace TodoAgent.Infrastructure.Sync;
 
 /// <summary>
-/// Embedded zero-admin HTTP/1.1 JSON sync host built on <see cref="TcpListener"/>.
-/// Enforces strict credential separation, device-credential binding, pairing-code rate limiting,
-/// async request timeouts, bounded concurrency, and domain state-machine validation.
+/// Embedded zero-admin HTTPS/TLS LAN sync host powered by ASP.NET Core Kestrel.
+/// Provides RFC-compliant HTTP/1.1 (chunked transfer, Expect-continue, body limits),
+/// auto-generated self-signed ECDSA TLS with SHA-256 certificate fingerprinting,
+/// atomic BEGIN IMMEDIATE join (zero TOCTOU), TTL-bounded persisted sessions,
+/// optimistic-concurrency task updates (HTTP 409 on stale write), per-member revisions,
+/// bounded IP rate-limiting with periodic eviction, and graceful shutdown draining.
 /// </summary>
 public sealed class LanTeamSyncHost : IDisposable
 {
-    private const int MaxRequestBytes = 2 * 1024 * 1024;
+    private const long MaxRequestBytes = 2 * 1024 * 1024;
     private const int MinDeviceCredentialLength = 16;
     private const int DefaultMaxConcurrentConnections = 32;
     private const int DefaultMaxPairingFailures = 5;
+    private const int MaxTrackedIpEntries = 4096;
     private static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan DefaultSessionTtl = TimeSpan.FromDays(7);
     private static readonly TimeSpan PairingFailureWindow = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan BasePairingLockout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan MaxPairingLockout = TimeSpan.FromMinutes(10);
@@ -32,30 +43,33 @@ public sealed class LanTeamSyncHost : IDisposable
     private readonly ITodoRepository _repository;
     private readonly ITeamSyncSessionStore? _sessionStore;
     private readonly TimeProvider _timeProvider;
-    private readonly ILogger? _logger;
+    private readonly Serilog.ILogger? _logger;
     private readonly TimeSpan _requestTimeout;
+    private readonly TimeSpan _sessionTtl;
+    private readonly int _maxConcurrentConnections;
     private readonly int _maxPairingFailures;
-    private readonly SemaphoreSlim _connectionGate;
     private readonly object _sync = new();
 
-    // Fallback in-memory session storage when repository does not implement ITeamSyncSessionStore.
     private readonly ConcurrentDictionary<Guid, TeamSyncSessionRecord> _fallbackSessionsByMember = new();
     private readonly ConcurrentDictionary<string, PairingAttemptState> _pairingAttemptsByIp = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<Guid, long> _memberRevisions = new();
 
-    private TcpListener? _listener;
-    private CancellationTokenSource? _loopCts;
-    private Task? _acceptLoop;
-    private long _revision = 1;
+    private WebApplication? _app;
+    private X509Certificate2? _tlsCertificate;
+    private long _globalRevision = 1;
+    private long _rosterRevision = 1;
     private string _pairingCode = string.Empty;
+    private DateTimeOffset _lastIpEvictionUtc = DateTimeOffset.MinValue;
 
     public LanTeamSyncHost(
         ITodoRepository repository,
         TimeProvider? timeProvider = null,
-        ILogger? logger = null,
+        Serilog.ILogger? logger = null,
         ITeamSyncSessionStore? sessionStore = null,
         TimeSpan? requestTimeout = null,
         int maxConcurrentConnections = DefaultMaxConcurrentConnections,
-        int maxPairingFailures = DefaultMaxPairingFailures)
+        int maxPairingFailures = DefaultMaxPairingFailures,
+        TimeSpan? sessionTtl = null)
     {
         ArgumentNullException.ThrowIfNull(repository);
         _repository = repository;
@@ -63,8 +77,9 @@ public sealed class LanTeamSyncHost : IDisposable
         _timeProvider = timeProvider ?? TimeProvider.System;
         _logger = logger;
         _requestTimeout = requestTimeout is { } t && t > TimeSpan.Zero ? t : DefaultRequestTimeout;
+        _sessionTtl = sessionTtl is { } ttl && ttl > TimeSpan.Zero ? ttl : DefaultSessionTtl;
+        _maxConcurrentConnections = Math.Max(1, maxConcurrentConnections);
         _maxPairingFailures = Math.Max(1, maxPairingFailures);
-        _connectionGate = new SemaphoreSlim(Math.Max(1, maxConcurrentConnections), Math.Max(1, maxConcurrentConnections));
     }
 
     public event EventHandler<RemoteTaskUpdatedEventArgs>? RemoteTaskUpdated;
@@ -77,7 +92,9 @@ public sealed class LanTeamSyncHost : IDisposable
 
     public string PairingCode => _pairingCode;
 
-    public long CurrentRevision => Interlocked.Read(ref _revision);
+    public string CertificateFingerprint { get; private set; } = string.Empty;
+
+    public long CurrentRevision => Interlocked.Read(ref _globalRevision);
 
     public IReadOnlyList<string> AccessibleUrls => IsRunning ? LanNetworkHelper.GetBindableUrls(BoundPort) : [];
 
@@ -97,24 +114,60 @@ public sealed class LanTeamSyncHost : IDisposable
 
             _pairingCode = pairingCode.Trim();
             _pairingAttemptsByIp.Clear();
-            _listener = new TcpListener(IPAddress.Any, port);
-            _listener.Start();
-            BoundPort = ((IPEndPoint)_listener.LocalEndpoint).Port;
 
-            _loopCts = new CancellationTokenSource();
-            IsRunning = true;
-            var listener = _listener;
-            var token = _loopCts.Token;
-            _acceptLoop = Task.Run(() => AcceptLoopAsync(listener, token));
+            var (cert, fingerprint) = LanTlsCertificateHelper.CreateSelfSignedServerCertificate(_timeProvider.GetUtcNow());
+            _tlsCertificate = cert;
+            CertificateFingerprint = fingerprint;
+
+            var builder = WebApplication.CreateSlimBuilder();
+            builder.Logging.ClearProviders();
+            builder.WebHost.UseKestrel(options =>
+            {
+                options.AddServerHeader = false;
+                options.Limits.MaxRequestBodySize = MaxRequestBytes;
+                options.Limits.MaxConcurrentConnections = _maxConcurrentConnections;
+                options.Limits.RequestHeadersTimeout = _requestTimeout;
+                options.Limits.KeepAliveTimeout = _requestTimeout;
+                options.Listen(IPAddress.Any, port, listenOptions =>
+                {
+                    listenOptions.UseHttps(cert);
+                });
+            });
+
+            var app = builder.Build();
+            MapRoutes(app);
+
+            try
+            {
+                app.StartAsync().GetAwaiter().GetResult();
+                var addresses = app.Services.GetRequiredService<IServer>()
+                    .Features.Get<IServerAddressesFeature>()?.Addresses;
+                var boundUri = addresses?.Select(a => new Uri(a.Replace("[::]", "127.0.0.1", StringComparison.Ordinal)))
+                    .FirstOrDefault();
+                BoundPort = boundUri?.Port ?? port;
+                _app = app;
+                IsRunning = true;
+            }
+            catch
+            {
+                app.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                _tlsCertificate?.Dispose();
+                _tlsCertificate = null;
+                CertificateFingerprint = string.Empty;
+                throw;
+            }
         }
 
-        _logger?.Information("LAN Team Sync Host started on port {Port}", BoundPort);
+        _logger?.Information(
+            "LAN Team Sync Host (Kestrel HTTPS) started on port {Port} (CertSHA256={Fingerprint})",
+            BoundPort,
+            CertificateFingerprint);
     }
 
-    public void Stop()
+    public async Task StopAsync(CancellationToken cancellationToken = default)
     {
-        TcpListener? listener;
-        CancellationTokenSource? cts;
+        WebApplication? appToStop;
+        X509Certificate2? certToDispose;
 
         lock (_sync)
         {
@@ -124,31 +177,53 @@ public sealed class LanTeamSyncHost : IDisposable
             }
 
             IsRunning = false;
-            listener = _listener;
-            cts = _loopCts;
-            _listener = null;
-            _loopCts = null;
+            appToStop = _app;
+            certToDispose = _tlsCertificate;
+            _app = null;
+            _tlsCertificate = null;
+            CertificateFingerprint = string.Empty;
         }
 
-        cts?.Cancel();
-        try
+        if (appToStop is not null)
         {
-            listener?.Stop();
-        }
-        catch (SocketException)
-        {
-            // Ignore shutdown socket errors.
+            try
+            {
+                using var shutdownCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                shutdownCts.CancelAfter(TimeSpan.FromSeconds(5));
+                await appToStop.StopAsync(shutdownCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+            {
+                // Shutdown deadline elapsed.
+            }
+            finally
+            {
+                await appToStop.DisposeAsync().ConfigureAwait(false);
+            }
         }
 
-        cts?.Dispose();
-        _logger?.Information("LAN Team Sync Host stopped.");
+        certToDispose?.Dispose();
+        _logger?.Information("LAN Team Sync Host stopped cleanly.");
     }
 
-    public long NotifyLocalDataChanged() => Interlocked.Increment(ref _revision);
+    public void Stop() => StopAsync().GetAwaiter().GetResult();
 
-    /// <summary>
-    /// Allows the Leader to explicitly unbind a subordinate's device credential (e.g. after hardware replacement).
-    /// </summary>
+    public long NotifyLocalDataChanged(Guid? affectedAssigneeId = null)
+    {
+        var next = Interlocked.Increment(ref _globalRevision);
+        if (affectedAssigneeId is { } aid && aid != Guid.Empty)
+        {
+            _memberRevisions.AddOrUpdate(aid, next, (_, prev) => Math.Max(prev, next));
+        }
+        else
+        {
+            // Roster-wide or unassigned broadcast: advance global roster baseline for all members.
+            Interlocked.Exchange(ref _rosterRevision, next);
+        }
+
+        return next;
+    }
+
     public async Task RevokeMemberDeviceBindingAsync(Guid memberId, CancellationToken cancellationToken = default)
     {
         if (memberId == Guid.Empty)
@@ -169,504 +244,477 @@ public sealed class LanTeamSyncHost : IDisposable
     public void Dispose()
     {
         Stop();
-        _connectionGate.Dispose();
     }
 
-    private async Task AcceptLoopAsync(TcpListener listener, CancellationToken cancellationToken)
+    private void MapRoutes(WebApplication app)
     {
-        while (!cancellationToken.IsCancellationRequested)
+        app.MapGet("/api/health", HandleHealthAsync);
+        app.MapPost("/api/team/join", HandleJoinAsync);
+        app.MapGet("/api/sync/snapshot", HandleSnapshotAsync);
+        app.MapPost("/api/sync/task-update", HandleTaskUpdateAsync);
+    }
+
+    private async Task HandleHealthAsync(HttpContext context)
+    {
+        var remoteIp = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        var authOutcome = ValidatePairingCodeWithRateLimit(context.Request.Headers, remoteIp);
+        if (authOutcome == PairingCheckResult.LockedOut)
         {
-            TcpClient client;
-            try
-            {
-                client = await listener.AcceptTcpClientAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
-            catch (SocketException)
-            {
-                break;
-            }
-
-            if (!_connectionGate.Wait(0))
-            {
-                // Bounded concurrency guard: drop excess connections cleanly without unbounded task growth.
-                try
-                {
-                    await using var stream = client.GetStream();
-                    using var busyCts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
-                    await WriteJsonResponseAsync(
-                        stream,
-                        503,
-                        "Service Unavailable",
-                        new { error = "主机当前连接数已达上限，请稍后重试。" },
-                        busyCts.Token).ConfigureAwait(false);
-                }
-                catch
-                {
-                    // Ignore write errors while shedding load.
-                }
-                finally
-                {
-                    client.Dispose();
-                }
-
-                continue;
-            }
-
-            _ = Task.Run(() => HandleClientWithGateReleaseAsync(client, cancellationToken), CancellationToken.None);
+            await WriteJsonAsync(context, StatusCodes.Status429TooManyRequests, new { error = "配对码错误次数过多，已触发临时限流，请稍后再试。" })
+                .ConfigureAwait(false);
+            return;
         }
+
+        if (authOutcome != PairingCheckResult.Valid)
+        {
+            await WriteJsonAsync(context, StatusCodes.Status401Unauthorized, new { error = "配对码无效，请核对领导端显示的 6 位配对码。" })
+                .ConfigureAwait(false);
+            return;
+        }
+
+        var members = await _repository.ListTeamMembersAsync(activeOnly: true, context.RequestAborted).ConfigureAwait(false);
+        var leader = members.FirstOrDefault(m => m.IsLeader)?.Name ?? "领导端";
+        var info = new SyncServerInfo(leader, members.Count, CurrentRevision, "3.0-tls");
+        await WriteJsonAsync(context, StatusCodes.Status200OK, info).ConfigureAwait(false);
     }
 
-    private async Task HandleClientWithGateReleaseAsync(TcpClient client, CancellationToken cancellationToken)
+    private async Task HandleJoinAsync(HttpContext context)
     {
+        var remoteIp = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        var authOutcome = ValidatePairingCodeWithRateLimit(context.Request.Headers, remoteIp);
+        if (authOutcome == PairingCheckResult.LockedOut)
+        {
+            await WriteJsonAsync(context, StatusCodes.Status429TooManyRequests, new { error = "配对码错误次数过多，已触发临时限流，请稍后再试。" })
+                .ConfigureAwait(false);
+            return;
+        }
+
+        if (authOutcome != PairingCheckResult.Valid)
+        {
+            await WriteJsonAsync(context, StatusCodes.Status401Unauthorized, new { error = "配对码无效，无法加入团队。" })
+                .ConfigureAwait(false);
+            return;
+        }
+
+        SyncJoinRequest? joinReq;
         try
         {
-            await HandleClientAsync(client, cancellationToken).ConfigureAwait(false);
+            joinReq = await JsonSerializer.DeserializeAsync<SyncJoinRequest>(context.Request.Body, JsonOptions, context.RequestAborted)
+                .ConfigureAwait(false);
         }
-        finally
+        catch (JsonException)
+        {
+            await WriteJsonAsync(context, StatusCodes.Status400BadRequest, new { error = "Invalid JSON payload." })
+                .ConfigureAwait(false);
+            return;
+        }
+
+        if (joinReq is null || string.IsNullOrWhiteSpace(joinReq.MemberName))
+        {
+            await WriteJsonAsync(context, StatusCodes.Status400BadRequest, new { error = "请填写你的姓名后再加入团队。" })
+                .ConfigureAwait(false);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(joinReq.DeviceCredential)
+            || joinReq.DeviceCredential.Trim().Length < MinDeviceCredentialLength)
+        {
+            await WriteJsonAsync(context, StatusCodes.Status400BadRequest, new { error = "缺少有效的设备绑定凭证，无法加入团队。" })
+                .ConfigureAwait(false);
+            return;
+        }
+
+        var now = _timeProvider.GetUtcNow();
+        var expiresAt = now + _sessionTtl;
+        var deviceHash = TeamSyncMapper.ComputeCredentialHash(joinReq.DeviceCredential);
+        var sessionToken = LeaderPasscodeHasher.GenerateSessionToken();
+        var sessionTokenHash = TeamSyncMapper.ComputeCredentialHash(sessionToken);
+
+        AtomicJoinResult joinResult;
+        try
+        {
+            joinResult = await AtomicJoinAsync(
+                joinReq.MemberName.Trim(),
+                joinReq.Skills ?? [],
+                deviceHash,
+                sessionTokenHash,
+                now,
+                expiresAt,
+                context.RequestAborted).ConfigureAwait(false);
+        }
+        catch (DomainException ex)
+        {
+            await WriteJsonAsync(context, StatusCodes.Status400BadRequest, new { error = ex.Message }).ConfigureAwait(false);
+            return;
+        }
+
+        if (joinResult.Outcome == AtomicJoinOutcome.LeaderImpersonationBlocked)
+        {
+            await WriteJsonAsync(
+                context,
+                StatusCodes.Status403Forbidden,
+                new { error = "该姓名为团队领导账号，外部设备不可通过下属配对码冒充领导身份。" }).ConfigureAwait(false);
+            return;
+        }
+
+        if (joinResult.Outcome == AtomicJoinOutcome.BoundToAnotherDevice || joinResult.Member is null)
+        {
+            await WriteJsonAsync(
+                context,
+                StatusCodes.Status403Forbidden,
+                new { error = "该成员身份已绑定其他设备，禁止同名接管；如需更换设备，请由领导端重置绑定。" }).ConfigureAwait(false);
+            return;
+        }
+
+        var member = joinResult.Member;
+        var nextRev = NotifyLocalDataChanged();
+
+        // Fire subscriber notifications AFTER HTTP 200 is flushed so listener errors never disrupt the client response.
+        context.Response.OnCompleted(() =>
         {
             try
             {
-                _connectionGate.Release();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Host disposed during shutdown.
-            }
-        }
-    }
-
-    private async Task HandleClientAsync(TcpClient client, CancellationToken cancellationToken)
-    {
-        using (client)
-        {
-            var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "unknown";
-            using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            requestCts.CancelAfter(_requestTimeout);
-            var reqToken = requestCts.Token;
-
-            try
-            {
-                await using var stream = client.GetStream();
-                var request = await ReadHttpRequestAsync(stream, reqToken).ConfigureAwait(false);
-                if (request is null)
-                {
-                    return;
-                }
-
-                await RouteRequestAsync(stream, request, remoteIp, reqToken).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException)
-            {
-                // Client disconnected normally or async request timeout elapsed.
+                RemoteMemberJoined?.Invoke(this, new RemoteMemberJoinedEventArgs(member.Id, member.Name));
             }
             catch (Exception ex)
             {
-                _logger?.Warning(ex, "Unhandled error while serving LAN sync request");
+                _logger?.Warning(ex, "RemoteMemberJoined subscriber threw an exception");
             }
-        }
+
+            return Task.CompletedTask;
+        });
+
+        await WriteJsonAsync(
+            context,
+            StatusCodes.Status200OK,
+            new SyncJoinResponse(member.Id, member.Name, sessionToken, joinResult.LeaderName, nextRev)).ConfigureAwait(false);
     }
 
-    private async Task RouteRequestAsync(
-        NetworkStream stream,
-        ParsedHttpRequest req,
-        string remoteIp,
-        CancellationToken cancellationToken)
+    private async Task HandleSnapshotAsync(HttpContext context)
     {
-        // 1. Pairing-code gated endpoints: health & subordinate device-bound registration.
-        if (req.Method == "GET" && req.Path.Equals("/api/health", StringComparison.OrdinalIgnoreCase))
-        {
-            var authOutcome = ValidatePairingCodeWithRateLimit(req.Headers, remoteIp);
-            if (authOutcome == PairingCheckResult.LockedOut)
-            {
-                await WriteJsonResponseAsync(
-                    stream,
-                    429,
-                    "Too Many Requests",
-                    new { error = "配对码错误次数过多，已触发临时限流，请稍后再试。" },
-                    cancellationToken).ConfigureAwait(false);
-                return;
-            }
-
-            if (authOutcome != PairingCheckResult.Valid)
-            {
-                await WriteUnauthorizedAsync(stream, "配对码无效，请核对领导端显示的 6 位配对码。", cancellationToken).ConfigureAwait(false);
-                return;
-            }
-
-            var members = await _repository.ListTeamMembersAsync(activeOnly: true, cancellationToken).ConfigureAwait(false);
-            var leader = members.FirstOrDefault(m => m.IsLeader)?.Name ?? "领导端";
-            var info = new SyncServerInfo(leader, members.Count, CurrentRevision, "2.1");
-            await WriteJsonResponseAsync(stream, 200, "OK", info, cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        if (req.Method == "POST" && req.Path.Equals("/api/team/join", StringComparison.OrdinalIgnoreCase))
-        {
-            var authOutcome = ValidatePairingCodeWithRateLimit(req.Headers, remoteIp);
-            if (authOutcome == PairingCheckResult.LockedOut)
-            {
-                await WriteJsonResponseAsync(
-                    stream,
-                    429,
-                    "Too Many Requests",
-                    new { error = "配对码错误次数过多，已触发临时限流，请稍后再试。" },
-                    cancellationToken).ConfigureAwait(false);
-                return;
-            }
-
-            if (authOutcome != PairingCheckResult.Valid)
-            {
-                await WriteUnauthorizedAsync(stream, "配对码无效，无法加入团队。", cancellationToken).ConfigureAwait(false);
-                return;
-            }
-
-            SyncJoinRequest? joinReq;
-            try
-            {
-                joinReq = JsonSerializer.Deserialize<SyncJoinRequest>(req.Body, JsonOptions);
-            }
-            catch (JsonException)
-            {
-                await WriteJsonResponseAsync(stream, 400, "Bad Request", new { error = "Invalid JSON payload." }, cancellationToken)
-                    .ConfigureAwait(false);
-                return;
-            }
-
-            if (joinReq is null || string.IsNullOrWhiteSpace(joinReq.MemberName))
-            {
-                await WriteJsonResponseAsync(stream, 400, "Bad Request", new { error = "请填写你的姓名后再加入团队。" }, cancellationToken)
-                    .ConfigureAwait(false);
-                return;
-            }
-
-            if (string.IsNullOrWhiteSpace(joinReq.DeviceCredential)
-                || joinReq.DeviceCredential.Trim().Length < MinDeviceCredentialLength)
-            {
-                await WriteJsonResponseAsync(
-                    stream,
-                    400,
-                    "Bad Request",
-                    new { error = "缺少有效的设备绑定凭证，无法加入团队。" },
-                    cancellationToken).ConfigureAwait(false);
-                return;
-            }
-
-            var requestedName = joinReq.MemberName.Trim();
-            var deviceHash = TeamSyncMapper.ComputeCredentialHash(joinReq.DeviceCredential);
-            var members = await _repository.ListTeamMembersAsync(activeOnly: false, cancellationToken).ConfigureAwait(false);
-            var existing = members.FirstOrDefault(m => string.Equals(m.Name, requestedName, StringComparison.OrdinalIgnoreCase));
-
-            // Critical security boundary: external clients can NEVER join or impersonate a Leader via pairing code.
-            if (existing is { IsLeader: true })
-            {
-                await WriteJsonResponseAsync(
-                    stream,
-                    403,
-                    "Forbidden",
-                    new { error = "该姓名为团队领导账号，外部设备不可通过下属配对码冒充领导身份。" },
-                    cancellationToken).ConfigureAwait(false);
-                return;
-            }
-
-            // Anti-takeover boundary: if this subordinate name is already bound to another device, reject takeover.
-            if (existing is not null)
-            {
-                var existingBinding = await GetSessionByMemberIdAsync(existing.Id, cancellationToken).ConfigureAwait(false);
-                if (existingBinding is not null
-                    && !FixedTimeEqualsAscii(existingBinding.DeviceCredentialHash, deviceHash))
-                {
-                    await WriteJsonResponseAsync(
-                        stream,
-                        403,
-                        "Forbidden",
-                        new { error = "该成员身份已绑定其他设备，禁止同名接管；如需更换设备，请由领导端重置绑定。" },
-                        cancellationToken).ConfigureAwait(false);
-                    return;
-                }
-            }
-
-            TeamMember member;
-            try
-            {
-                if (existing is not null)
-                {
-                    var skills = joinReq.Skills is { Count: > 0 } ? joinReq.Skills : existing.Skills;
-                    existing.UpdateProfile(existing.Name, TeamRole.Member, skills, isActive: true);
-                    member = existing;
-                }
-                else
-                {
-                    member = TeamMember.Create(requestedName, TeamRole.Member, _timeProvider.GetUtcNow(), joinReq.Skills);
-                }
-
-                await _repository.UpsertTeamMemberAsync(member, cancellationToken).ConfigureAwait(false);
-            }
-            catch (DomainException ex)
-            {
-                await WriteJsonResponseAsync(stream, 400, "Bad Request", new { error = ex.Message }, cancellationToken)
-                    .ConfigureAwait(false);
-                return;
-            }
-
-            // Issue fresh 256-bit session token and overwrite previous session hash for this member (invalidating old sessions).
-            var sessionToken = LeaderPasscodeHasher.GenerateSessionToken();
-            var sessionTokenHash = TeamSyncMapper.ComputeCredentialHash(sessionToken);
-            var sessionRecord = new TeamSyncSessionRecord(
-                member.Id,
-                deviceHash,
-                sessionTokenHash,
-                _timeProvider.GetUtcNow());
-            await UpsertSessionAsync(sessionRecord, cancellationToken).ConfigureAwait(false);
-
-            var nextRev = NotifyLocalDataChanged();
-            var leaderName = members.FirstOrDefault(m => m.IsLeader)?.Name ?? "领导";
-            RemoteMemberJoined?.Invoke(this, new RemoteMemberJoinedEventArgs(member.Id, member.Name));
-
-            await WriteJsonResponseAsync(
-                stream,
-                200,
-                "OK",
-                new SyncJoinResponse(member.Id, member.Name, sessionToken, leaderName, nextRev),
-                cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        // 2. Member-token gated endpoints: caller identity comes EXCLUSIVELY from persisted server-issued session token.
-        var authenticatedMember = await AuthenticateMemberTokenAsync(req.Headers, cancellationToken).ConfigureAwait(false);
+        var authenticatedMember = await AuthenticateMemberTokenAsync(context.Request.Headers, context.RequestAborted)
+            .ConfigureAwait(false);
         if (authenticatedMember is null)
         {
-            await WriteUnauthorizedAsync(stream, "成员会话凭证无效或已过期，请重新加入团队。", cancellationToken).ConfigureAwait(false);
+            await WriteJsonAsync(
+                context,
+                StatusCodes.Status401Unauthorized,
+                new { error = "成员会话凭证无效或已过期，请重新加入团队。" }).ConfigureAwait(false);
             return;
         }
 
-        if (req.Method == "GET" && req.Path.Equals("/api/sync/snapshot", StringComparison.OrdinalIgnoreCase))
+        var memberRev = GetEffectiveMemberRevision(authenticatedMember.Id);
+        if (context.Request.Query.TryGetValue("since", out var sinceValues)
+            && long.TryParse(sinceValues.FirstOrDefault(), out var sinceRev)
+            && sinceRev == memberRev)
         {
-            var currentRev = CurrentRevision;
-            if (req.Query.TryGetValue("since", out var sinceText)
-                && long.TryParse(sinceText, out var sinceRev)
-                && sinceRev == currentRev)
-            {
-                var unchanged = new SyncSnapshotResponse(currentRev, Unchanged: true, [], []);
-                await WriteJsonResponseAsync(stream, 200, "OK", unchanged, cancellationToken).ConfigureAwait(false);
-                return;
-            }
-
-            var members = await _repository.ListTeamMembersAsync(activeOnly: true, cancellationToken).ConfigureAwait(false);
-            var allTasks = await _repository.ListAllTasksAsync(cancellationToken).ConfigureAwait(false);
-
-            // Strictly scope to tasks assigned to the authenticated subordinate only.
-            var scopedTasks = allTasks.Where(t => t.AssigneeId == authenticatedMember.Id).ToList();
-
-            var snapshot = new SyncSnapshotResponse(
-                Revision: currentRev,
-                Unchanged: false,
-                Members: members.Select(TeamSyncMapper.ToDto).ToList(),
-                Tasks: scopedTasks.Select(TeamSyncMapper.ToDto).ToList());
-
-            await WriteJsonResponseAsync(stream, 200, "OK", snapshot, cancellationToken).ConfigureAwait(false);
+            var unchanged = new SyncSnapshotResponse(memberRev, Unchanged: true, [], []);
+            await WriteJsonAsync(context, StatusCodes.Status200OK, unchanged).ConfigureAwait(false);
             return;
         }
 
-        if (req.Method == "POST" && req.Path.Equals("/api/sync/task-update", StringComparison.OrdinalIgnoreCase))
+        var members = await _repository.ListTeamMembersAsync(activeOnly: true, context.RequestAborted).ConfigureAwait(false);
+        // Scoped SQL query instead of loading the entire database into memory.
+        var scopedTasks = await _repository.ListTasksByAssigneeAsync(authenticatedMember.Id, context.RequestAborted)
+            .ConfigureAwait(false);
+
+        var snapshot = new SyncSnapshotResponse(
+            Revision: memberRev,
+            Unchanged: false,
+            Members: members.Select(TeamSyncMapper.ToDto).ToList(),
+            Tasks: scopedTasks.Select(TeamSyncMapper.ToDto).ToList());
+
+        await WriteJsonAsync(context, StatusCodes.Status200OK, snapshot).ConfigureAwait(false);
+    }
+
+    private async Task HandleTaskUpdateAsync(HttpContext context)
+    {
+        var authenticatedMember = await AuthenticateMemberTokenAsync(context.Request.Headers, context.RequestAborted)
+            .ConfigureAwait(false);
+        if (authenticatedMember is null)
         {
-            SyncTaskUpdateRequest? updateReq;
-            try
-            {
-                updateReq = JsonSerializer.Deserialize<SyncTaskUpdateRequest>(req.Body, JsonOptions);
-            }
-            catch (JsonException)
-            {
-                await WriteJsonResponseAsync(stream, 400, "Bad Request", new { error = "Invalid JSON payload." }, cancellationToken)
-                    .ConfigureAwait(false);
-                return;
-            }
+            await WriteJsonAsync(
+                context,
+                StatusCodes.Status401Unauthorized,
+                new { error = "成员会话凭证无效或已过期，请重新加入团队。" }).ConfigureAwait(false);
+            return;
+        }
 
-            if (updateReq?.Task is null)
-            {
-                await WriteJsonResponseAsync(stream, 400, "Bad Request", new { error = "Missing task payload." }, cancellationToken)
-                    .ConfigureAwait(false);
-                return;
-            }
+        SyncTaskUpdateRequest? updateReq;
+        try
+        {
+            updateReq = await JsonSerializer.DeserializeAsync<SyncTaskUpdateRequest>(
+                context.Request.Body, JsonOptions, context.RequestAborted).ConfigureAwait(false);
+        }
+        catch (JsonException)
+        {
+            await WriteJsonAsync(context, StatusCodes.Status400BadRequest, new { error = "Invalid JSON payload." })
+                .ConfigureAwait(false);
+            return;
+        }
 
-            if (!Enum.IsDefined(updateReq.Task.Status))
-            {
-                await WriteJsonResponseAsync(
-                    stream,
-                    400,
-                    "Bad Request",
-                    new { error = $"非法的任务状态值：{(int)updateReq.Task.Status}。" },
-                    cancellationToken).ConfigureAwait(false);
-                return;
-            }
+        if (updateReq?.Task is null)
+        {
+            await WriteJsonAsync(context, StatusCodes.Status400BadRequest, new { error = "Missing task payload." })
+                .ConfigureAwait(false);
+            return;
+        }
 
-            if (!Enum.IsDefined(updateReq.Task.Priority))
-            {
-                await WriteJsonResponseAsync(
-                    stream,
-                    400,
-                    "Bad Request",
-                    new { error = $"非法的任务优先级值：{(int)updateReq.Task.Priority}。" },
-                    cancellationToken).ConfigureAwait(false);
-                return;
-            }
+        if (!Enum.IsDefined(updateReq.Task.Status))
+        {
+            await WriteJsonAsync(
+                context,
+                StatusCodes.Status400BadRequest,
+                new { error = $"非法的任务状态值：{(int)updateReq.Task.Status}。" }).ConfigureAwait(false);
+            return;
+        }
 
-            TodoItem incoming;
-            try
-            {
-                incoming = TeamSyncMapper.FromDto(updateReq.Task);
-            }
-            catch (DomainException ex)
-            {
-                await WriteJsonResponseAsync(stream, 400, "Bad Request", new { error = ex.Message }, cancellationToken)
-                    .ConfigureAwait(false);
-                return;
-            }
+        if (!Enum.IsDefined(updateReq.Task.Priority))
+        {
+            await WriteJsonAsync(
+                context,
+                StatusCodes.Status400BadRequest,
+                new { error = $"非法的任务优先级值：{(int)updateReq.Task.Priority}。" }).ConfigureAwait(false);
+            return;
+        }
 
-            var existing = await _repository.GetByIdAsync(incoming.Id, cancellationToken).ConfigureAwait(false);
-            var serverNow = _timeProvider.GetUtcNow();
+        TodoItem incoming;
+        try
+        {
+            incoming = TeamSyncMapper.FromDto(updateReq.Task);
+        }
+        catch (DomainException ex)
+        {
+            await WriteJsonAsync(context, StatusCodes.Status400BadRequest, new { error = ex.Message }).ConfigureAwait(false);
+            return;
+        }
 
-            try
+        var existing = await _repository.GetByIdAsync(incoming.Id, context.RequestAborted).ConfigureAwait(false);
+        var serverNow = _timeProvider.GetUtcNow();
+
+        try
+        {
+            if (existing is null)
             {
-                if (existing is null)
+                if (!TodoItem.CanTransition(TodoStatus.Pending, incoming.Status))
                 {
-                    if (!TodoItem.CanTransition(TodoStatus.Pending, incoming.Status))
-                    {
-                        throw new DomainException(
-                            "INVALID_STATUS_TRANSITION",
-                            $"Cannot create task directly in status {incoming.Status}.");
-                    }
-
-                    var effectiveUpdatedAt = incoming.UpdatedAt > serverNow ? incoming.UpdatedAt : serverNow;
-
-                    // Subordinate may only create personal tasks assigned to themselves (never impersonating delegation).
-                    var personalTask = TodoItem.Rehydrate(
-                        incoming.Id,
-                        incoming.Title,
-                        incoming.Notes,
-                        incoming.Status,
-                        incoming.Priority,
-                        incoming.DueDate,
-                        incoming.Tags,
-                        incoming.SubTasks,
-                        incoming.CreatedAt,
-                        effectiveUpdatedAt,
-                        incoming.Status == TodoStatus.Completed ? serverNow : null,
-                        authenticatedMember.Id,
-                        authenticatedMember.Name,
-                        assignedById: null,
-                        assignedByName: null);
-
-                    await _repository.UpsertSnapshotAsync(personalTask, cancellationToken).ConfigureAwait(false);
-                    incoming = personalTask;
+                    throw new DomainException(
+                        "INVALID_STATUS_TRANSITION",
+                        $"Cannot create task directly in status {incoming.Status}.");
                 }
-                else
-                {
-                    if (existing.AssigneeId != authenticatedMember.Id)
-                    {
-                        await WriteJsonResponseAsync(stream, 403, "Forbidden", new { error = "只能更新指派给自己的任务。" }, cancellationToken)
-                            .ConfigureAwait(false);
-                        return;
-                    }
 
-                    if (!existing.CanTransitionTo(incoming.Status))
-                    {
-                        throw new DomainException(
-                            "INVALID_STATUS_TRANSITION",
-                            $"Cannot transition task from {existing.Status} to {incoming.Status}.");
-                    }
-
-                    var effectiveUpdatedAt = serverNow;
-                    if (incoming.UpdatedAt > effectiveUpdatedAt)
-                    {
-                        effectiveUpdatedAt = incoming.UpdatedAt;
-                    }
-
-                    if (effectiveUpdatedAt <= existing.UpdatedAt)
-                    {
-                        effectiveUpdatedAt = existing.UpdatedAt.AddTicks(1);
-                    }
-
-                    var completedAt = incoming.Status switch
-                    {
-                        TodoStatus.Completed => existing.Status == TodoStatus.Completed
-                            ? (existing.CompletedAt ?? serverNow)
-                            : serverNow,
-                        TodoStatus.Pending or TodoStatus.InProgress => null,
-                        _ => existing.CompletedAt,
-                    };
-
-                    // Protect Leader-delegated metadata from subordinate tampering.
-                    var sanitized = TodoItem.Rehydrate(
-                        existing.Id,
-                        existing.IsDelegated ? existing.Title : incoming.Title,
-                        incoming.Notes,
-                        incoming.Status,
-                        existing.IsDelegated ? existing.Priority : incoming.Priority,
-                        existing.IsDelegated ? existing.DueDate : incoming.DueDate,
-                        incoming.Tags,
-                        incoming.SubTasks,
-                        existing.CreatedAt,
-                        effectiveUpdatedAt,
-                        completedAt,
-                        existing.AssigneeId,
-                        existing.AssigneeName,
-                        existing.AssignedById,
-                        existing.AssignedByName);
-
-                    await _repository.UpsertSnapshotAsync(sanitized, cancellationToken).ConfigureAwait(false);
-                    incoming = sanitized;
-                }
-            }
-            catch (DomainException ex)
-            {
-                await WriteJsonResponseAsync(stream, 400, "Bad Request", new { error = ex.Message }, cancellationToken)
-                    .ConfigureAwait(false);
-                return;
-            }
-
-            var nextRev = NotifyLocalDataChanged();
-            RemoteTaskUpdated?.Invoke(
-                this,
-                new RemoteTaskUpdatedEventArgs(
-                    authenticatedMember.Id,
-                    authenticatedMember.Name,
+                // Server-authoritative timestamp: never trust client wall-clock time.
+                var personalTask = TodoItem.Rehydrate(
                     incoming.Id,
                     incoming.Title,
-                    incoming.Status));
+                    incoming.Notes,
+                    incoming.Status,
+                    incoming.Priority,
+                    incoming.DueDate,
+                    incoming.Tags,
+                    incoming.SubTasks,
+                    serverNow,
+                    serverNow,
+                    incoming.Status == TodoStatus.Completed ? serverNow : null,
+                    authenticatedMember.Id,
+                    authenticatedMember.Name,
+                    assignedById: null,
+                    assignedByName: null);
 
-            await WriteJsonResponseAsync(
-                stream,
-                200,
-                "OK",
-                new SyncTaskUpdateResponse(true, nextRev, "已同步到领导端", incoming.UpdatedAt),
-                cancellationToken).ConfigureAwait(false);
+                await _repository.UpsertSnapshotAsync(personalTask, context.RequestAborted).ConfigureAwait(false);
+                incoming = personalTask;
+            }
+            else
+            {
+                if (existing.AssigneeId != authenticatedMember.Id)
+                {
+                    await WriteJsonAsync(context, StatusCodes.Status403Forbidden, new { error = "只能更新指派给自己的任务。" })
+                        .ConfigureAwait(false);
+                    return;
+                }
+
+                // Optimistic concurrency guard: reject stale writes with HTTP 409 Conflict to prevent Lost Updates.
+                if (updateReq.ExpectedUpdatedAt is { } expectedUpdatedAt
+                    && existing.UpdatedAt != expectedUpdatedAt.ToUniversalTime())
+                {
+                    await WriteJsonAsync(
+                        context,
+                        StatusCodes.Status409Conflict,
+                        new
+                        {
+                            error = $"任务「{existing.Title}」已在服务端被更新，请先同步最新快照后再提交修改。",
+                            serverUpdatedAt = existing.UpdatedAt,
+                        }).ConfigureAwait(false);
+                    return;
+                }
+
+                if (!existing.CanTransitionTo(incoming.Status))
+                {
+                    throw new DomainException(
+                        "INVALID_STATUS_TRANSITION",
+                        $"Cannot transition task from {existing.Status} to {incoming.Status}.");
+                }
+
+                // Server-authoritative strictly monotonic timestamp (immune to client clock skew).
+                var effectiveUpdatedAt = serverNow > existing.UpdatedAt
+                    ? serverNow
+                    : existing.UpdatedAt.AddTicks(1);
+
+                var completedAt = incoming.Status switch
+                {
+                    TodoStatus.Completed => existing.Status == TodoStatus.Completed
+                        ? (existing.CompletedAt ?? serverNow)
+                        : serverNow,
+                    TodoStatus.Pending or TodoStatus.InProgress => null,
+                    _ => existing.CompletedAt,
+                };
+
+                var sanitized = TodoItem.Rehydrate(
+                    existing.Id,
+                    existing.IsDelegated ? existing.Title : incoming.Title,
+                    incoming.Notes,
+                    incoming.Status,
+                    existing.IsDelegated ? existing.Priority : incoming.Priority,
+                    existing.IsDelegated ? existing.DueDate : incoming.DueDate,
+                    incoming.Tags,
+                    incoming.SubTasks,
+                    existing.CreatedAt,
+                    effectiveUpdatedAt,
+                    completedAt,
+                    existing.AssigneeId,
+                    existing.AssigneeName,
+                    existing.AssignedById,
+                    existing.AssignedByName);
+
+                await _repository.UpsertSnapshotAsync(sanitized, context.RequestAborted).ConfigureAwait(false);
+                incoming = sanitized;
+            }
+        }
+        catch (DomainException ex)
+        {
+            await WriteJsonAsync(context, StatusCodes.Status400BadRequest, new { error = ex.Message }).ConfigureAwait(false);
             return;
         }
 
-        await WriteJsonResponseAsync(stream, 404, "Not Found", new { error = "Endpoint not found." }, cancellationToken)
-            .ConfigureAwait(false);
+        var nextRev = NotifyLocalDataChanged(authenticatedMember.Id);
+        var updatedCopy = incoming;
+        context.Response.OnCompleted(() =>
+        {
+            try
+            {
+                RemoteTaskUpdated?.Invoke(
+                    this,
+                    new RemoteTaskUpdatedEventArgs(
+                        authenticatedMember.Id,
+                        authenticatedMember.Name,
+                        updatedCopy.Id,
+                        updatedCopy.Title,
+                        updatedCopy.Status));
+            }
+            catch (Exception ex)
+            {
+                _logger?.Warning(ex, "RemoteTaskUpdated subscriber threw an exception");
+            }
+
+            return Task.CompletedTask;
+        });
+
+        await WriteJsonAsync(
+            context,
+            StatusCodes.Status200OK,
+            new SyncTaskUpdateResponse(true, nextRev, "已同步到领导端", updatedCopy.UpdatedAt)).ConfigureAwait(false);
+    }
+
+    private long GetEffectiveMemberRevision(Guid memberId)
+    {
+        var rosterRev = Interlocked.Read(ref _rosterRevision);
+        return _memberRevisions.TryGetValue(memberId, out var memberRev)
+            ? Math.Max(rosterRev, memberRev)
+            : rosterRev;
+    }
+
+    private async Task<AtomicJoinResult> AtomicJoinAsync(
+        string requestedName,
+        IReadOnlyList<string> skills,
+        string deviceHash,
+        string sessionTokenHash,
+        DateTimeOffset now,
+        DateTimeOffset expiresAt,
+        CancellationToken cancellationToken)
+    {
+        if (_sessionStore is not null)
+        {
+            return await _sessionStore.AtomicJoinSubordinateAsync(
+                requestedName,
+                skills,
+                deviceHash,
+                sessionTokenHash,
+                now,
+                expiresAt,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        // Fallback serialized path when non-SQLite mock repository is used.
+        var members = await _repository.ListTeamMembersAsync(activeOnly: false, cancellationToken).ConfigureAwait(false);
+        var leaderName = members.FirstOrDefault(m => m.IsLeader)?.Name ?? "领导";
+        var existing = members.FirstOrDefault(m => string.Equals(m.Name, requestedName, StringComparison.OrdinalIgnoreCase));
+        if (existing is { IsLeader: true })
+        {
+            return new AtomicJoinResult(AtomicJoinOutcome.LeaderImpersonationBlocked, null, leaderName);
+        }
+
+        if (existing is not null
+            && _fallbackSessionsByMember.TryGetValue(existing.Id, out var binding)
+            && !FixedTimeEqualsAscii(binding.DeviceCredentialHash, deviceHash))
+        {
+            return new AtomicJoinResult(AtomicJoinOutcome.BoundToAnotherDevice, null, leaderName);
+        }
+
+        TeamMember member;
+        if (existing is not null)
+        {
+            existing.UpdateProfile(existing.Name, TeamRole.Member, skills.Count > 0 ? skills : existing.Skills, true);
+            member = existing;
+        }
+        else
+        {
+            member = TeamMember.Create(requestedName, TeamRole.Member, now, skills);
+        }
+
+        await _repository.UpsertTeamMemberAsync(member, cancellationToken).ConfigureAwait(false);
+        _fallbackSessionsByMember[member.Id] = new TeamSyncSessionRecord(member.Id, deviceHash, sessionTokenHash, now, expiresAt);
+        return new AtomicJoinResult(AtomicJoinOutcome.Succeeded, member, leaderName);
     }
 
     private async Task<TeamMember?> AuthenticateMemberTokenAsync(
-        Dictionary<string, string> headers,
+        IHeaderDictionary headers,
         CancellationToken cancellationToken)
     {
-        if (!headers.TryGetValue(TeamSyncMapper.MemberTokenHeader, out var token) || string.IsNullOrWhiteSpace(token))
+        var token = headers[TeamSyncMapper.MemberTokenHeader].FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(token))
         {
             return null;
         }
 
         var tokenHash = TeamSyncMapper.ComputeCredentialHash(token);
-        var session = await GetSessionByTokenHashAsync(tokenHash, cancellationToken).ConfigureAwait(false);
+        TeamSyncSessionRecord? session;
+        if (_sessionStore is not null)
+        {
+            session = await _sessionStore.GetSessionByTokenHashAsync(tokenHash, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            session = _fallbackSessionsByMember.Values.FirstOrDefault(s => FixedTimeEqualsAscii(s.SessionTokenHash, tokenHash));
+        }
+
         if (session is null)
+        {
+            return null;
+        }
+
+        // Enforce real session token TTL expiration.
+        var now = _timeProvider.GetUtcNow();
+        if (session.ExpiresAt is { } expiresAt && now >= expiresAt)
         {
             return null;
         }
@@ -675,44 +723,12 @@ public sealed class LanTeamSyncHost : IDisposable
         return member is { IsActive: true, IsLeader: false } ? member : null;
     }
 
-    private Task<TeamSyncSessionRecord?> GetSessionByMemberIdAsync(Guid memberId, CancellationToken cancellationToken)
-    {
-        if (_sessionStore is not null)
-        {
-            return _sessionStore.GetSessionByMemberIdAsync(memberId, cancellationToken);
-        }
-
-        return Task.FromResult(_fallbackSessionsByMember.TryGetValue(memberId, out var session) ? session : null);
-    }
-
-    private Task<TeamSyncSessionRecord?> GetSessionByTokenHashAsync(string tokenHash, CancellationToken cancellationToken)
-    {
-        if (_sessionStore is not null)
-        {
-            return _sessionStore.GetSessionByTokenHashAsync(tokenHash, cancellationToken);
-        }
-
-        var match = _fallbackSessionsByMember.Values.FirstOrDefault(s =>
-            FixedTimeEqualsAscii(s.SessionTokenHash, tokenHash));
-        return Task.FromResult(match);
-    }
-
-    private Task UpsertSessionAsync(TeamSyncSessionRecord session, CancellationToken cancellationToken)
-    {
-        if (_sessionStore is not null)
-        {
-            return _sessionStore.UpsertSessionAsync(session, cancellationToken);
-        }
-
-        _fallbackSessionsByMember[session.MemberId] = session;
-        return Task.CompletedTask;
-    }
-
-    private PairingCheckResult ValidatePairingCodeWithRateLimit(Dictionary<string, string> headers, string remoteIp)
+    private PairingCheckResult ValidatePairingCodeWithRateLimit(IHeaderDictionary headers, string remoteIp)
     {
         var now = _timeProvider.GetUtcNow();
-        var state = _pairingAttemptsByIp.GetOrAdd(remoteIp, _ => new PairingAttemptState());
+        EvictStaleIpEntriesIfNeeded(now);
 
+        var state = _pairingAttemptsByIp.GetOrAdd(remoteIp, _ => new PairingAttemptState());
         lock (state)
         {
             if (state.LockedUntilUtc > now)
@@ -749,9 +765,42 @@ public sealed class LanTeamSyncHost : IDisposable
         }
     }
 
-    private bool IsPairingCodeValid(Dictionary<string, string> headers)
+    private void EvictStaleIpEntriesIfNeeded(DateTimeOffset now)
     {
-        if (!headers.TryGetValue(TeamSyncMapper.PairingCodeHeader, out var provided) || string.IsNullOrEmpty(provided))
+        if (_pairingAttemptsByIp.Count < 64 && now - _lastIpEvictionUtc < PairingFailureWindow)
+        {
+            return;
+        }
+
+        _lastIpEvictionUtc = now;
+        var staleThreshold = now - (PairingFailureWindow * 2);
+        foreach (var (ip, entry) in _pairingAttemptsByIp)
+        {
+            bool shouldRemove;
+            lock (entry)
+            {
+                shouldRemove = entry.LockedUntilUtc <= now && entry.LastFailureUtc < staleThreshold;
+            }
+
+            if (shouldRemove)
+            {
+                _pairingAttemptsByIp.TryRemove(ip, out _);
+            }
+        }
+
+        if (_pairingAttemptsByIp.Count > MaxTrackedIpEntries)
+        {
+            foreach (var ip in _pairingAttemptsByIp.Keys.Take(_pairingAttemptsByIp.Count - MaxTrackedIpEntries))
+            {
+                _pairingAttemptsByIp.TryRemove(ip, out _);
+            }
+        }
+    }
+
+    private bool IsPairingCodeValid(IHeaderDictionary headers)
+    {
+        var provided = headers[TeamSyncMapper.PairingCodeHeader].FirstOrDefault();
+        if (string.IsNullOrEmpty(provided))
         {
             return false;
         }
@@ -767,161 +816,11 @@ public sealed class LanTeamSyncHost : IDisposable
                && CryptographicOperations.FixedTimeEquals(expectedBytes, actualBytes);
     }
 
-    private static Task WriteUnauthorizedAsync(NetworkStream stream, string message, CancellationToken cancellationToken) =>
-        WriteJsonResponseAsync(stream, 401, "Unauthorized", new { error = message }, cancellationToken);
-
-    private static async Task<ParsedHttpRequest?> ReadHttpRequestAsync(
-        NetworkStream stream,
-        CancellationToken cancellationToken)
+    private static Task WriteJsonAsync<T>(HttpContext context, int statusCode, T payload)
     {
-        var buffer = new byte[4096];
-        using var headerMs = new MemoryStream();
-        var headerEndIndex = -1;
-
-        while (headerEndIndex < 0)
-        {
-            var bytesRead = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-            if (bytesRead == 0)
-            {
-                return null;
-            }
-
-            headerMs.Write(buffer, 0, bytesRead);
-            if (headerMs.Length > 32 * 1024)
-            {
-                return null;
-            }
-
-            headerEndIndex = FindHeaderDelimiter(headerMs.GetBuffer(), (int)headerMs.Length);
-        }
-
-        var allBytes = headerMs.GetBuffer();
-        var totalBuffered = (int)headerMs.Length;
-        var headerText = Encoding.ASCII.GetString(allBytes, 0, headerEndIndex);
-        var lines = headerText.Split("\r\n", StringSplitOptions.None);
-        if (lines.Length == 0)
-        {
-            return null;
-        }
-
-        var requestLineParts = lines[0].Split(' ', 3);
-        if (requestLineParts.Length < 2)
-        {
-            return null;
-        }
-
-        var method = requestLineParts[0].ToUpperInvariant();
-        var rawTarget = requestLineParts[1];
-        var (path, query) = ParseTarget(rawTarget);
-
-        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        for (var i = 1; i < lines.Length; i++)
-        {
-            var colon = lines[i].IndexOf(':');
-            if (colon > 0)
-            {
-                headers[lines[i][..colon].Trim()] = lines[i][(colon + 1)..].Trim();
-            }
-        }
-
-        var contentLength = 0;
-        if (headers.TryGetValue("Content-Length", out var lenText))
-        {
-            if (!int.TryParse(lenText, out contentLength))
-            {
-                return null;
-            }
-        }
-
-        if (contentLength < 0 || contentLength > MaxRequestBytes)
-        {
-            return null;
-        }
-
-        var bodyStart = headerEndIndex + 4;
-        var alreadyReadBody = Math.Max(0, totalBuffered - bodyStart);
-        var bodyBytes = new byte[contentLength];
-
-        if (alreadyReadBody > 0 && contentLength > 0)
-        {
-            var toCopy = Math.Min(alreadyReadBody, contentLength);
-            Buffer.BlockCopy(allBytes, bodyStart, bodyBytes, 0, toCopy);
-        }
-
-        var offset = Math.Min(alreadyReadBody, contentLength);
-        while (offset < contentLength)
-        {
-            var read = await stream.ReadAsync(bodyBytes.AsMemory(offset, contentLength - offset), cancellationToken)
-                .ConfigureAwait(false);
-            if (read == 0)
-            {
-                // Reject truncated HTTP bodies when the peer disconnects before sending Content-Length bytes.
-                return null;
-            }
-
-            offset += read;
-        }
-
-        var body = contentLength > 0 ? Encoding.UTF8.GetString(bodyBytes, 0, offset) : string.Empty;
-        return new ParsedHttpRequest(method, path, query, headers, body);
-    }
-
-    private static int FindHeaderDelimiter(byte[] data, int length)
-    {
-        for (var i = 0; i <= length - 4; i++)
-        {
-            if (data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n')
-            {
-                return i;
-            }
-        }
-
-        return -1;
-    }
-
-    private static (string Path, Dictionary<string, string> Query) ParseTarget(string rawTarget)
-    {
-        var query = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var qIndex = rawTarget.IndexOf('?');
-        if (qIndex < 0)
-        {
-            return (rawTarget, query);
-        }
-
-        var path = rawTarget[..qIndex];
-        var queryString = rawTarget[(qIndex + 1)..];
-        foreach (var pair in queryString.Split('&', StringSplitOptions.RemoveEmptyEntries))
-        {
-            var eq = pair.IndexOf('=');
-            if (eq > 0)
-            {
-                var key = Uri.UnescapeDataString(pair[..eq]);
-                var val = Uri.UnescapeDataString(pair[(eq + 1)..]);
-                query[key] = val;
-            }
-        }
-
-        return (path, query);
-    }
-
-    private static async Task WriteJsonResponseAsync<T>(
-        NetworkStream stream,
-        int statusCode,
-        string reasonPhrase,
-        T payload,
-        CancellationToken cancellationToken)
-    {
-        var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(payload, JsonOptions);
-        var headerText =
-            $"HTTP/1.1 {statusCode} {reasonPhrase}\r\n" +
-            "Content-Type: application/json; charset=utf-8\r\n" +
-            $"Content-Length: {jsonBytes.Length}\r\n" +
-            "Connection: close\r\n\r\n";
-
-        var headerBytes = Encoding.ASCII.GetBytes(headerText);
-        await stream.WriteAsync(headerBytes, cancellationToken).ConfigureAwait(false);
-        await stream.WriteAsync(jsonBytes, cancellationToken).ConfigureAwait(false);
-        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        context.Response.StatusCode = statusCode;
+        context.Response.ContentType = "application/json; charset=utf-8";
+        return JsonSerializer.SerializeAsync(context.Response.Body, payload, JsonOptions, context.RequestAborted);
     }
 
     private enum PairingCheckResult
@@ -939,11 +838,4 @@ public sealed class LanTeamSyncHost : IDisposable
 
         public DateTimeOffset LockedUntilUtc { get; set; } = DateTimeOffset.MinValue;
     }
-
-    private sealed record ParsedHttpRequest(
-        string Method,
-        string Path,
-        Dictionary<string, string> Query,
-        Dictionary<string, string> Headers,
-        string Body);
 }

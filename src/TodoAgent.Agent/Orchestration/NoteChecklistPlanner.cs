@@ -52,36 +52,26 @@ internal static partial class NoteChecklistPlanner
         try
         {
             token.ThrowIfCancellationRequested();
-            IEnumerable<string> candidates;
-            if (client is DemoLlmClient)
+            // The model can only suggest strings. Task identity and action types are assigned locally.
+            var request = new LlmCompletionRequest(
+                [new(LlmRole.System, Instruction), new(LlmRole.User, text)],
+                Tools: [],
+                ResponseFormatJsonObject: true);
+            var response = await client.CompleteAsync(request, token).ConfigureAwait(false);
+            usage = response.Usage;
+            var jsonPayload = ActionPlanValidator.ExtractJsonObject(response.Content ?? string.Empty);
+            using var document = JsonDocument.Parse(jsonPayload);
+            var root = document.RootElement;
+            if (response.HasToolCalls || root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array
+                || items.EnumerateArray().Any(i => i.ValueKind != JsonValueKind.String))
             {
-                candidates = ExtractLines(text);
-                steps.Add(new(1, AgentTraceStepKind.ToolCall, "本地分句", sw.ElapsedMilliseconds,
-                    "便签文本", "按换行和标点整理", true));
+                return Fail("模型未返回有效的待办列表，请重新提取。");
             }
-            else
-            {
-                // The model can only suggest strings. Task identity and action types are assigned locally.
-                var request = new LlmCompletionRequest(
-                    [new(LlmRole.System, Instruction), new(LlmRole.User, text)],
-                    Tools: [],
-                    ResponseFormatJsonObject: true);
-                var response = await client.CompleteAsync(request, token).ConfigureAwait(false);
-                usage = response.Usage;
-                var jsonPayload = ActionPlanValidator.ExtractJsonObject(response.Content ?? string.Empty);
-                using var document = JsonDocument.Parse(jsonPayload);
-                var root = document.RootElement;
-                if (response.HasToolCalls || root.ValueKind != JsonValueKind.Object
-                    || !root.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array
-                    || items.EnumerateArray().Any(i => i.ValueKind != JsonValueKind.String))
-                {
-                    return Fail("模型未返回有效的待办列表，请重新提取。");
-                }
 
-                candidates = items.EnumerateArray().Select(i => i.GetString()!).ToArray();
-                steps.Add(new(1, AgentTraceStepKind.LlmCall, "提取待办", sw.ElapsedMilliseconds,
-                    "便签文本", "已收到候选待办", true));
-            }
+            IEnumerable<string> candidates = items.EnumerateArray().Select(i => i.GetString()!).ToArray();
+            steps.Add(new(1, AgentTraceStepKind.LlmCall, "提取待办", sw.ElapsedMilliseconds,
+                "便签文本", "已收到候选待办", true));
 
             var seen = task.SubTasks.Select(s => s.Title).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var titles = candidates.Select(s => s.Trim())
@@ -124,7 +114,7 @@ internal static partial class NoteChecklistPlanner
         }
     }
 
-    private static IEnumerable<string> ExtractLines(string text)
+    internal static IEnumerable<string> ExtractLines(string text)
     {
         foreach (var line in text.Split(['\r', '\n', '。', '；', ';', '！'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
         {

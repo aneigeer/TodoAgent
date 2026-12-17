@@ -29,7 +29,8 @@ public sealed record LlmCompletionRequest(
     IReadOnlyList<LlmMessage> Messages,
     IReadOnlyList<LlmToolDefinition> Tools,
     double Temperature = 0.2,
-    bool ResponseFormatJsonObject = false);
+    bool ResponseFormatJsonObject = false,
+    IProgress<string>? OnStreamChunk = null);
 
 public sealed record LlmUsage(
     int PromptTokens,
@@ -40,7 +41,8 @@ public sealed record LlmCompletionResponse(
     string? Content,
     IReadOnlyList<LlmToolCall> ToolCalls,
     string ModelName,
-    LlmUsage? Usage = null)
+    LlmUsage? Usage = null,
+    string? FinishReason = null)
 {
     public bool HasToolCalls => ToolCalls.Count > 0;
 }

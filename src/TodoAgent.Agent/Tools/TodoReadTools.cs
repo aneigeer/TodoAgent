@@ -3,6 +3,7 @@ using System.Text.Json;
 using TodoAgent.Agent.Llm;
 using TodoAgent.Domain.Abstractions;
 using TodoAgent.Domain.Models;
+using TodoAgent.Domain.Search;
 using TodoAgent.Domain.Validation;
 
 namespace TodoAgent.Agent.Tools;
@@ -21,12 +22,17 @@ public sealed class TodoReadTools
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly ITodoReadRepository _readRepository;
+    private readonly IHybridSearchService? _hybridSearch;
     private readonly TimeProvider _timeProvider;
 
-    public TodoReadTools(ITodoReadRepository readRepository, TimeProvider? timeProvider = null)
+    public TodoReadTools(
+        ITodoReadRepository readRepository,
+        TimeProvider? timeProvider = null,
+        IHybridSearchService? hybridSearch = null)
     {
         ArgumentNullException.ThrowIfNull(readRepository);
         _readRepository = readRepository;
+        _hybridSearch = hybridSearch;
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
@@ -149,6 +155,35 @@ public sealed class TodoReadTools
             }
         }
 
+        if (_hybridSearch is not null && !string.IsNullOrWhiteSpace(query))
+        {
+            var hits = await _hybridSearch
+                .SearchHybridAsync(query, limit, includeArchived, cancellationToken)
+                .ConfigureAwait(false);
+
+            var hybridPayload = JsonSerializer.Serialize(
+                new
+                {
+                    query,
+                    mode = "hybrid_rrf_bm25_vector",
+                    count = hits.Count,
+                    tasks = hits.Select(h => new
+                    {
+                        score = h.Score,
+                        lexicalScore = h.LexicalScore,
+                        vectorScore = h.VectorScore,
+                        matchReason = h.MatchReason,
+                        task = ProjectTask(h.Task),
+                    }).ToList(),
+                },
+                JsonOptions);
+
+            return new ToolExecutionResult(
+                Succeeded: true,
+                JsonPayload: hybridPayload,
+                OutputSummary: $"Hybrid RRF returned {hits.Count} task(s) (query=\"{query}\")");
+        }
+
         var tasks = await _readRepository
             .SearchAsync(query, limit, includeArchived, cancellationToken)
             .ConfigureAwait(false);
@@ -157,6 +192,7 @@ public sealed class TodoReadTools
             new
             {
                 query,
+                mode = "lexical_bm25",
                 count = tasks.Count,
                 tasks = tasks.Select(ProjectTask).ToList(),
             },

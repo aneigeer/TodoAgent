@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>TodoAgent.McpServer</AssemblyName>
+    <RootNamespace>TodoAgent.McpServer</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\TodoAgent.Domain\TodoAgent.Domain.csproj" />
+    <ProjectReference Include="..\TodoAgent.Agent\TodoAgent.Agent.csproj" />
+    <ProjectReference Include="..\TodoAgent.Infrastructure\TodoAgent.Infrastructure.csproj" />
+  </ItemGroup>
+
+</Project>

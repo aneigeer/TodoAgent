@@ -19,7 +19,9 @@ public sealed class SpeechServiceFactory : ISpeechServiceFactory, IDisposable
 {
     private readonly AppSettingsStore _settingsStore;
     private readonly ILogger? _logger;
-    private readonly HttpClient _httpClient = new();
+    private readonly HttpClient _httpClient = new(
+        new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(2) },
+        disposeHandler: true);
 
     public SpeechServiceFactory(
         AppSettingsStore settingsStore,

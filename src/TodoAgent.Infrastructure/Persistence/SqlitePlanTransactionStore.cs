@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Serilog;
 using TodoAgent.Domain.Agent;
@@ -6,15 +8,17 @@ using TodoAgent.Domain.Models;
 using TodoAgent.Domain.Team;
 using TodoAgent.Domain.Undo;
 using TodoAgent.Domain.Validation;
+using TodoAgent.Infrastructure.Sync;
 
 namespace TodoAgent.Infrastructure.Persistence;
 
 /// <summary>
-/// Executes atomic multi-entity SQLite transactions: AI action plan application,
-/// undo batch restoration, and LAN sync snapshot application.
+/// Executes atomic BEGIN IMMEDIATE multi-entity SQLite transactions: AI action plan application,
+/// optimistic-concurrency-protected Undo/Redo restoration, undo history persistence, and LAN sync snapshots.
 /// </summary>
 internal sealed class SqlitePlanTransactionStore
 {
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly SqliteConnectionContext _context;
     private readonly ILogger? _logger;
 
@@ -48,9 +52,7 @@ internal sealed class SqlitePlanTransactionStore
 
         var result = await _context.ExecuteAsync(async connection =>
         {
-            await using var transaction = (SqliteTransaction)await connection
-                .BeginTransactionAsync(cancellationToken)
-                .ConfigureAwait(false);
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
 
             try
             {
@@ -167,11 +169,13 @@ internal sealed class SqlitePlanTransactionStore
 
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
+                var expectedPostUpdatedAt = workingItems.ToDictionary(kv => kv.Key, kv => kv.Value.UpdatedAt);
                 var undoBatch = UndoBatch.Create(
                     description: $"Applied AI plan ({actionsToApply.Count} {(actionsToApply.Count == 1 ? "change" : "changes")})",
                     createdAt: now,
                     previousStates: preChangeSnapshots.Values,
-                    createdTaskIds: createdTaskIds);
+                    createdTaskIds: createdTaskIds,
+                    expectedCurrentUpdatedAt: expectedPostUpdatedAt);
 
                 return new ApplyPlanResult(
                     plan.PlanId,
@@ -206,12 +210,25 @@ internal sealed class SqlitePlanTransactionStore
 
         await _context.ExecuteAsync(async connection =>
         {
-            await using var transaction = (SqliteTransaction)await connection
-                .BeginTransactionAsync(cancellationToken)
-                .ConfigureAwait(false);
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
 
             try
             {
+                // Optimistic concurrency guard: prevent Undo from silently clobbering newer updates (e.g., from LAN sync).
+                foreach (var (taskId, expectedUpdatedAt) in batch.ExpectedCurrentUpdatedAt)
+                {
+                    var current = await SqliteTodoTaskStore
+                        .GetByIdInternalAsync(connection, transaction, taskId, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (current is not null && current.UpdatedAt != expectedUpdatedAt.ToUniversalTime())
+                    {
+                        throw new DomainException(
+                            "UNDO_CONFLICT",
+                            $"任务「{current.Title}」在此次操作后已被更新（例如收到协作成员进度同步），已中止撤回以避免覆盖最新进度。");
+                    }
+                }
+
                 foreach (var createdId in batch.CreatedTaskIds)
                 {
                     await SqliteTodoTaskStore.DeleteItemByIdInternalAsync(connection, transaction, createdId, cancellationToken)
@@ -257,9 +274,7 @@ internal sealed class SqlitePlanTransactionStore
 
         await _context.ExecuteAsync(async connection =>
         {
-            await using var transaction = (SqliteTransaction)await connection
-                .BeginTransactionAsync(cancellationToken)
-                .ConfigureAwait(false);
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
 
             try
             {
@@ -293,4 +308,207 @@ internal sealed class SqlitePlanTransactionStore
             }
         }, cancellationToken).ConfigureAwait(false);
     }
+
+    public async Task SavePendingAgentRunAsync(
+        Guid runId,
+        string planJson,
+        string traceJson,
+        DateTimeOffset now,
+        CancellationToken cancellationToken = default)
+    {
+        await _context.ExecuteAsync(async connection =>
+        {
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
+            try
+            {
+                await using (var delCmd = connection.CreateCommand())
+                {
+                    delCmd.Transaction = transaction;
+                    delCmd.CommandText = "DELETE FROM agent_runs WHERE status = 'pending'";
+                    await delCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                await using (var insCmd = connection.CreateCommand())
+                {
+                    insCmd.Transaction = transaction;
+                    insCmd.CommandText = """
+                        INSERT INTO agent_runs (run_id, status, plan_json, trace_json, updated_at)
+                        VALUES (@run_id, 'pending', @plan_json, @trace_json, @updated_at)
+                        """;
+                    insCmd.Parameters.AddWithValue("@run_id", runId.ToString("D"));
+                    insCmd.Parameters.AddWithValue("@plan_json", planJson);
+                    insCmd.Parameters.AddWithValue("@trace_json", traceJson);
+                    insCmd.Parameters.AddWithValue("@updated_at", now.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                    await insCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<(Guid RunId, string PlanJson, string TraceJson)?> LoadLatestPendingAgentRunAsync(
+        CancellationToken cancellationToken = default)
+    {
+        return await _context.ExecuteAsync(async connection =>
+        {
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT run_id, plan_json, trace_json
+                FROM agent_runs
+                WHERE status = 'pending'
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """;
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return ((Guid, string, string)?)null;
+            }
+
+            return (Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2));
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task ClearPendingAgentRunsAsync(CancellationToken cancellationToken = default)
+    {
+        await _context.ExecuteAsync(async connection =>
+        {
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
+            try
+            {
+                await using var cmd = connection.CreateCommand();
+                cmd.Transaction = transaction;
+                cmd.CommandText = "DELETE FROM agent_runs WHERE status = 'pending'";
+                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<(IReadOnlyList<UndoBatch> UndoStack, IReadOnlyList<UndoBatch> RedoStack)> LoadUndoHistoryAsync(
+        CancellationToken cancellationToken = default)
+    {
+        return await _context.ExecuteAsync(async connection =>
+        {
+            var undoList = new List<UndoBatch>();
+            var redoList = new List<UndoBatch>();
+
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT stack_kind, batch_json
+                FROM undo_history
+                ORDER BY stack_kind ASC, sort_order ASC
+                """;
+
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var kind = reader.GetString(0);
+                var json = reader.GetString(1);
+                var dto = JsonSerializer.Deserialize<PersistedUndoBatchDto>(json, JsonOptions);
+                if (dto is null) continue;
+
+                var batch = UndoBatch.Create(
+                    dto.Description,
+                    dto.CreatedAt,
+                    previousStates: dto.PreviousStates.Select(TeamSyncMapper.FromDto),
+                    createdTaskIds: dto.CreatedTaskIds,
+                    expectedCurrentUpdatedAt: dto.ExpectedCurrentUpdatedAt,
+                    batchId: dto.BatchId);
+
+                if (string.Equals(kind, "redo", StringComparison.OrdinalIgnoreCase))
+                {
+                    redoList.Add(batch);
+                }
+                else
+                {
+                    undoList.Add(batch);
+                }
+            }
+
+            return ((IReadOnlyList<UndoBatch>)undoList, (IReadOnlyList<UndoBatch>)redoList);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task SaveUndoHistoryAsync(
+        IReadOnlyList<UndoBatch> undoStack,
+        IReadOnlyList<UndoBatch> redoStack,
+        CancellationToken cancellationToken = default)
+    {
+        await _context.ExecuteAsync(async connection =>
+        {
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
+            try
+            {
+                await using (var delCmd = connection.CreateCommand())
+                {
+                    delCmd.Transaction = transaction;
+                    delCmd.CommandText = "DELETE FROM undo_history";
+                    await delCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                await InsertStackAsync(connection, transaction, "undo", undoStack, cancellationToken).ConfigureAwait(false);
+                await InsertStackAsync(connection, transaction, "redo", redoStack, cancellationToken).ConfigureAwait(false);
+
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task InsertStackAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string stackKind,
+        IReadOnlyList<UndoBatch> batches,
+        CancellationToken cancellationToken)
+    {
+        for (var i = 0; i < batches.Count; i++)
+        {
+            var batch = batches[i];
+            var dto = new PersistedUndoBatchDto(
+                batch.BatchId,
+                batch.Description,
+                batch.CreatedAt,
+                batch.PreviousStates.Select(TeamSyncMapper.ToDto).ToList(),
+                [.. batch.CreatedTaskIds],
+                batch.ExpectedCurrentUpdatedAt.ToDictionary(kv => kv.Key, kv => kv.Value));
+
+            await using var cmd = connection.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.CommandText = """
+                INSERT INTO undo_history (entry_id, stack_kind, sort_order, batch_json, created_at)
+                VALUES (@entry_id, @stack_kind, @sort_order, @batch_json, @created_at)
+                """;
+            cmd.Parameters.AddWithValue("@entry_id", $"{stackKind}:{batch.BatchId:D}:{i}");
+            cmd.Parameters.AddWithValue("@stack_kind", stackKind);
+            cmd.Parameters.AddWithValue("@sort_order", i);
+            cmd.Parameters.AddWithValue("@batch_json", JsonSerializer.Serialize(dto, JsonOptions));
+            cmd.Parameters.AddWithValue("@created_at", batch.CreatedAt.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private sealed record PersistedUndoBatchDto(
+        Guid BatchId,
+        string Description,
+        DateTimeOffset CreatedAt,
+        List<SyncTaskDto> PreviousStates,
+        List<Guid> CreatedTaskIds,
+        Dictionary<Guid, DateTimeOffset> ExpectedCurrentUpdatedAt);
 }

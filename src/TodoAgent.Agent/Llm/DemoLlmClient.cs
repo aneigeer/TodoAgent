@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using TodoAgent.Agent.Orchestration;
+using TodoAgent.Domain.Team;
 using TodoAgent.Domain.Validation;
 
 namespace TodoAgent.Agent.Llm;
@@ -29,13 +31,76 @@ public sealed class DemoLlmClient : ILlmClient
         ArgumentNullException.ThrowIfNull(request);
         cancellationToken.ThrowIfCancellationRequested();
 
+        var systemPrompt = request.Messages
+            .FirstOrDefault(m => m.Role == LlmRole.System)?.Content ?? string.Empty;
         var userPrompt = request.Messages
             .FirstOrDefault(m => m.Role == LlmRole.User)?.Content ?? string.Empty;
 
         var toolMessages = request.Messages.Where(m => m.Role == LlmRole.Tool).ToList();
         var promptEstimate = EstimateTokens(request.Messages);
+        var today = DomainRules.GetLocalToday(_timeProvider);
 
-        // Round 1: always invoke real read-only tools to inspect live database context.
+        // Mode 1: Note checklist extraction via unified ILlmClient contract.
+        if (systemPrompt.Contains("""{"items":["step"]}""", StringComparison.Ordinal))
+        {
+            var items = NoteChecklistPlanner.ExtractLines(userPrompt).ToArray();
+            var checklistJson = JsonSerializer.Serialize(new { items });
+            return Task.FromResult(new LlmCompletionResponse(
+                Content: checklistJson,
+                ToolCalls: [],
+                ModelName: ModelName,
+                Usage: new LlmUsage(promptEstimate, EstimateTextTokens(checklistJson), IsEstimated: true),
+                FinishReason: "stop"));
+        }
+
+        // Mode 2: Meeting transcript extraction via unified ILlmClient contract.
+        if (userPrompt.Contains("<meeting_transcript>", StringComparison.Ordinal))
+        {
+            var transcript = ExtractXmlTag(userPrompt, "meeting_transcript") ?? userPrompt;
+            var teamMembers = ParseTeamMembersFromSystemPrompt(systemPrompt);
+            var meetingJson = MeetingTranscriptPlanner.BuildDemoPlanJson(transcript.Trim(), today, teamMembers);
+            return Task.FromResult(new LlmCompletionResponse(
+                Content: meetingJson,
+                ToolCalls: [],
+                ModelName: ModelName,
+                Usage: new LlmUsage(promptEstimate, EstimateTextTokens(meetingJson), IsEstimated: true),
+                FinishReason: "stop"));
+        }
+
+        // Mode 3: Team delegation via standard multi-turn Tool Calling (get_team_workload).
+        if (systemPrompt.Contains("Team Delegation Planner", StringComparison.Ordinal))
+        {
+            if (toolMessages.Count == 0)
+            {
+                var delegationCalls = new List<LlmToolCall>
+                {
+                    new("demo_delegation_1", "get_team_workload", "{}"),
+                };
+                var callEstimate = delegationCalls.Sum(c => EstimateTextTokens(c.Name + c.ArgumentsJson));
+                return Task.FromResult(new LlmCompletionResponse(
+                    Content: null,
+                    ToolCalls: delegationCalls,
+                    ModelName: ModelName,
+                    Usage: new LlmUsage(promptEstimate, callEstimate, IsEstimated: true),
+                    FinishReason: "tool_calls"));
+            }
+
+            var workloadPayload = toolMessages.LastOrDefault(m => m.ToolName == "get_team_workload")?.Content ?? "{}";
+            var members = TeamDelegationPlanner.ParseWorkloadSnapshots(workloadPayload);
+            var leaderName = ExtractLeaderNameFromSystemPrompt(systemPrompt);
+            var delegationJson = members.Count == 0
+                ? """{"summary":"当前团队还没有配置成员。","actions":[]}"""
+                : TeamDelegationPlanner.BuildDemoDelegationJson(userPrompt.Trim(), leaderName, members, today);
+
+            return Task.FromResult(new LlmCompletionResponse(
+                Content: delegationJson,
+                ToolCalls: [],
+                ModelName: ModelName,
+                Usage: new LlmUsage(promptEstimate, EstimateTextTokens(delegationJson), IsEstimated: true),
+                FinishReason: "stop"));
+        }
+
+        // Mode 4: Standard task planning multi-turn Tool Calling.
         if (toolMessages.Count == 0)
         {
             var calls = BuildInitialToolCalls(userPrompt);
@@ -44,11 +109,10 @@ public sealed class DemoLlmClient : ILlmClient
                 Content: null,
                 ToolCalls: calls,
                 ModelName: ModelName,
-                Usage: new LlmUsage(promptEstimate, toolEstimate, IsEstimated: true)));
+                Usage: new LlmUsage(promptEstimate, toolEstimate, IsEstimated: true),
+                FinishReason: "tool_calls"));
         }
 
-        // Round 2: synthesize a grounded ActionPlan JSON from the real tool outputs.
-        var today = DomainRules.GetLocalToday(_timeProvider);
         var overdueTasks = ParseTasksFromTool(toolMessages, "list_overdue_tasks");
         var allTasks = ParseTasksFromTool(toolMessages, "search_tasks");
         var planJson = BuildGroundedPlanJson(userPrompt, today, overdueTasks, allTasks);
@@ -57,7 +121,76 @@ public sealed class DemoLlmClient : ILlmClient
             Content: planJson,
             ToolCalls: [],
             ModelName: ModelName,
-            Usage: new LlmUsage(promptEstimate, EstimateTextTokens(planJson), IsEstimated: true)));
+            Usage: new LlmUsage(promptEstimate, EstimateTextTokens(planJson), IsEstimated: true),
+            FinishReason: "stop"));
+    }
+
+    private static string? ExtractXmlTag(string text, string tagName)
+    {
+        var startTag = $"<{tagName}>";
+        var endTag = $"</{tagName}>";
+        var start = text.IndexOf(startTag, StringComparison.Ordinal);
+        var end = text.IndexOf(endTag, StringComparison.Ordinal);
+        if (start < 0 || end <= start)
+        {
+            return null;
+        }
+
+        return text[(start + startTag.Length)..end];
+    }
+
+    private static string ExtractLeaderNameFromSystemPrompt(string systemPrompt)
+    {
+        const string marker = "acting for Leader \"";
+        var start = systemPrompt.IndexOf(marker, StringComparison.Ordinal);
+        if (start < 0) return "领导";
+        var end = systemPrompt.IndexOf('"', start + marker.Length);
+        return end > start + marker.Length ? systemPrompt[(start + marker.Length)..end] : "领导";
+    }
+
+    private static IReadOnlyList<TeamMember> ParseTeamMembersFromSystemPrompt(string systemPrompt)
+    {
+        var json = ExtractXmlTag(systemPrompt, "team_members_json");
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return [];
+        }
+
+        var list = new List<TeamMember>();
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return list;
+            foreach (var el in doc.RootElement.EnumerateArray())
+            {
+                if (!el.TryGetProperty("id", out var idEl) || !Guid.TryParse(idEl.GetString(), out var id)) continue;
+                var name = el.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? string.Empty : string.Empty;
+                var roleStr = el.TryGetProperty("role", out var rEl) ? rEl.GetString() ?? "Member" : "Member";
+                var role = Enum.TryParse<TeamRole>(roleStr, ignoreCase: true, out var parsedRole) ? parsedRole : TeamRole.Member;
+                var skills = new List<string>();
+                if (el.TryGetProperty("skills", out var sEl) && sEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var s in sEl.EnumerateArray())
+                    {
+                        if (s.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(s.GetString()))
+                        {
+                            skills.Add(s.GetString()!);
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(name))
+                {
+                    list.Add(TeamMember.Rehydrate(id, name, role, skills, isActive: true, DateTimeOffset.UtcNow));
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Ignore malformed context block.
+        }
+
+        return list;
     }
 
     private static List<LlmToolCall> BuildInitialToolCalls(string userPrompt)

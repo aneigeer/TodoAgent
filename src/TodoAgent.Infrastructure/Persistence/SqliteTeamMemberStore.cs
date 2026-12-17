@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using TodoAgent.Domain.Team;
@@ -7,7 +9,8 @@ using TodoAgent.Infrastructure.Sync;
 namespace TodoAgent.Infrastructure.Persistence;
 
 /// <summary>
-/// Handles team member directory, team workload queries, and persistent LAN sync device/session bindings.
+/// Handles team member directory, team workload queries, and persistent LAN sync device/session bindings
+/// using BEGIN IMMEDIATE write transactions to prevent TOCTOU races.
 /// </summary>
 internal sealed class SqliteTeamMemberStore
 {
@@ -111,9 +114,20 @@ internal sealed class SqliteTeamMemberStore
     {
         ArgumentNullException.ThrowIfNull(member);
 
-        await _context.ExecuteAsync(
-            connection => UpsertTeamMemberInternalAsync(connection, transaction: null, member, cancellationToken),
-            cancellationToken).ConfigureAwait(false);
+        await _context.ExecuteAsync(async connection =>
+        {
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
+            try
+            {
+                await UpsertTeamMemberInternalAsync(connection, transaction, member, cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task DeleteTeamMemberAsync(Guid id, CancellationToken cancellationToken = default)
@@ -125,9 +139,7 @@ internal sealed class SqliteTeamMemberStore
 
         await _context.ExecuteAsync(async connection =>
         {
-            await using var transaction = (SqliteTransaction)await connection
-                .BeginTransactionAsync(cancellationToken)
-                .ConfigureAwait(false);
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
 
             try
             {
@@ -174,21 +186,9 @@ internal sealed class SqliteTeamMemberStore
             return null;
         }
 
-        return await _context.ExecuteAsync(async connection =>
-        {
-            await using var cmd = connection.CreateCommand();
-            cmd.CommandText = """
-                SELECT member_id, device_credential_hash, session_token_hash, updated_at
-                FROM team_sync_sessions
-                WHERE member_id = @member_id
-                """;
-            cmd.Parameters.AddWithValue("@member_id", memberId.ToString("D"));
-
-            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
-                ? ReadSession(reader)
-                : null;
-        }, cancellationToken).ConfigureAwait(false);
+        return await _context.ExecuteAsync(
+            connection => GetSessionByMemberIdInternalAsync(connection, transaction: null, memberId, cancellationToken),
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<TeamSyncSessionRecord?> GetSessionByTokenHashAsync(
@@ -204,7 +204,7 @@ internal sealed class SqliteTeamMemberStore
         {
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = """
-                SELECT member_id, device_credential_hash, session_token_hash, updated_at
+                SELECT member_id, device_credential_hash, session_token_hash, updated_at, expires_at
                 FROM team_sync_sessions
                 WHERE session_token_hash = @token_hash
                 """;
@@ -225,20 +225,17 @@ internal sealed class SqliteTeamMemberStore
 
         await _context.ExecuteAsync(async connection =>
         {
-            await using var cmd = connection.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO team_sync_sessions (member_id, device_credential_hash, session_token_hash, updated_at)
-                VALUES (@member_id, @device_hash, @token_hash, @updated_at)
-                ON CONFLICT(member_id) DO UPDATE SET
-                    device_credential_hash = excluded.device_credential_hash,
-                    session_token_hash = excluded.session_token_hash,
-                    updated_at = excluded.updated_at
-                """;
-            cmd.Parameters.AddWithValue("@member_id", session.MemberId.ToString("D"));
-            cmd.Parameters.AddWithValue("@device_hash", session.DeviceCredentialHash);
-            cmd.Parameters.AddWithValue("@token_hash", session.SessionTokenHash);
-            cmd.Parameters.AddWithValue("@updated_at", session.UpdatedAt.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
-            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
+            try
+            {
+                await UpsertSessionInternalAsync(connection, transaction, session, cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -253,10 +250,114 @@ internal sealed class SqliteTeamMemberStore
 
         await _context.ExecuteAsync(async connection =>
         {
-            await using var cmd = connection.CreateCommand();
-            cmd.CommandText = "DELETE FROM team_sync_sessions WHERE member_id = @member_id";
-            cmd.Parameters.AddWithValue("@member_id", memberId.ToString("D"));
-            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
+            try
+            {
+                await using var cmd = connection.CreateCommand();
+                cmd.Transaction = transaction;
+                cmd.CommandText = "DELETE FROM team_sync_sessions WHERE member_id = @member_id";
+                cmd.Parameters.AddWithValue("@member_id", memberId.ToString("D"));
+                await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<AtomicJoinResult> AtomicJoinSubordinateAsync(
+        string requestedName,
+        IReadOnlyList<string> skills,
+        string deviceCredentialHash,
+        string sessionTokenHash,
+        DateTimeOffset now,
+        DateTimeOffset expiresAt,
+        CancellationToken cancellationToken = default)
+    {
+        var trimmedName = requestedName.Trim();
+
+        return await _context.ExecuteAsync(async connection =>
+        {
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
+            try
+            {
+                string leaderName = "领导";
+                TeamMember? existing = null;
+
+                await using (var listCmd = connection.CreateCommand())
+                {
+                    listCmd.Transaction = transaction;
+                    listCmd.CommandText = """
+                        SELECT id, name, role, skills_json, is_active, created_at
+                        FROM team_members
+                        WHERE role = 0 OR name = @name COLLATE NOCASE
+                        """;
+                    listCmd.Parameters.AddWithValue("@name", trimmedName);
+
+                    await using var reader = await listCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                    while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    {
+                        var candidate = ReadTeamMember(reader);
+                        if (candidate.IsLeader)
+                        {
+                            leaderName = candidate.Name;
+                        }
+
+                        if (string.Equals(candidate.Name, trimmedName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            existing = candidate;
+                        }
+                    }
+                }
+
+                if (existing is { IsLeader: true })
+                {
+                    await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    return new AtomicJoinResult(AtomicJoinOutcome.LeaderImpersonationBlocked, null, leaderName);
+                }
+
+                if (existing is not null)
+                {
+                    var existingBinding = await GetSessionByMemberIdInternalAsync(
+                        connection, transaction, existing.Id, cancellationToken).ConfigureAwait(false);
+
+                    if (existingBinding is not null && !FixedTimeEquals(existingBinding.DeviceCredentialHash, deviceCredentialHash))
+                    {
+                        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                        return new AtomicJoinResult(AtomicJoinOutcome.BoundToAnotherDevice, null, leaderName);
+                    }
+                }
+
+                TeamMember member;
+                if (existing is not null)
+                {
+                    var nextSkills = skills is { Count: > 0 } ? skills : existing.Skills;
+                    existing.UpdateProfile(existing.Name, TeamRole.Member, nextSkills, isActive: true);
+                    member = existing;
+                }
+                else
+                {
+                    member = TeamMember.Create(trimmedName, TeamRole.Member, now, skills);
+                }
+
+                await UpsertTeamMemberInternalAsync(connection, transaction, member, cancellationToken).ConfigureAwait(false);
+                await UpsertSessionInternalAsync(
+                    connection,
+                    transaction,
+                    new TeamSyncSessionRecord(member.Id, deviceCredentialHash, sessionTokenHash, now, expiresAt),
+                    cancellationToken).ConfigureAwait(false);
+
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return new AtomicJoinResult(AtomicJoinOutcome.Succeeded, member, leaderName);
+            }
+            catch
+            {
+                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -286,6 +387,63 @@ internal sealed class SqliteTeamMemberStore
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    private static async Task<TeamSyncSessionRecord?> GetSessionByMemberIdInternalAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        Guid memberId,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            SELECT member_id, device_credential_hash, session_token_hash, updated_at, expires_at
+            FROM team_sync_sessions
+            WHERE member_id = @member_id
+            """;
+        cmd.Parameters.AddWithValue("@member_id", memberId.ToString("D"));
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+            ? ReadSession(reader)
+            : null;
+    }
+
+    private static async Task UpsertSessionInternalAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        TeamSyncSessionRecord session,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            INSERT INTO team_sync_sessions (member_id, device_credential_hash, session_token_hash, updated_at, expires_at)
+            VALUES (@member_id, @device_hash, @token_hash, @updated_at, @expires_at)
+            ON CONFLICT(member_id) DO UPDATE SET
+                device_credential_hash = excluded.device_credential_hash,
+                session_token_hash = excluded.session_token_hash,
+                updated_at = excluded.updated_at,
+                expires_at = excluded.expires_at
+            """;
+        cmd.Parameters.AddWithValue("@member_id", session.MemberId.ToString("D"));
+        cmd.Parameters.AddWithValue("@device_hash", session.DeviceCredentialHash);
+        cmd.Parameters.AddWithValue("@token_hash", session.SessionTokenHash);
+        cmd.Parameters.AddWithValue("@updated_at", session.UpdatedAt.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+        cmd.Parameters.AddWithValue(
+            "@expires_at",
+            session.ExpiresAt is { } exp
+                ? exp.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture)
+                : DBNull.Value);
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool FixedTimeEquals(string a, string b)
+    {
+        var aBytes = Encoding.UTF8.GetBytes(a);
+        var bBytes = Encoding.UTF8.GetBytes(b);
+        return aBytes.Length == bBytes.Length && CryptographicOperations.FixedTimeEquals(aBytes, bBytes);
+    }
+
     private static TeamMember ReadTeamMember(SqliteDataReader reader)
     {
         var id = Guid.Parse(reader.GetString(0));
@@ -303,6 +461,9 @@ internal sealed class SqliteTeamMemberStore
         var deviceHash = reader.GetString(1);
         var tokenHash = reader.GetString(2);
         var updatedAt = DateTimeOffset.Parse(reader.GetString(3), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
-        return new TeamSyncSessionRecord(memberId, deviceHash, tokenHash, updatedAt);
+        DateTimeOffset? expiresAt = reader.IsDBNull(4)
+            ? null
+            : DateTimeOffset.Parse(reader.GetString(4), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+        return new TeamSyncSessionRecord(memberId, deviceHash, tokenHash, updatedAt, expiresAt);
     }
 }

@@ -187,6 +187,30 @@ internal sealed class SqliteTodoTaskStore
         return items;
     }
 
+    public async Task<IReadOnlyList<TodoItem>> ListTasksByAssigneeAsync(
+        Guid assigneeId,
+        CancellationToken cancellationToken = default)
+    {
+        if (assigneeId == Guid.Empty)
+        {
+            return [];
+        }
+
+        return await _context.ExecuteAsync(async connection =>
+        {
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = $"""
+                SELECT {SelectAliasedItemColumns}
+                FROM todo_items t
+                WHERE t.assignee_id = @assigneeId
+                ORDER BY t.updated_at DESC
+                """;
+            cmd.Parameters.AddWithValue("@assigneeId", assigneeId.ToString("D"));
+            var rows = await ReadTodoRowsAsync(cmd, cancellationToken).ConfigureAwait(false);
+            return await HydrateItemsAsync(connection, transaction: null, rows, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<IReadOnlyList<TodoItem>> SearchAsync(
         string searchText,
         int limit = 50,
@@ -206,19 +230,39 @@ internal sealed class SqliteTodoTaskStore
                 whereClauses.Add("t.status != 3");
             }
 
-            AppendSearchClause(cmd, whereClauses, normalized);
-
+            var usedFts = AppendSearchClause(cmd, whereClauses, normalized, joinFtsTable: true);
             var whereSql = whereClauses.Count == 0 ? string.Empty : $"WHERE {string.Join(" AND ", whereClauses)}";
-            cmd.CommandText = $"""
-                SELECT {SelectAliasedItemColumns}
-                FROM todo_items t
-                {whereSql}
-                ORDER BY
-                    CASE WHEN t.status IN (0, 1) THEN 0 ELSE 1 END ASC,
-                    t.priority DESC,
-                    t.updated_at DESC
-                LIMIT @limit
-                """;
+
+            if (usedFts)
+            {
+                // Rank FTS5 hits using native BM25 with higher weight on title (10.0) and tags (4.0) than notes (2.0).
+                cmd.CommandText = $"""
+                    SELECT {SelectAliasedItemColumns}
+                    FROM todo_items t
+                    INNER JOIN todo_items_fts ON todo_items_fts.rowid = t.rowid
+                    {whereSql}
+                    ORDER BY
+                        bm25(todo_items_fts, 10.0, 2.0, 4.0) ASC,
+                        CASE WHEN t.status IN (0, 1) THEN 0 ELSE 1 END ASC,
+                        t.priority DESC,
+                        t.updated_at DESC
+                    LIMIT @limit
+                    """;
+            }
+            else
+            {
+                cmd.CommandText = $"""
+                    SELECT {SelectAliasedItemColumns}
+                    FROM todo_items t
+                    {whereSql}
+                    ORDER BY
+                        CASE WHEN t.status IN (0, 1) THEN 0 ELSE 1 END ASC,
+                        t.priority DESC,
+                        t.updated_at DESC
+                    LIMIT @limit
+                    """;
+            }
+
             cmd.Parameters.AddWithValue("@limit", validatedLimit);
 
             var rows = await ReadTodoRowsAsync(cmd, cancellationToken).ConfigureAwait(false);
@@ -320,9 +364,7 @@ internal sealed class SqliteTodoTaskStore
 
         await _context.ExecuteAsync(async connection =>
         {
-            await using var transaction = (SqliteTransaction)await connection
-                .BeginTransactionAsync(cancellationToken)
-                .ConfigureAwait(false);
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
 
             try
             {
@@ -344,9 +386,7 @@ internal sealed class SqliteTodoTaskStore
 
         await _context.ExecuteAsync(async connection =>
         {
-            await using var transaction = (SqliteTransaction)await connection
-                .BeginTransactionAsync(cancellationToken)
-                .ConfigureAwait(false);
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
 
             try
             {
@@ -373,9 +413,7 @@ internal sealed class SqliteTodoTaskStore
 
         await _context.ExecuteAsync(async connection =>
         {
-            await using var transaction = (SqliteTransaction)await connection
-                .BeginTransactionAsync(cancellationToken)
-                .ConfigureAwait(false);
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
 
             try
             {
@@ -394,9 +432,7 @@ internal sealed class SqliteTodoTaskStore
     {
         return await _context.ExecuteAsync(async connection =>
         {
-            await using var transaction = (SqliteTransaction)await connection
-                .BeginTransactionAsync(cancellationToken)
-                .ConfigureAwait(false);
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
 
             try
             {
@@ -412,6 +448,84 @@ internal sealed class SqliteTodoTaskStore
                 await DeleteItemByIdInternalAsync(connection, transaction, id, cancellationToken).ConfigureAwait(false);
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return existing;
+            }
+            catch
+            {
+                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<Dictionary<Guid, (string ContentHash, float[] Vector)>> LoadTaskEmbeddingsAsync(
+        string modelName,
+        CancellationToken cancellationToken = default)
+    {
+        return await _context.ExecuteAsync(async connection =>
+        {
+            var map = new Dictionary<Guid, (string ContentHash, float[] Vector)>();
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT task_id, content_hash, vector_blob
+                FROM todo_embeddings
+                WHERE model = @model
+                """;
+            cmd.Parameters.AddWithValue("@model", modelName);
+
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var taskId = Guid.Parse(reader.GetString(0));
+                var hash = reader.GetString(1);
+                var blob = (byte[])reader.GetValue(2);
+                map[taskId] = (hash, Search.SqliteHybridSearchService.DeserializeFloatArray(blob));
+            }
+
+            return map;
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task UpsertTaskEmbeddingsAsync(
+        string modelName,
+        IReadOnlyList<(Guid TaskId, string ContentHash, float[] Vector)> entries,
+        DateTimeOffset now,
+        CancellationToken cancellationToken = default)
+    {
+        if (entries.Count == 0)
+        {
+            return;
+        }
+
+        await _context.ExecuteAsync(async connection =>
+        {
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
+            try
+            {
+                var updatedIso = now.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+                foreach (var (taskId, contentHash, vector) in entries)
+                {
+                    await using var cmd = connection.CreateCommand();
+                    cmd.Transaction = transaction;
+                    cmd.CommandText = """
+                        INSERT INTO todo_embeddings (task_id, model, content_hash, dimensions, vector_blob, updated_at)
+                        VALUES (@task_id, @model, @content_hash, @dimensions, @vector_blob, @updated_at)
+                        ON CONFLICT(task_id) DO UPDATE SET
+                            model = excluded.model,
+                            content_hash = excluded.content_hash,
+                            dimensions = excluded.dimensions,
+                            vector_blob = excluded.vector_blob,
+                            updated_at = excluded.updated_at
+                        """;
+                    cmd.Parameters.AddWithValue("@task_id", taskId.ToString("D"));
+                    cmd.Parameters.AddWithValue("@model", modelName);
+                    cmd.Parameters.AddWithValue("@content_hash", contentHash);
+                    cmd.Parameters.AddWithValue("@dimensions", vector.Length);
+                    cmd.Parameters.AddWithValue("@vector_blob", Search.SqliteHybridSearchService.SerializeFloatArray(vector));
+                    cmd.Parameters.AddWithValue("@updated_at", updatedIso);
+                    await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             }
             catch
             {
@@ -589,11 +703,15 @@ internal sealed class SqliteTodoTaskStore
         cmd.Parameters.AddWithValue("@assigned_by_name", item.AssignedByName ?? (object)DBNull.Value);
     }
 
-    private static void AppendSearchClause(SqliteCommand cmd, List<string> whereClauses, string? searchText)
+    private static bool AppendSearchClause(
+        SqliteCommand cmd,
+        List<string> whereClauses,
+        string? searchText,
+        bool joinFtsTable = false)
     {
         if (string.IsNullOrWhiteSpace(searchText))
         {
-            return;
+            return false;
         }
 
         var tokens = searchText
@@ -601,7 +719,7 @@ internal sealed class SqliteTodoTaskStore
 
         if (tokens.Length == 0)
         {
-            return;
+            return false;
         }
 
         var canUseFtsTrigram = tokens.All(token => token.Length >= 3);
@@ -620,9 +738,11 @@ internal sealed class SqliteTodoTaskStore
                 ftsBuilder.Append('"');
             }
 
-            whereClauses.Add("t.rowid IN (SELECT rowid FROM todo_items_fts WHERE todo_items_fts MATCH @ftsQuery)");
+            whereClauses.Add(joinFtsTable
+                ? "todo_items_fts MATCH @ftsQuery"
+                : "t.rowid IN (SELECT rowid FROM todo_items_fts WHERE todo_items_fts MATCH @ftsQuery)");
             cmd.Parameters.AddWithValue("@ftsQuery", ftsBuilder.ToString());
-            return;
+            return true;
         }
 
         for (var i = 0; i < tokens.Length; i++)
@@ -634,6 +754,8 @@ internal sealed class SqliteTodoTaskStore
                 $"OR LOWER(t.tags_text) LIKE LOWER({paramName}) ESCAPE '\\')");
             cmd.Parameters.AddWithValue(paramName, $"%{EscapeLikePattern(tokens[i])}%");
         }
+
+        return false;
     }
 
     private static string EscapeLikePattern(string value) => value

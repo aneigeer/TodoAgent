@@ -1,12 +1,16 @@
+using System.Globalization;
 using System.Text.Json;
 using Serilog;
 
 namespace TodoAgent.Infrastructure.Settings;
 
 /// <summary>
-/// Persists local desktop settings atomically under LocalApplicationData with environment-variable API key precedence.
+/// Persists local desktop settings atomically under LocalApplicationData with:
+/// - Environment-variable API key precedence
+/// - At-rest encryption for all 5 local credentials (DPAPI on Windows, AES-256-GCM on Linux/macOS)
+/// - Rolling .bak backup and corruption quarantine (never silently wiping broken config)
 /// </summary>
-public sealed class AppSettingsStore
+public sealed class AppSettingsStore : IDisposable
 {
     public const string PrimaryApiKeyEnvVar = "TODOAGENT_API_KEY";
     public const string FallbackApiKeyEnvVar = "OPENAI_API_KEY";
@@ -17,9 +21,12 @@ public sealed class AppSettingsStore
     };
 
     private readonly string _settingsPath;
+    private readonly string _backupPath;
     private readonly Func<string, string?> _environmentReader;
+    private readonly LocalSecretProtector _secretProtector;
     private readonly ILogger? _logger;
     private readonly SemaphoreSlim _saveGate = new(1, 1);
+    private bool _disposed;
 
     public AppSettingsStore(
         string settingsPath,
@@ -32,46 +39,85 @@ public sealed class AppSettingsStore
         }
 
         _settingsPath = settingsPath;
+        _backupPath = $"{settingsPath}.bak";
         _environmentReader = environmentReader ?? Environment.GetEnvironmentVariable;
+        var dir = Path.GetDirectoryName(Path.GetFullPath(settingsPath)) ?? Path.GetTempPath();
+        _secretProtector = new LocalSecretProtector(dir);
         _logger = logger;
     }
 
     public async Task<AppSettings> LoadAsync(CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
         if (!File.Exists(_settingsPath))
         {
+            if (File.Exists(_backupPath))
+            {
+                var recovered = await TryLoadFileAsync(_backupPath, cancellationToken).ConfigureAwait(false);
+                if (recovered is not null)
+                {
+                    _logger?.Warning("Recovered settings from backup file {BackupPath}", _backupPath);
+                    return recovered;
+                }
+            }
+
             return new AppSettings();
         }
 
-        try
+        var primary = await TryLoadFileAsync(_settingsPath, cancellationToken).ConfigureAwait(false);
+        if (primary is not null)
         {
-            var json = await File.ReadAllTextAsync(_settingsPath, cancellationToken).ConfigureAwait(false);
-            var loaded = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
-            return Sanitize(loaded ?? new AppSettings());
+            return primary;
         }
-        catch (Exception ex) when (ex is JsonException or IOException)
+
+        // Preserve the corrupted settings file instead of letting a subsequent SaveAsync overwrite it.
+        QuarantineCorruptFile(_settingsPath);
+
+        if (File.Exists(_backupPath))
         {
-            _logger?.Warning(ex, "Failed to load settings from {Path}; falling back to defaults.", _settingsPath);
-            return new AppSettings();
+            var recovered = await TryLoadFileAsync(_backupPath, cancellationToken).ConfigureAwait(false);
+            if (recovered is not null)
+            {
+                _logger?.Warning("Settings file {Path} was corrupted; restored from backup {Backup}.", _settingsPath, _backupPath);
+                return recovered;
+            }
         }
+
+        return new AppSettings();
     }
 
     public async Task SaveAsync(AppSettings settings, CancellationToken cancellationToken = default)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(settings);
 
         await _saveGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             var sanitized = Sanitize(settings);
+            var protectedForDisk = ProtectSecrets(sanitized);
+
             var directory = Path.GetDirectoryName(_settingsPath);
             if (!string.IsNullOrWhiteSpace(directory))
             {
                 Directory.CreateDirectory(directory);
             }
 
+            if (File.Exists(_settingsPath))
+            {
+                try
+                {
+                    File.Copy(_settingsPath, _backupPath, overwrite: true);
+                }
+                catch (IOException ex)
+                {
+                    _logger?.Debug(ex, "Unable to refresh settings backup {BackupPath}", _backupPath);
+                }
+            }
+
             var tempPath = $"{_settingsPath}.{Guid.NewGuid():N}.tmp";
-            var json = JsonSerializer.Serialize(sanitized, JsonOptions);
+            var json = JsonSerializer.Serialize(protectedForDisk, JsonOptions);
             await File.WriteAllTextAsync(tempPath, json, cancellationToken).ConfigureAwait(false);
             File.Move(tempPath, _settingsPath, overwrite: true);
         }
@@ -103,6 +149,87 @@ public sealed class AppSettingsStore
         }
 
         return (string.Empty, ApiKeySource.None);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _saveGate.Dispose();
+    }
+
+    private async Task<AppSettings?> TryLoadFileAsync(string path, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var json = await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false);
+            var loaded = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
+            if (loaded is null)
+            {
+                return null;
+            }
+
+            return Sanitize(UnprotectSecrets(loaded));
+        }
+        catch (Exception ex) when (ex is JsonException or IOException)
+        {
+            _logger?.Warning(ex, "Failed to load settings from {Path}.", path);
+            return null;
+        }
+    }
+
+    private void QuarantineCorruptFile(string path)
+    {
+        try
+        {
+            var stamp = DateTimeOffset.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
+            var corruptPath = $"{path}.corrupt.{stamp}.bak";
+            File.Copy(path, corruptPath, overwrite: true);
+            _logger?.Warning("Quarantined corrupted settings file to {CorruptPath}", corruptPath);
+        }
+        catch (IOException ex)
+        {
+            _logger?.Debug(ex, "Failed to quarantine corrupted settings file {Path}", path);
+        }
+    }
+
+    private AppSettings ProtectSecrets(AppSettings settings) => settings with
+    {
+        Llm = settings.Llm with
+        {
+            ApiKey = _secretProtector.Protect(settings.Llm.ApiKey),
+        },
+        Team = settings.Team with
+        {
+            HostPairingCode = _secretProtector.Protect(settings.Team.HostPairingCode),
+            RemotePairingCode = _secretProtector.Protect(settings.Team.RemotePairingCode),
+            RemoteSessionToken = _secretProtector.Protect(settings.Team.RemoteSessionToken),
+            ClientDeviceSecret = _secretProtector.Protect(settings.Team.ClientDeviceSecret),
+        },
+    };
+
+    private AppSettings UnprotectSecrets(AppSettings settings)
+    {
+        var llm = settings.Llm ?? new LlmProviderSettings();
+        var team = settings.Team ?? new TeamSettings();
+        return settings with
+        {
+            Llm = llm with
+            {
+                ApiKey = _secretProtector.Unprotect(llm.ApiKey),
+            },
+            Team = team with
+            {
+                HostPairingCode = _secretProtector.Unprotect(team.HostPairingCode),
+                RemotePairingCode = _secretProtector.Unprotect(team.RemotePairingCode),
+                RemoteSessionToken = _secretProtector.Unprotect(team.RemoteSessionToken),
+                ClientDeviceSecret = _secretProtector.Unprotect(team.ClientDeviceSecret),
+            },
+        };
     }
 
     private static AppSettings Sanitize(AppSettings settings)
@@ -160,7 +287,7 @@ public sealed class AppSettingsStore
             {
                 SyncPort = Math.Clamp(team.SyncPort, 1024, 65535),
                 RemoteHostUrl = string.IsNullOrWhiteSpace(team.RemoteHostUrl)
-                    ? "http://127.0.0.1:19527"
+                    ? "https://127.0.0.1:19527"
                     : team.RemoteHostUrl.Trim().TrimEnd('/'),
             },
         };

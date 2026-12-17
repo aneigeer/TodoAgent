@@ -1,0 +1,48 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:TodoAgent.Desktop.ViewModels"
+             x:Class="TodoAgent.Desktop.Views.Controls.TraceDiagnosticsView"
+             x:DataType="vm:AssistantPanelViewModel">
+  <Expander IsVisible="{Binding HasTrace}"
+            HorizontalAlignment="Stretch"
+            IsExpanded="False">
+    <Expander.Header>
+      <TextBlock Classes="muted" Text="运行详情" />
+    </Expander.Header>
+    <StackPanel>
+      <TextBlock Text="{Binding TraceSummaryLine}" Classes="muted" TextWrapping="Wrap" />
+      <ItemsControl ItemsSource="{Binding TraceSteps}" Margin="0,8,0,0">
+        <ItemsControl.ItemTemplate>
+          <DataTemplate x:DataType="vm:TraceStepViewModel">
+            <Border Background="{DynamicResource SubtleSurfaceBrush}"
+                    BorderBrush="{DynamicResource HairlineBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="6"
+                    Padding="8,6"
+                    Margin="0,0,0,6">
+              <StackPanel Spacing="3">
+                <DockPanel>
+                  <TextBlock DockPanel.Dock="Right"
+                             Text="{Binding DurationDisplay}"
+                             FontSize="10"
+                             Foreground="{DynamicResource TextSecondaryBrush}" />
+                  <StackPanel Orientation="Horizontal" Spacing="6">
+                    <TextBlock Text="{Binding StatusMark}" FontSize="12" FontWeight="Bold" />
+                    <Border Background="{DynamicResource AccentSoftBrush}" CornerRadius="3" Padding="4,1">
+                      <TextBlock Text="{Binding KindBadge}" FontSize="9" FontWeight="Bold"
+                                 Foreground="{DynamicResource AccentBrush}" />
+                    </Border>
+                    <TextBlock Text="{Binding Name}" FontSize="12" FontWeight="SemiBold" />
+                  </StackPanel>
+                </DockPanel>
+                <TextBlock Text="{Binding InputSummary}" FontSize="10"
+                           Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" />
+                <TextBlock Text="{Binding OutputSummary}" FontSize="12" TextWrapping="Wrap" />
+              </StackPanel>
+            </Border>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+    </StackPanel>
+  </Expander>
+</UserControl>

@@ -9,7 +9,11 @@ public interface IUndoService
 {
     bool CanUndo { get; }
 
+    bool CanRedo { get; }
+
     int Count { get; }
+
+    int RedoCount { get; }
 
     UndoBatch? PeekLatest { get; }
 
@@ -19,5 +23,21 @@ public interface IUndoService
 
     Task<UndoBatch?> UndoLatestAsync(CancellationToken cancellationToken = default);
 
+    Task<UndoBatch?> RedoLatestAsync(CancellationToken cancellationToken = default);
+
     void Clear();
+}
+
+/// <summary>
+/// Optional persistence store allowing Undo/Redo stacks to survive desktop restarts.
+/// </summary>
+public interface IUndoHistoryStore
+{
+    Task<(IReadOnlyList<UndoBatch> UndoStack, IReadOnlyList<UndoBatch> RedoStack)> LoadUndoHistoryAsync(
+        CancellationToken cancellationToken = default);
+
+    Task SaveUndoHistoryAsync(
+        IReadOnlyList<UndoBatch> undoStack,
+        IReadOnlyList<UndoBatch> redoStack,
+        CancellationToken cancellationToken = default);
 }
