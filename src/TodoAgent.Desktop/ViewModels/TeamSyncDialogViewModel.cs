@@ -446,8 +446,11 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
             }
 
             var skills = ParseSkills(JoinMemberSkills);
+            var deviceSecret = string.IsNullOrWhiteSpace(_settings.Team.ClientDeviceSecret)
+                ? LeaderPasscodeHasher.GenerateSessionToken()
+                : _settings.Team.ClientDeviceSecret;
             var (joined, initialSync) = await _syncClient
-                .JoinAndStartAsync(RemoteHostUrl, RemotePairingCode, JoinMemberName, skills)
+                .JoinAndStartAsync(RemoteHostUrl, RemotePairingCode, JoinMemberName, skills, deviceCredential: deviceSecret)
                 .ConfigureAwait(true);
 
             IsLeaderUnlocked = false;
@@ -461,6 +464,7 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
                     RemoteHostUrl = RemoteHostUrl.Trim(),
                     RemotePairingCode = RemotePairingCode.Trim(),
                     RemoteSessionToken = joined.SessionToken,
+                    ClientDeviceSecret = deviceSecret,
                 },
             };
             await _saveTeamSettingsAsync(_settings).ConfigureAwait(true);

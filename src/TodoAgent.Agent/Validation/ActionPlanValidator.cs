@@ -158,6 +158,7 @@ public sealed class ActionPlanValidator
             }
 
             var validatedActions = new List<ProposedAction>(parsedCandidates.Count);
+            var plannedStateByTask = new Dictionary<Guid, PlannedTaskState>();
             foreach (var (actionIdx, rawCandidate) in parsedCandidates)
             {
                 var candidate = rawCandidate;
@@ -208,36 +209,78 @@ public sealed class ActionPlanValidator
                     continue;
                 }
 
+                if (!plannedStateByTask.TryGetValue(targetId, out var taskState))
+                {
+                    taskState = new PlannedTaskState(existing.Status);
+                    plannedStateByTask[targetId] = taskState;
+                }
+
+                if (taskState.ArchivedInPlan)
+                {
+                    errors.Add($"actions[{actionIdx}]: Task '{existing.Title}' is already scheduled to be Archived earlier in this plan; cannot also apply {candidate.Type}.");
+                    continue;
+                }
+
                 if (candidate.Type == ProposedActionType.Complete)
                 {
-                    if (existing.Status == TodoStatus.Completed)
+                    if (taskState.CompletedInPlan)
+                    {
+                        errors.Add($"actions[{actionIdx}]: Task '{existing.Title}' is already scheduled to be Completed earlier in this plan.");
+                        continue;
+                    }
+
+                    if (taskState.EffectiveStatus == TodoStatus.Completed)
                     {
                         errors.Add($"actions[{actionIdx}]: Task '{existing.Title}' is already Completed.");
                         continue;
                     }
 
-                    if (!existing.CanTransitionTo(TodoStatus.Completed))
+                    if (!TodoItem.CanTransition(taskState.EffectiveStatus, TodoStatus.Completed))
                     {
-                        errors.Add($"actions[{actionIdx}]: Task '{existing.Title}' cannot transition from {existing.Status} to Completed.");
+                        errors.Add($"actions[{actionIdx}]: Task '{existing.Title}' cannot transition from {taskState.EffectiveStatus} to Completed.");
                         continue;
                     }
+
+                    taskState.EffectiveStatus = TodoStatus.Completed;
+                    taskState.CompletedInPlan = true;
                 }
                 else if (candidate.Type == ProposedActionType.Archive)
                 {
-                    if (existing.Status == TodoStatus.Archived)
+                    if (taskState.EffectiveStatus == TodoStatus.Archived)
                     {
                         errors.Add($"actions[{actionIdx}]: Task '{existing.Title}' is already Archived.");
+                        continue;
+                    }
+
+                    taskState.EffectiveStatus = TodoStatus.Archived;
+                    taskState.ArchivedInPlan = true;
+                }
+                else if (candidate.Type == ProposedActionType.Update)
+                {
+                    if (taskState.CompletedInPlan)
+                    {
+                        errors.Add($"actions[{actionIdx}]: Task '{existing.Title}' is already scheduled to be Completed earlier in this plan; cannot also Update it.");
                         continue;
                     }
                 }
                 else if (candidate.Type == ProposedActionType.SplitSubtasks)
                 {
-                    var addCount = candidate.SubTaskTitles?.Count ?? 0;
-                    if (existing.SubTasks.Count + addCount > DomainRules.MaxSubTaskCount)
+                    if (taskState.CompletedInPlan)
                     {
-                        errors.Add($"actions[{actionIdx}]: Adding {addCount} subtasks to '{existing.Title}' exceeds max subtask limit {DomainRules.MaxSubTaskCount}.");
+                        errors.Add($"actions[{actionIdx}]: Task '{existing.Title}' is already scheduled to be Completed earlier in this plan; cannot also SplitSubtasks.");
                         continue;
                     }
+
+                    var addCount = candidate.SubTaskTitles?.Count ?? 0;
+                    var cumulativeAdded = taskState.CumulativeAddedSubTasks + addCount;
+                    if (existing.SubTasks.Count + cumulativeAdded > DomainRules.MaxSubTaskCount)
+                    {
+                        errors.Add(
+                            $"actions[{actionIdx}]: Adding {addCount} subtasks (cumulative {cumulativeAdded}) to '{existing.Title}' exceeds max subtask limit {DomainRules.MaxSubTaskCount}.");
+                        continue;
+                    }
+
+                    taskState.CumulativeAddedSubTasks = cumulativeAdded;
                 }
 
                 validatedActions.Add(candidate with
@@ -500,7 +543,7 @@ public sealed class ActionPlanValidator
         return prop.ValueKind == JsonValueKind.String ? prop.GetString() : null;
     }
 
-    private static string ExtractJsonObject(string raw)
+    internal static string ExtractJsonObject(string raw)
     {
         var trimmed = raw.Trim();
 
@@ -523,5 +566,16 @@ public sealed class ActionPlanValidator
         }
 
         return trimmed;
+    }
+
+    private sealed class PlannedTaskState(TodoStatus initialStatus)
+    {
+        public TodoStatus EffectiveStatus { get; set; } = initialStatus;
+
+        public bool CompletedInPlan { get; set; }
+
+        public bool ArchivedInPlan { get; set; }
+
+        public int CumulativeAddedSubTasks { get; set; }
     }
 }

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -10,16 +11,24 @@ namespace TodoAgent.Agent.Llm;
 /// </summary>
 public sealed class OpenAiCompatibleLlmClient : ILlmClient
 {
+    private static readonly TimeSpan BaseRetryDelay = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromSeconds(10);
+
     private readonly HttpClient _httpClient;
     private readonly LlmClientOptions _options;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delayAsync;
 
-    public OpenAiCompatibleLlmClient(HttpClient httpClient, LlmClientOptions options)
+    public OpenAiCompatibleLlmClient(
+        HttpClient httpClient,
+        LlmClientOptions options,
+        Func<TimeSpan, CancellationToken, Task>? delayAsync = null)
     {
         ArgumentNullException.ThrowIfNull(httpClient);
         ArgumentNullException.ThrowIfNull(options);
 
         _httpClient = httpClient;
         _options = options;
+        _delayAsync = delayAsync ?? Task.Delay;
     }
 
     public string ModeName => "API (OpenAI-Compatible)";
@@ -33,45 +42,108 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
         ArgumentNullException.ThrowIfNull(request);
 
         var endpoint = BuildEndpoint(_options.BaseUrl);
-        var payload = BuildPayload(request);
+        var maxRetries = Math.Clamp(_options.MaxTransientRetries, 0, 5);
+        var useJsonResponseFormat = request.ResponseFormatJsonObject && request.Tools.Count == 0;
+        var retriedWithoutResponseFormat = false;
 
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint)
+        for (var attempt = 0; ; attempt++)
         {
-            Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json"),
-        };
-
-        if (!string.IsNullOrWhiteSpace(_options.ApiKey))
-        {
-            httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _options.ApiKey.Trim());
-        }
-
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(_options.TimeoutSeconds, 5, 180)));
-
-        HttpResponseMessage response;
-        try
-        {
-            response = await _httpClient.SendAsync(httpRequest, timeoutCts.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new TimeoutException($"LLM request timed out after {_options.TimeoutSeconds}s.");
-        }
-
-        using (response)
-        {
-            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
+            var payload = BuildPayload(request, useJsonResponseFormat);
+            using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint)
             {
+                Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json"),
+            };
+
+            if (!string.IsNullOrWhiteSpace(_options.ApiKey))
+            {
+                httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _options.ApiKey.Trim());
+            }
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(_options.TimeoutSeconds, 5, 180)));
+
+            HttpResponseMessage response;
+            try
+            {
+                response = await _httpClient.SendAsync(httpRequest, timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"LLM request timed out after {_options.TimeoutSeconds}s.");
+            }
+
+            using (response)
+            {
+                string body;
+                try
+                {
+                    body = await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new TimeoutException($"LLM response body timed out after {_options.TimeoutSeconds}s.");
+                }
+
+                if (response.IsSuccessStatusCode)
+                {
+                    return ParseResponse(body, _options.Model);
+                }
+
+                // Gracefully downgrade if a third-party OpenAI-compatible gateway rejects response_format.
+                if (useJsonResponseFormat
+                    && !retriedWithoutResponseFormat
+                    && response.StatusCode == HttpStatusCode.BadRequest
+                    && body.Contains("response_format", StringComparison.OrdinalIgnoreCase))
+                {
+                    useJsonResponseFormat = false;
+                    retriedWithoutResponseFormat = true;
+                    attempt--;
+                    continue;
+                }
+
+                if (attempt < maxRetries && IsTransientStatusCode(response.StatusCode))
+                {
+                    var delay = ComputeRetryDelay(response.Headers.RetryAfter, attempt);
+                    await _delayAsync(delay, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
                 var snippet = body.Length > 300 ? body[..300] + "..." : body;
                 throw new HttpRequestException(
                     $"LLM API returned HTTP {(int)response.StatusCode} ({response.ReasonPhrase}): {snippet}",
                     inner: null,
                     statusCode: response.StatusCode);
             }
-
-            return ParseResponse(body, _options.Model);
         }
+    }
+
+    private static bool IsTransientStatusCode(HttpStatusCode statusCode) =>
+        statusCode is HttpStatusCode.TooManyRequests
+            or HttpStatusCode.RequestTimeout
+            or HttpStatusCode.InternalServerError
+            or HttpStatusCode.BadGateway
+            or HttpStatusCode.ServiceUnavailable
+            or HttpStatusCode.GatewayTimeout;
+
+    private static TimeSpan ComputeRetryDelay(RetryConditionHeaderValue? retryAfter, int attempt)
+    {
+        if (retryAfter?.Delta is { } delta && delta > TimeSpan.Zero)
+        {
+            return delta <= MaxRetryDelay ? delta : MaxRetryDelay;
+        }
+
+        if (retryAfter?.Date is { } date)
+        {
+            var until = date - DateTimeOffset.UtcNow;
+            if (until > TimeSpan.Zero)
+            {
+                return until <= MaxRetryDelay ? until : MaxRetryDelay;
+            }
+        }
+
+        var backoffMs = BaseRetryDelay.TotalMilliseconds * Math.Pow(2, attempt);
+        var clampedMs = Math.Min(backoffMs, MaxRetryDelay.TotalMilliseconds);
+        return TimeSpan.FromMilliseconds(clampedMs);
     }
 
     private static Uri BuildEndpoint(string baseUrl)
@@ -87,7 +159,7 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
         return new Uri(fullUrl, UriKind.Absolute);
     }
 
-    private JsonObject BuildPayload(LlmCompletionRequest request)
+    private JsonObject BuildPayload(LlmCompletionRequest request, bool useJsonResponseFormat)
     {
         var messagesArray = new JsonArray();
         foreach (var message in request.Messages)
@@ -172,6 +244,13 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
 
             root["tools"] = toolsArray;
             root["tool_choice"] = "auto";
+        }
+        else if (useJsonResponseFormat)
+        {
+            root["response_format"] = new JsonObject
+            {
+                ["type"] = "json_object",
+            };
         }
 
         return root;

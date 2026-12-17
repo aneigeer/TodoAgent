@@ -125,6 +125,29 @@ public sealed class MeetingTranscriptPlannerTests
     }
 
     [Fact]
+    public async Task PlanMeetingTranscript_WhenLlmThrowsJsonException_ShouldCaptureInTraceAndFailGracefully()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+
+        var brokenLlm = new ScriptedLlmClient(
+            _ => Task.FromException<LlmCompletionResponse>(new System.Text.Json.JsonException("LLM response contained no choices.")));
+
+        var fixedTime = new FixedTimeProvider(FixedUtc);
+        var agent = new TaskPlanningAgent(
+            brokenLlm,
+            new TodoReadTools(repo, fixedTime),
+            new ActionPlanValidator(repo, timeProvider: fixedTime),
+            timeProvider: fixedTime);
+
+        var result = await agent.PlanMeetingTranscriptAsync("明天提交测试报告。");
+
+        Assert.False(result.Succeeded);
+        Assert.Null(result.Plan);
+        Assert.Contains(result.Trace.Steps, s => s.Kind == AgentTraceStepKind.Error && s.Name == nameof(System.Text.Json.JsonException));
+    }
+
+    [Fact]
     public async Task OpenAiCompatibleSpeechToTextService_ShouldUploadMultipartWavAndParseTranscript()
     {
         var tempWav = Path.Combine(Path.GetTempPath(), $"todoagent-asr-{Guid.NewGuid():N}.wav");

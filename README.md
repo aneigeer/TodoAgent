@@ -12,6 +12,14 @@
 
 [查看深色模式](docs/screenshots/tasks-dark.png)
 
+### 核心 AI 与协作交互一览
+
+| AI Diff 审核卡片 + Trace 诊断面板 | 会议录音转文字 → Create-only 待办提取 |
+| :---: | :---: |
+| ![AI Diff 审核卡片与运行详情 Trace 诊断](docs/screenshots/ai-diff-trace.png) | ![会议转写提取 Create-only 待办 Diff 卡片](docs/screenshots/meeting-todos.png) |
+
+![企业团队技能匹配与负载感知 AI 派单（支持行内微调指派人）](docs/screenshots/team-delegation.png)
+
 ## 1. 产品定位与功能边界
 
 ### 1.1 我做了什么（Core Product Scope）
@@ -31,7 +39,7 @@ Todo List 是最常见的客户端题型，但真实软件与课堂 CRUD 作业�
    - **可观测性（Trace 诊断面板）**：折叠面板完整呈现每一步的 `LLM / TOOL / GATE / RETRY` 耗时、入出参摘要、重试次数与 Token 估算。
 3. **开箱即验的工程交付标准**
    - 全 Solution 开启 `Nullable=enable`、`AnalysisLevel=latest`、`EnforceCodeStyleInBuild=true`、`TreatWarningsAsErrors=true`。
-   - 67 项自动化测试覆盖四层架构边界、领域规则、SQLite FTS5 与事务回滚、Agent 门禁与自修复、会议转写待办提取、团队负载均衡派发、PBKDF2 领导口令校验、防冒充局域网同步与 ViewModel 端到端交互，由 GitHub Actions 在 **Ubuntu + Windows** 双平台自动守护。
+   - 90 组自动化测试用例（79 个测试方法）覆盖四层架构边界、领域规则、SQLite FTS5 与事务取消回滚、Agent 门禁与同任务互斥/累计校验、429/5xx 瞬态重试、会议转写待办提取、本地 Whisper 完整性校验、团队负载均衡派发、PBKDF2 领导口令校验、设备凭证防同名接管与防覆盖局域网同步，以及 ViewModel 端到端交互，由 GitHub Actions 在 **Ubuntu + Windows** 双平台自动守护。
 
 ### 1.2 刻意不做什么（Non-Goals）
 
@@ -39,7 +47,7 @@ Todo List 是最常见的客户端题型，但真实软件与课堂 CRUD 作业�
 | :--- | :--- |
 | **公网云端账号与多租户 SaaS 后端** | 避免引入公网服务器运维、账号注册和跨广域网离线冲突合并复杂度。本项目坚持 **Local-first**，即使开启「企业协作与局域网实时下发」也完全通过内置轻量主机 + 配对码在本地/局域网完成，零外部数据库与云依赖。 |
 | **自由聊天框 / Agent 直接写库** | 聊天式待办助手往往“回答很热闹、操作不可控”。本项目刻意去掉闲聊态与直写工具，强制走 `Read Tools -> Structured Plan -> Validator Gate -> Human Diff Approval`。 |
-| **多人协作、甘特图、提醒推送服务** | 聚焦个人高密度任务整理与 AI 辅助拆解的核心主路径，避免界面堆砌低频功能导致视觉噪音。 |
+| **重型项目管理（甘特图、里程碑看板）与系统常驻闹钟提醒服务** | 聚焦个人高密度任务整理、AI 辅助拆解与轻量级局域网任务派发的核心主路径，避免界面堆砌低频图表与后台常驻守护进程导致视觉与资源噪音。 |
 
 ---
 
@@ -212,7 +220,7 @@ TodoAgent/
         └── ViewModels/                   # 智能视图筛选、快速录入、删除撤回、Diff 部分勾选与整批撤回测试
 ```
 
-当前共 **67 项自动化测试**，全部在 CI 每次 Push / PR 时自动执行并强制 0 编译警告。
+当前共 **90 组自动化测试用例（79 个测试方法）**，全部在 CI 每次 Push / PR 时自动执行并强制 0 编译警告。
 
 ---
 

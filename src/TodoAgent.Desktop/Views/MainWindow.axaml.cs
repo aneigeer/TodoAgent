@@ -10,6 +10,8 @@ public sealed partial class MainWindow : Window
 {
     private readonly MainWindowViewModel _viewModel;
     private bool _boundsRestored;
+    private bool _allowClose;
+    private bool _isSavingBoundsOnClose;
 
     public MainWindow()
     {
@@ -66,10 +68,18 @@ public sealed partial class MainWindow : Window
 
     private async void OnWindowClosing(object? sender, WindowClosingEventArgs e)
     {
-        if (_viewModel is null)
+        if (_viewModel is null || _allowClose)
         {
             return;
         }
+
+        e.Cancel = true;
+        if (_isSavingBoundsOnClose)
+        {
+            return;
+        }
+
+        _isSavingBoundsOnClose = true;
 
         var isMaximized = WindowState == WindowState.Maximized;
         var width = isMaximized ? _viewModel.CurrentSettings.Window.Width : Width;
@@ -79,11 +89,16 @@ public sealed partial class MainWindow : Window
 
         try
         {
-            await _viewModel.SaveWindowBoundsAsync(width, height, posX, posY, isMaximized).ConfigureAwait(false);
+            await _viewModel.SaveWindowBoundsAsync(width, height, posX, posY, isMaximized).ConfigureAwait(true);
         }
         catch (IOException)
         {
             // Avoid blocking app shutdown if local disk is temporarily unavailable.
+        }
+        finally
+        {
+            _allowClose = true;
+            Close();
         }
     }
 

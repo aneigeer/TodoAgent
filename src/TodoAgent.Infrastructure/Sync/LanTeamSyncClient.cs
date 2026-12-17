@@ -1,14 +1,17 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using Serilog;
 using TodoAgent.Domain.Abstractions;
 using TodoAgent.Domain.Models;
+using TodoAgent.Domain.Team;
 
 namespace TodoAgent.Infrastructure.Sync;
 
 /// <summary>
 /// Connects a subordinate desktop instance to a Leader's <see cref="LanTeamSyncHost"/> over loopback or LAN.
-/// Registers the user's real name &amp; skills via POST /api/team/join to receive a server-issued per-member session token.
+/// Uses a device-bound credential to join safely, serializes pulls with a semaphore, applies snapshots
+/// atomically in a single SQLite transaction, and protects newer/unpushed local edits from stale overwrite.
 /// </summary>
 public sealed class LanTeamSyncClient : IDisposable
 {
@@ -18,23 +21,32 @@ public sealed class LanTeamSyncClient : IDisposable
     private readonly HttpClient _httpClient;
     private readonly bool _ownsHttpClient;
     private readonly ILogger? _logger;
+    private readonly SemaphoreSlim _pullLock = new(1, 1);
+    private readonly ConcurrentDictionary<Guid, byte> _pendingPushTaskIds = new();
 
     private CancellationTokenSource? _pollCts;
     private long _lastRevision;
+    private string _deviceCredential;
 
     public LanTeamSyncClient(
         ITodoRepository localRepository,
         HttpClient? httpClient = null,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        string? deviceCredential = null)
     {
         ArgumentNullException.ThrowIfNull(localRepository);
         _localRepository = localRepository;
         _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
         _ownsHttpClient = httpClient is null;
         _logger = logger;
+        _deviceCredential = string.IsNullOrWhiteSpace(deviceCredential)
+            ? LeaderPasscodeHasher.GenerateSessionToken()
+            : deviceCredential.Trim();
     }
 
     public event EventHandler<SyncAppliedEventArgs>? SnapshotApplied;
+
+    public event EventHandler<SyncConflictEventArgs>? SyncConflictDetected;
 
     public event EventHandler<string>? SyncError;
 
@@ -44,9 +56,21 @@ public sealed class LanTeamSyncClient : IDisposable
 
     public string SessionToken { get; private set; } = string.Empty;
 
+    public string DeviceCredential => _deviceCredential;
+
     public Guid ConnectedMemberId { get; private set; }
 
     public string ConnectedMemberName { get; private set; } = string.Empty;
+
+    public IReadOnlyCollection<Guid> PendingPushTaskIds => _pendingPushTaskIds.Keys.ToArray();
+
+    public void MarkLocalChangePending(Guid taskId)
+    {
+        if (taskId != Guid.Empty)
+        {
+            _pendingPushTaskIds[taskId] = 0;
+        }
+    }
 
     public async Task<SyncServerInfo> FetchHealthAsync(
         string hostUrl,
@@ -69,7 +93,8 @@ public sealed class LanTeamSyncClient : IDisposable
         string memberName,
         IReadOnlyList<string> skills,
         TimeSpan? pollInterval = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? deviceCredential = null)
     {
         if (string.IsNullOrWhiteSpace(memberName))
         {
@@ -78,8 +103,15 @@ public sealed class LanTeamSyncClient : IDisposable
 
         Disconnect();
 
+        if (!string.IsNullOrWhiteSpace(deviceCredential))
+        {
+            _deviceCredential = deviceCredential.Trim();
+        }
+
         var normalizedUrl = NormalizeHostUrl(hostUrl);
-        var joinPayload = JsonSerializer.Serialize(new SyncJoinRequest(memberName.Trim(), skills), JsonOptions);
+        var joinPayload = JsonSerializer.Serialize(
+            new SyncJoinRequest(memberName.Trim(), skills, _deviceCredential),
+            JsonOptions);
 
         using var req = CreatePairingRequest(HttpMethod.Post, $"{normalizedUrl}/api/team/join", pairingCode);
         req.Content = new StringContent(joinPayload, Encoding.UTF8, "application/json");
@@ -126,93 +158,232 @@ public sealed class LanTeamSyncClient : IDisposable
 
     public async Task<SyncAppliedEventArgs> PullNowAsync(CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(ConnectedHostUrl) || string.IsNullOrWhiteSpace(SessionToken))
+        await _pullLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            return new SyncAppliedEventArgs(_lastRevision, 0, 0, []);
-        }
-
-        var url = $"{ConnectedHostUrl}/api/sync/snapshot?since={_lastRevision}";
-        using var req = CreateMemberRequest(HttpMethod.Get, url, SessionToken);
-        using var resp = await _httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
-        await EnsureSuccessAsync(resp, cancellationToken).ConfigureAwait(false);
-
-        var body = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        var snapshot = JsonSerializer.Deserialize<SyncSnapshotResponse>(body, JsonOptions)
-            ?? throw new InvalidOperationException("主机返回了空的同步快照。");
-
-        if (snapshot.Unchanged)
-        {
-            return new SyncAppliedEventArgs(snapshot.Revision, 0, 0, []);
-        }
-
-        foreach (var memberDto in snapshot.Members)
-        {
-            await _localRepository.UpsertTeamMemberAsync(TeamSyncMapper.FromDto(memberDto), cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        var existingTasks = (await _localRepository.ListAllTasksAsync(cancellationToken).ConfigureAwait(false))
-            .ToDictionary(t => t.Id);
-
-        var remoteIds = new HashSet<Guid>();
-        var added = 0;
-        var updated = 0;
-        var newlyDelegatedTitles = new List<string>();
-
-        foreach (var taskDto in snapshot.Tasks)
-        {
-            var remoteTask = TeamSyncMapper.FromDto(taskDto);
-            remoteIds.Add(remoteTask.Id);
-
-            if (!existingTasks.TryGetValue(remoteTask.Id, out var localTask))
+            var hostUrl = ConnectedHostUrl;
+            var sessionToken = SessionToken;
+            if (string.IsNullOrWhiteSpace(hostUrl) || string.IsNullOrWhiteSpace(sessionToken))
             {
-                await _localRepository.UpsertSnapshotAsync(remoteTask, cancellationToken).ConfigureAwait(false);
-                added++;
-                if (remoteTask.IsDelegated)
+                return new SyncAppliedEventArgs(_lastRevision, 0, 0, []);
+            }
+
+            // Flush any previously queued offline/failed local edits before pulling remote snapshots.
+            await FlushPendingPushesCoreAsync(hostUrl, sessionToken, cancellationToken).ConfigureAwait(false);
+
+            var url = $"{hostUrl}/api/sync/snapshot?since={_lastRevision}";
+            using var req = CreateMemberRequest(HttpMethod.Get, url, sessionToken);
+            using var resp = await _httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
+            await EnsureSuccessAsync(resp, cancellationToken).ConfigureAwait(false);
+
+            var body = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            var snapshot = JsonSerializer.Deserialize<SyncSnapshotResponse>(body, JsonOptions)
+                ?? throw new InvalidOperationException("主机返回了空的同步快照。");
+
+            if (snapshot.Unchanged)
+            {
+                return new SyncAppliedEventArgs(snapshot.Revision, 0, 0, []);
+            }
+
+            var membersToUpsert = snapshot.Members.Select(TeamSyncMapper.FromDto).ToList();
+            var existingTasks = (await _localRepository.ListAllTasksAsync(cancellationToken).ConfigureAwait(false))
+                .ToDictionary(t => t.Id);
+
+            var remoteIds = new HashSet<Guid>();
+            var tasksToUpsert = new List<TodoItem>();
+            var taskIdsToDelete = new List<Guid>();
+            var conflicts = new List<SyncConflictEventArgs>();
+            var added = 0;
+            var updated = 0;
+            var newlyDelegatedTitles = new List<string>();
+
+            foreach (var taskDto in snapshot.Tasks)
+            {
+                var remoteTask = TeamSyncMapper.FromDto(taskDto);
+                remoteIds.Add(remoteTask.Id);
+
+                if (!existingTasks.TryGetValue(remoteTask.Id, out var localTask))
                 {
-                    newlyDelegatedTitles.Add(remoteTask.Title);
+                    tasksToUpsert.Add(remoteTask);
+                    added++;
+                    if (remoteTask.IsDelegated)
+                    {
+                        newlyDelegatedTitles.Add(remoteTask.Title);
+                    }
+
+                    continue;
+                }
+
+                var hasPendingLocalPush = _pendingPushTaskIds.ContainsKey(remoteTask.Id);
+                if (hasPendingLocalPush)
+                {
+                    if (remoteTask.UpdatedAt > localTask.UpdatedAt)
+                    {
+                        conflicts.Add(new SyncConflictEventArgs(
+                            remoteTask.Id,
+                            localTask.Title,
+                            localTask.UpdatedAt,
+                            remoteTask.UpdatedAt,
+                            $"任务「{localTask.Title}」存在未推送的本地修改，已保留本地版本避免被远端覆盖。"));
+                    }
+
+                    // Preserve unpushed local edit; do not silently overwrite.
+                    continue;
+                }
+
+                if (localTask.UpdatedAt > remoteTask.UpdatedAt)
+                {
+                    // Local copy is strictly newer than server snapshot: queue for push instead of overwriting.
+                    _pendingPushTaskIds[localTask.Id] = 0;
+                    continue;
+                }
+
+                if (remoteTask.UpdatedAt > localTask.UpdatedAt)
+                {
+                    tasksToUpsert.Add(remoteTask);
+                    updated++;
                 }
             }
-            else if (remoteTask.UpdatedAt != localTask.UpdatedAt
-                     || remoteTask.Status != localTask.Status
-                     || remoteTask.SubTasks.Count != localTask.SubTasks.Count)
+
+            foreach (var local in existingTasks.Values)
             {
-                await _localRepository.UpsertSnapshotAsync(remoteTask, cancellationToken).ConfigureAwait(false);
-                updated++;
-            }
-        }
+                if (local.AssigneeId == ConnectedMemberId && local.IsDelegated && !remoteIds.Contains(local.Id))
+                {
+                    if (_pendingPushTaskIds.ContainsKey(local.Id))
+                    {
+                        conflicts.Add(new SyncConflictEventArgs(
+                            local.Id,
+                            local.Title,
+                            local.UpdatedAt,
+                            DateTimeOffset.UtcNow,
+                            $"任务「{local.Title}」在领导端已被移除，但本地仍有未同步修改，已暂留本地副本。"));
+                        continue;
+                    }
 
-        foreach (var local in existingTasks.Values)
-        {
-            if (local.AssigneeId == ConnectedMemberId && local.IsDelegated && !remoteIds.Contains(local.Id))
+                    taskIdsToDelete.Add(local.Id);
+                    updated++;
+                }
+            }
+
+            // Apply all member upserts, task upserts, and task deletions atomically in a single SQLite transaction.
+            await _localRepository
+                .ApplySyncSnapshotAsync(membersToUpsert, tasksToUpsert, taskIdsToDelete, cancellationToken)
+                .ConfigureAwait(false);
+
+            _lastRevision = snapshot.Revision;
+
+            foreach (var conflict in conflicts)
             {
-                await _localRepository.DeleteAsync(local.Id, cancellationToken).ConfigureAwait(false);
-                updated++;
+                SyncConflictDetected?.Invoke(this, conflict);
             }
-        }
 
-        _lastRevision = snapshot.Revision;
-        var args = new SyncAppliedEventArgs(snapshot.Revision, added, updated, newlyDelegatedTitles);
-        if (added > 0 || updated > 0)
+            var args = new SyncAppliedEventArgs(snapshot.Revision, added, updated, newlyDelegatedTitles);
+            if (added > 0 || updated > 0)
+            {
+                SnapshotApplied?.Invoke(this, args);
+            }
+
+            return args;
+        }
+        finally
         {
-            SnapshotApplied?.Invoke(this, args);
+            _pullLock.Release();
         }
-
-        return args;
     }
 
     public async Task<bool> PushTaskUpdateAsync(TodoItem updatedTask, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(updatedTask);
-        if (!IsConnected || string.IsNullOrWhiteSpace(SessionToken))
+        var hostUrl = ConnectedHostUrl;
+        var sessionToken = SessionToken;
+        if (!IsConnected || string.IsNullOrWhiteSpace(hostUrl) || string.IsNullOrWhiteSpace(sessionToken))
         {
+            _pendingPushTaskIds[updatedTask.Id] = 0;
             return false;
         }
 
+        try
+        {
+            return await SendTaskUpdateCoreAsync(hostUrl, sessionToken, updatedTask, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TimeoutException or IOException
+                                   || (ex is TaskCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            _pendingPushTaskIds[updatedTask.Id] = 0;
+            throw;
+        }
+    }
+
+    public void Dispose()
+    {
+        Disconnect();
+        _pullLock.Dispose();
+        if (_ownsHttpClient)
+        {
+            _httpClient.Dispose();
+        }
+    }
+
+    private async Task FlushPendingPushesCoreAsync(
+        string hostUrl,
+        string sessionToken,
+        CancellationToken cancellationToken)
+    {
+        if (_pendingPushTaskIds.IsEmpty)
+        {
+            return;
+        }
+
+        foreach (var taskId in _pendingPushTaskIds.Keys.ToArray())
+        {
+            var localTask = await _localRepository.GetByIdAsync(taskId, cancellationToken).ConfigureAwait(false);
+            if (localTask is null)
+            {
+                _pendingPushTaskIds.TryRemove(taskId, out _);
+                continue;
+            }
+
+            try
+            {
+                var accepted = await SendTaskUpdateCoreAsync(hostUrl, sessionToken, localTask, cancellationToken)
+                    .ConfigureAwait(false);
+                if (accepted)
+                {
+                    _pendingPushTaskIds.TryRemove(taskId, out _);
+                }
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TimeoutException or IOException
+                                       || (ex is TaskCanceledException && !cancellationToken.IsCancellationRequested))
+            {
+                // Transient transport error: keep queued for next poll cycle.
+                _logger?.Debug(ex, "Deferred pending sync push for task {TaskId}", taskId);
+                break;
+            }
+            catch (InvalidOperationException ex)
+            {
+                // Server rejected the update (400/403/401); surface conflict/error instead of looping silently.
+                _logger?.Warning(ex, "Pending sync push rejected for task {TaskId}", taskId);
+                SyncConflictDetected?.Invoke(this, new SyncConflictEventArgs(
+                    localTask.Id,
+                    localTask.Title,
+                    localTask.UpdatedAt,
+                    DateTimeOffset.UtcNow,
+                    $"本地修改推送被主机拒绝：{ex.Message}"));
+            }
+        }
+    }
+
+    private async Task<bool> SendTaskUpdateCoreAsync(
+        string hostUrl,
+        string sessionToken,
+        TodoItem updatedTask,
+        CancellationToken cancellationToken)
+    {
         var payload = new SyncTaskUpdateRequest(TeamSyncMapper.ToDto(updatedTask));
         var json = JsonSerializer.Serialize(payload, JsonOptions);
 
-        using var req = CreateMemberRequest(HttpMethod.Post, $"{ConnectedHostUrl}/api/sync/task-update", SessionToken);
+        using var req = CreateMemberRequest(HttpMethod.Post, $"{hostUrl}/api/sync/task-update", sessionToken);
         req.Content = new StringContent(json, Encoding.UTF8, "application/json");
 
         using var resp = await _httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
@@ -220,17 +391,36 @@ public sealed class LanTeamSyncClient : IDisposable
 
         var body = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         var result = JsonSerializer.Deserialize<SyncTaskUpdateResponse>(body, JsonOptions);
-        // Only an applied snapshot covers other assignments made before this acknowledgement.
-        return result is { Accepted: true };
-    }
-
-    public void Dispose()
-    {
-        Disconnect();
-        if (_ownsHttpClient)
+        if (result is not { Accepted: true })
         {
-            _httpClient.Dispose();
+            return false;
         }
+
+        _pendingPushTaskIds.TryRemove(updatedTask.Id, out _);
+
+        if (result.ServerUpdatedAt is { } serverUpdatedAt && serverUpdatedAt != updatedTask.UpdatedAt)
+        {
+            var aligned = TodoItem.Rehydrate(
+                updatedTask.Id,
+                updatedTask.Title,
+                updatedTask.Notes,
+                updatedTask.Status,
+                updatedTask.Priority,
+                updatedTask.DueDate,
+                updatedTask.Tags,
+                updatedTask.SubTasks,
+                updatedTask.CreatedAt,
+                serverUpdatedAt,
+                updatedTask.CompletedAt,
+                updatedTask.AssigneeId,
+                updatedTask.AssigneeName,
+                updatedTask.AssignedById,
+                updatedTask.AssignedByName);
+            await _localRepository.UpsertSnapshotAsync(aligned, cancellationToken).ConfigureAwait(false);
+        }
+
+        // Only an applied snapshot covers other assignments made before this acknowledgement.
+        return true;
     }
 
     private async Task PollLoopAsync(TimeSpan interval, CancellationToken cancellationToken)
@@ -298,9 +488,9 @@ public sealed class LanTeamSyncClient : IDisposable
         }
         catch (JsonException)
         {
-            // Non-JSON error body.
+            // Fallback to raw HTTP error.
         }
 
-        throw new HttpRequestException($"同步主机返回 HTTP {(int)response.StatusCode} ({response.ReasonPhrase})");
+        throw new InvalidOperationException($"主机返回 HTTP {(int)response.StatusCode} ({response.ReasonPhrase})。");
     }
 }

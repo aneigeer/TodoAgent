@@ -66,6 +66,7 @@ public sealed class SpeechServiceFactory : ISpeechServiceFactory, IDisposable
     public void Dispose()
     {
         _httpClient.Dispose();
+        ModelManager.Dispose();
     }
 
     private SpeechEngineMode ResolveMode(AppSettings settings)

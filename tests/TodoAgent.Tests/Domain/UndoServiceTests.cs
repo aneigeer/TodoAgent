@@ -111,6 +111,12 @@ public sealed class UndoServiceTests
 
         public Task DeleteTeamMemberAsync(Guid id, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
+        public Task ApplySyncSnapshotAsync(
+            IReadOnlyList<TeamMember> members,
+            IReadOnlyList<TodoItem> tasksToUpsert,
+            IReadOnlyList<Guid> taskIdsToDelete,
+            CancellationToken cancellationToken = default) => Task.CompletedTask;
+
         public Task<ApplyPlanResult> ApplyPlanAsync(
             AgentActionPlan plan,
             IReadOnlySet<Guid>? selectedActionIds,

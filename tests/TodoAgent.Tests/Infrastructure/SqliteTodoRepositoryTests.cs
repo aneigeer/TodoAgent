@@ -312,4 +312,42 @@ public sealed class SqliteTodoRepositoryTests
         Assert.Single(restored.SubTasks);
         Assert.Equal("Keep subtask", restored.SubTasks[0].Title);
     }
+
+    [Fact]
+    public async Task ApplySyncSnapshotAsync_ShouldCommitAllChangesAtomicallyInSingleTransaction()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+
+        var existingToDelete = TodoItem.Create("Old delegated task", Now);
+        await repo.AddAsync(existingToDelete);
+
+        var member = TodoAgent.Domain.Team.TeamMember.Create("成员A", TodoAgent.Domain.Team.TeamRole.Member, Now, ["SQLite"]);
+        var newTask = TodoItem.Create("Synced task", Now, assigneeId: member.Id, assigneeName: member.Name);
+
+        await repo.ApplySyncSnapshotAsync([member], [newTask], [existingToDelete.Id]);
+
+        Assert.Null(await repo.GetByIdAsync(existingToDelete.Id));
+        Assert.NotNull(await repo.GetByIdAsync(newTask.Id));
+        Assert.NotNull(await repo.GetTeamMemberByIdAsync(member.Id));
+    }
+
+    [Fact]
+    public async Task CancelledTransaction_ShouldRollbackCleanlyWithoutLeavingConnectionInBrokenState()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        var item = TodoItem.Create("Should not persist", Now);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => repo.AddAsync(item, cts.Token));
+
+        // Repository connection must remain clean and usable after cancelled operation.
+        Assert.Empty(await repo.ListAllTasksAsync());
+        var followUp = TodoItem.Create("Subsequent valid task", Now);
+        await repo.AddAsync(followUp);
+        Assert.Single(await repo.ListAllTasksAsync());
+    }
 }

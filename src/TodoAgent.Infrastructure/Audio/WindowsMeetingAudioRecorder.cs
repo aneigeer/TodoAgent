@@ -215,6 +215,31 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
     }
 
     /// <summary>
+    /// Returns true if the supplied WAV file is already 16 kHz / 16-bit / Mono PCM and needs no resampling.
+    /// </summary>
+    public static bool IsAlreadyWhisperFormat(string wavPath)
+    {
+        if (string.IsNullOrWhiteSpace(wavPath) || !File.Exists(wavPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var reader = new WaveFileReader(wavPath);
+            var format = reader.WaveFormat;
+            return format.Encoding == WaveFormatEncoding.Pcm
+                   && format.SampleRate == TargetSampleRate
+                   && format.BitsPerSample == 16
+                   && format.Channels == 1;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Converts any standard PCM/IEEE-float WAV file into 16 kHz / 16-bit / Mono PCM WAV required by Whisper.net.
     /// </summary>
     public static void NormalizeWavForWhisper(string inputWavPath, string outputWavPath)

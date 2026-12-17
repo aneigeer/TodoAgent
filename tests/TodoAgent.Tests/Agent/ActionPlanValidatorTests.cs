@@ -178,4 +178,65 @@ public sealed class ActionPlanValidatorTests
         Assert.Equal("Write architecture ADR", action.TargetTaskTitleSnapshot);
         Assert.Equal(existing.UpdatedAt, action.ExpectedUpdatedAt);
     }
+
+    [Fact]
+    public async Task ValidateAsync_ShouldBlockCumulativeSplitSubtasksExceedingLimit()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+
+        var existingTitles = Enumerable.Range(1, TodoAgent.Domain.Validation.DomainRules.MaxSubTaskCount - 5)
+            .Select(i => $"Existing {i}")
+            .ToArray();
+        var existing = TodoItem.Create("Big task", Now, subTaskTitles: existingTitles);
+        await repo.AddAsync(existing);
+
+        var validator = new ActionPlanValidator(repo);
+        // Existing (Max-5) + 4 + 4 = Max+3 > MaxSubTaskCount, even though each individual action <= 8.
+        var json = $$"""
+            {
+              "summary": "Split too many subtasks across two actions",
+              "actions": [
+                { "type": "SplitSubtasks", "targetTaskId": "{{existing.Id}}", "subTaskTitles": ["A1", "A2", "A3", "A4"] },
+                { "type": "SplitSubtasks", "targetTaskId": "{{existing.Id}}", "subTaskTitles": ["B1", "B2", "B3", "B4"] }
+              ]
+            }
+            """;
+
+        var result = await validator.ValidateAsync(json);
+
+        Assert.False(result.IsValid);
+        Assert.Contains(result.Errors, e => e.Contains("cumulative", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task ValidateAsync_ShouldBlockMutuallyExclusiveActionsOnSameTask()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+
+        var task1 = TodoItem.Create("Task One", Now);
+        var task2 = TodoItem.Create("Task Two", Now);
+        await repo.AddAsync(task1);
+        await repo.AddAsync(task2);
+
+        var validator = new ActionPlanValidator(repo);
+        var json = $$"""
+            {
+              "summary": "Conflicting operations",
+              "actions": [
+                { "type": "Complete", "targetTaskId": "{{task1.Id}}" },
+                { "type": "Complete", "targetTaskId": "{{task1.Id}}" },
+                { "type": "Archive", "targetTaskId": "{{task2.Id}}" },
+                { "type": "Update", "targetTaskId": "{{task2.Id}}", "title": "Edited after archive" }
+              ]
+            }
+            """;
+
+        var result = await validator.ValidateAsync(json);
+
+        Assert.False(result.IsValid);
+        Assert.Contains(result.Errors, e => e.Contains("already scheduled to be Completed", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(result.Errors, e => e.Contains("already scheduled to be Archived", StringComparison.OrdinalIgnoreCase));
+    }
 }

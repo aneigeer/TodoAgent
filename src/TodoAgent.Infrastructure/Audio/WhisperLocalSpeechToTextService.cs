@@ -48,22 +48,32 @@ public sealed class WhisperLocalSpeechToTextService : ISpeechToTextService
 
         var sw = Stopwatch.StartNew();
         var modelPath = _modelManager.GetModelPath(_modelKey);
-        var tempNormalized = Path.Combine(Path.GetTempPath(), $"todoagent-whisper-{Guid.NewGuid():N}.wav");
+        string? tempNormalized = null;
 
         try
         {
-            await Task.Run(() => WindowsMeetingAudioRecorder.NormalizeWavForWhisper(wavFilePath, tempNormalized), cancellationToken)
-                .ConfigureAwait(false);
+            string inputForWhisper;
+            if (WindowsMeetingAudioRecorder.IsAlreadyWhisperFormat(wavFilePath))
+            {
+                inputForWhisper = wavFilePath;
+            }
+            else
+            {
+                tempNormalized = Path.Combine(Path.GetTempPath(), $"todoagent-whisper-{Guid.NewGuid():N}.wav");
+                await Task.Run(() => WindowsMeetingAudioRecorder.NormalizeWavForWhisper(wavFilePath, tempNormalized), cancellationToken)
+                    .ConfigureAwait(false);
+                inputForWhisper = tempNormalized;
+            }
 
-            var audioDuration = WindowsMeetingAudioRecorder.GetWavDuration(tempNormalized);
+            var audioDuration = WindowsMeetingAudioRecorder.GetWavDuration(inputForWhisper);
 
-            using var factory = WhisperFactory.FromPath(modelPath);
+            var factory = _modelManager.GetOrLoadFactory(modelPath);
             var builder = factory.CreateBuilder();
             var lang = string.IsNullOrWhiteSpace(languageHint) ? "auto" : languageHint.Trim().ToLowerInvariant();
             builder = builder.WithLanguage(lang);
 
             using var processor = builder.Build();
-            await using var wavStream = File.OpenRead(tempNormalized);
+            await using var wavStream = File.OpenRead(inputForWhisper);
 
             var sb = new StringBuilder();
             string? detectedLang = lang == "auto" ? null : lang;
@@ -109,7 +119,7 @@ public sealed class WhisperLocalSpeechToTextService : ISpeechToTextService
         }
         finally
         {
-            if (File.Exists(tempNormalized))
+            if (tempNormalized is not null && File.Exists(tempNormalized))
             {
                 try
                 {

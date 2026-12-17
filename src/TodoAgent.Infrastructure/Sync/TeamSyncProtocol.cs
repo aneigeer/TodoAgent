@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Text;
 using TodoAgent.Domain.Models;
 using TodoAgent.Domain.Team;
 
@@ -24,7 +25,8 @@ public sealed record SyncTeamMemberDto(
 
 public sealed record SyncJoinRequest(
     string MemberName,
-    IReadOnlyList<string> Skills);
+    IReadOnlyList<string> Skills,
+    string? DeviceCredential = null);
 
 public sealed record SyncJoinResponse(
     Guid MemberId,
@@ -67,7 +69,15 @@ public sealed record SyncTaskUpdateRequest(SyncTaskDto Task);
 public sealed record SyncTaskUpdateResponse(
     bool Accepted,
     long Revision,
-    string? Message);
+    string? Message,
+    DateTimeOffset? ServerUpdatedAt = null);
+
+public sealed record SyncConflictEventArgs(
+    Guid TaskId,
+    string TaskTitle,
+    DateTimeOffset LocalUpdatedAt,
+    DateTimeOffset RemoteUpdatedAt,
+    string Message);
 
 public sealed record RemoteTaskUpdatedEventArgs(
     Guid ActorMemberId,
@@ -90,6 +100,12 @@ public static class TeamSyncMapper
 {
     public const string PairingCodeHeader = "X-TodoAgent-Pairing-Code";
     public const string MemberTokenHeader = "X-TodoAgent-Member-Token";
+
+    public static string ComputeCredentialHash(string value)
+    {
+        var bytes = Encoding.UTF8.GetBytes(value.Trim());
+        return Convert.ToHexString(SHA256.HashData(bytes));
+    }
 
     public static SyncTeamMemberDto ToDto(TeamMember member) => new(
         member.Id,

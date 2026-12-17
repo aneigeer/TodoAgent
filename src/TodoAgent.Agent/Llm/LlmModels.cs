@@ -28,7 +28,8 @@ public sealed record LlmToolDefinition(
 public sealed record LlmCompletionRequest(
     IReadOnlyList<LlmMessage> Messages,
     IReadOnlyList<LlmToolDefinition> Tools,
-    double Temperature = 0.2);
+    double Temperature = 0.2,
+    bool ResponseFormatJsonObject = false);
 
 public sealed record LlmUsage(
     int PromptTokens,
@@ -48,4 +49,5 @@ public sealed record LlmClientOptions(
     string BaseUrl,
     string Model,
     string ApiKey,
-    int TimeoutSeconds = 45);
+    int TimeoutSeconds = 45,
+    int MaxTransientRetries = 2);

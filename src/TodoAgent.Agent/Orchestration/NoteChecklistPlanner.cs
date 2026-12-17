@@ -63,10 +63,13 @@ internal static partial class NoteChecklistPlanner
             {
                 // The model can only suggest strings. Task identity and action types are assigned locally.
                 var request = new LlmCompletionRequest(
-                    [new(LlmRole.System, Instruction), new(LlmRole.User, text)], Tools: []);
+                    [new(LlmRole.System, Instruction), new(LlmRole.User, text)],
+                    Tools: [],
+                    ResponseFormatJsonObject: true);
                 var response = await client.CompleteAsync(request, token).ConfigureAwait(false);
                 usage = response.Usage;
-                using var document = JsonDocument.Parse(response.Content ?? string.Empty);
+                var jsonPayload = ActionPlanValidator.ExtractJsonObject(response.Content ?? string.Empty);
+                using var document = JsonDocument.Parse(jsonPayload);
                 var root = document.RootElement;
                 if (response.HasToolCalls || root.ValueKind != JsonValueKind.Object
                     || !root.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array

@@ -91,6 +91,8 @@ public sealed record TeamSettings
     public string RemotePairingCode { get; init; } = string.Empty;
 
     public string RemoteSessionToken { get; init; } = string.Empty;
+
+    public string ClientDeviceSecret { get; init; } = string.Empty;
 }
 
 public sealed record AppSettings

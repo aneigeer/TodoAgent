@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Globalization;
 using TodoAgent.Agent.Llm;
 using TodoAgent.Agent.Tools;
@@ -79,25 +78,24 @@ public sealed class TaskPlanningAgent
             leader,
             cancellationToken);
 
-    public async Task<AgentRunResult> PlanAsync(
+    public Task<AgentRunResult> PlanAsync(
         string userPrompt,
         CancellationToken cancellationToken = default)
     {
-        var totalSw = Stopwatch.StartNew();
-        var steps = new List<AgentTraceStep>();
-        var stepNumber = 1;
-        var retryCount = 0;
-        var promptTokens = 0;
-        var completionTokens = 0;
-        var tokensEstimated = true;
-        var activeModel = _llmClient.ModelName;
-
         if (string.IsNullOrWhiteSpace(userPrompt))
         {
-            totalSw.Stop();
-            return AgentRunResult.Failure(
+            var emptyTrace = new AgentTrace(
+                ModeName: _llmClient.ModeName,
+                ModelName: _llmClient.ModelName,
+                TotalDurationMs: 0,
+                RetryCount: 0,
+                EstimatedPromptTokens: 0,
+                EstimatedCompletionTokens: 0,
+                TokensAreEstimated: true,
+                Steps: []);
+            return Task.FromResult(AgentRunResult.Failure(
                 "Please enter an instruction for the planning agent.",
-                BuildTrace(activeModel, totalSw.ElapsedMilliseconds, retryCount, promptTokens, completionTokens, tokensEstimated, steps));
+                emptyTrace));
         }
 
         var today = DomainRules.GetLocalToday(_timeProvider);
@@ -107,192 +105,16 @@ public sealed class TaskPlanningAgent
             new(LlmRole.User, userPrompt.Trim()),
         };
 
-        try
-        {
-            var toolRounds = 0;
-            IReadOnlyList<string> lastValidationErrors = [];
-
-            while (true)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                var llmSw = Stopwatch.StartNew();
-                var allowTools = toolRounds < _options.MaxToolRounds;
-                var request = new LlmCompletionRequest(
-                    Messages: messages,
-                    Tools: allowTools ? _readTools.Definitions : [],
-                    Temperature: 0.2);
-
-                var response = await _llmClient.CompleteAsync(request, cancellationToken).ConfigureAwait(false);
-                llmSw.Stop();
-
-                activeModel = string.IsNullOrWhiteSpace(response.ModelName) ? activeModel : response.ModelName;
-                if (response.Usage is not null)
-                {
-                    promptTokens += response.Usage.PromptTokens;
-                    completionTokens += response.Usage.CompletionTokens;
-                    tokensEstimated = tokensEstimated && response.Usage.IsEstimated;
-                }
-                else
-                {
-                    promptTokens += EstimateMessageTokens(messages);
-                    completionTokens += EstimateTextTokens(response.Content ?? string.Empty);
-                }
-
-                if (response.HasToolCalls && allowTools)
-                {
-                    toolRounds++;
-                    steps.Add(new AgentTraceStep(
-                        stepNumber++,
-                        AgentTraceStepKind.LlmCall,
-                        $"LLM Round (Tool Request #{toolRounds})",
-                        llmSw.ElapsedMilliseconds,
-                        $"Messages={messages.Count}",
-                        $"Requested {response.ToolCalls.Count} tool call(s): {string.Join(", ", response.ToolCalls.Select(t => t.Name))}",
-                        Succeeded: true));
-
-                    messages.Add(new LlmMessage(LlmRole.Assistant, response.Content, response.ToolCalls));
-
-                    foreach (var toolCall in response.ToolCalls)
-                    {
-                        var toolSw = Stopwatch.StartNew();
-                        var toolResult = await _readTools.ExecuteAsync(toolCall, cancellationToken).ConfigureAwait(false);
-                        toolSw.Stop();
-
-                        steps.Add(new AgentTraceStep(
-                            stepNumber++,
-                            AgentTraceStepKind.ToolCall,
-                            toolCall.Name,
-                            toolSw.ElapsedMilliseconds,
-                            Truncate(toolCall.ArgumentsJson, 120),
-                            toolResult.OutputSummary,
-                            Succeeded: toolResult.Succeeded));
-
-                        messages.Add(new LlmMessage(
-                            Role: LlmRole.Tool,
-                            Content: toolResult.JsonPayload,
-                            ToolCallId: toolCall.Id,
-                            ToolName: toolCall.Name));
-                    }
-
-                    continue;
-                }
-
-                steps.Add(new AgentTraceStep(
-                    stepNumber++,
-                    AgentTraceStepKind.LlmCall,
-                    retryCount == 0 ? "LLM Plan Generation" : $"LLM Repair Attempt #{retryCount}",
-                    llmSw.ElapsedMilliseconds,
-                    $"Messages={messages.Count}",
-                    $"Received {(response.Content?.Length ?? 0)} chars",
-                    Succeeded: !string.IsNullOrWhiteSpace(response.Content)));
-
-                var valSw = Stopwatch.StartNew();
-                var validation = await _validator.ValidateAsync(response.Content, cancellationToken).ConfigureAwait(false);
-                valSw.Stop();
-
-                if (validation.IsValid && validation.Plan is not null)
-                {
-                    steps.Add(new AgentTraceStep(
-                        stepNumber++,
-                        AgentTraceStepKind.Validation,
-                        "ActionPlanValidator",
-                        valSw.ElapsedMilliseconds,
-                        "Guardrail schema & DB existence check",
-                        $"Passed ({validation.Plan.Actions.Count} validated action(s))",
-                        Succeeded: true));
-
-                    totalSw.Stop();
-                    return AgentRunResult.Success(
-                        validation.Plan,
-                        BuildTrace(activeModel, totalSw.ElapsedMilliseconds, retryCount, promptTokens, completionTokens, tokensEstimated, steps));
-                }
-
-                lastValidationErrors = validation.Errors;
-                steps.Add(new AgentTraceStep(
-                    stepNumber++,
-                    AgentTraceStepKind.Validation,
-                    "ActionPlanValidator",
-                    valSw.ElapsedMilliseconds,
-                    "Guardrail schema & DB existence check",
-                    $"Blocked ({validation.Errors.Count} error(s)): {Truncate(string.Join("; ", validation.Errors), 180)}",
-                    Succeeded: false));
-
-                if (retryCount >= _options.MaxValidationRetries)
-                {
-                    totalSw.Stop();
-                    return AgentRunResult.Failure(
-                        $"ActionPlan failed safety validation after {retryCount} retries: {string.Join(" | ", lastValidationErrors)}",
-                        BuildTrace(activeModel, totalSw.ElapsedMilliseconds, retryCount, promptTokens, completionTokens, tokensEstimated, steps),
-                        lastValidationErrors);
-                }
-
-                retryCount++;
-                var repairPrompt = BuildRepairPrompt(validation.Errors);
-                steps.Add(new AgentTraceStep(
-                    stepNumber++,
-                    AgentTraceStepKind.Retry,
-                    $"Retry #{retryCount}",
-                    DurationMs: 0,
-                    $"Feeding {validation.Errors.Count} validation error(s) back to LLM",
-                    "Requesting repaired JSON ActionPlan",
-                    Succeeded: true));
-
-                messages.Add(new LlmMessage(LlmRole.Assistant, response.Content ?? string.Empty));
-                messages.Add(new LlmMessage(LlmRole.User, repairPrompt));
-            }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            totalSw.Stop();
-            steps.Add(new AgentTraceStep(
-                stepNumber,
-                AgentTraceStepKind.Error,
-                "Cancelled",
-                0,
-                "User cancelled request",
-                "Execution stopped before applying any changes",
-                Succeeded: false));
-
-            return AgentRunResult.Failure(
-                "Planning was cancelled.",
-                BuildTrace(activeModel, totalSw.ElapsedMilliseconds, retryCount, promptTokens, completionTokens, tokensEstimated, steps));
-        }
-        catch (Exception ex) when (ex is TimeoutException or HttpRequestException or InvalidOperationException)
-        {
-            totalSw.Stop();
-            steps.Add(new AgentTraceStep(
-                stepNumber,
-                AgentTraceStepKind.Error,
-                ex.GetType().Name,
-                0,
-                "LLM transport/runtime error",
-                Truncate(ex.Message, 200),
-                Succeeded: false));
-
-            return AgentRunResult.Failure(
-                $"Agent execution failed: {ex.Message}",
-                BuildTrace(activeModel, totalSw.ElapsedMilliseconds, retryCount, promptTokens, completionTokens, tokensEstimated, steps));
-        }
+        return AgentLoopRunner.RunAsync(
+            new AgentLoopRequest(
+                Client: _llmClient,
+                Validator: _validator,
+                Options: _options,
+                Messages: messages,
+                Temperature: 0.2,
+                ReadTools: _readTools),
+            cancellationToken);
     }
-
-    private AgentTrace BuildTrace(
-        string modelName,
-        long totalMs,
-        int retryCount,
-        int promptTokens,
-        int completionTokens,
-        bool tokensEstimated,
-        List<AgentTraceStep> steps) =>
-        new(
-            ModeName: _llmClient.ModeName,
-            ModelName: modelName,
-            TotalDurationMs: totalMs,
-            RetryCount: retryCount,
-            EstimatedPromptTokens: promptTokens,
-            EstimatedCompletionTokens: completionTokens,
-            TokensAreEstimated: tokensEstimated,
-            Steps: steps);
 
     private static string BuildSystemPrompt(DateOnly today)
     {
@@ -326,21 +148,4 @@ public sealed class TaskPlanningAgent
             5. Respond in the same language as the user's request. Output raw JSON only with no extra commentary.
             """;
     }
-
-    private static string BuildRepairPrompt(IReadOnlyList<string> errors) =>
-        "Your previous JSON ActionPlan failed strict validation:\n- "
-        + string.Join("\n- ", errors)
-        + "\nFix all issues and return ONLY a valid JSON object matching the ActionPlan schema.";
-
-    private static int EstimateMessageTokens(List<LlmMessage> messages)
-    {
-        var chars = messages.Sum(m => m.Content?.Length ?? 0);
-        return Math.Max(1, (int)Math.Ceiling(chars / 3.5));
-    }
-
-    private static int EstimateTextTokens(string text) =>
-        Math.Max(1, (int)Math.Ceiling(text.Length / 3.5));
-
-    private static string Truncate(string value, int maxLen) =>
-        value.Length <= maxLen ? value : value[..maxLen] + "...";
 }

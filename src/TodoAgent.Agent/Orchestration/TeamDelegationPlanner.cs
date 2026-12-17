@@ -140,144 +140,39 @@ internal static class TeamDelegationPlanner
                 return AgentRunResult.Success(validation.Plan, BuildTrace());
             }
 
-            // Real LLM mode: tool calling + validator gate + self-repair loop.
+            // Real LLM mode: shared bounded tool calling + validator gate + self-repair loop.
             var messages = new List<LlmMessage>
             {
                 new(LlmRole.System, BuildSystemPrompt(today, leader)),
                 new(LlmRole.User, goalPrompt.Trim()),
             };
 
-            var toolRounds = 0;
-            IReadOnlyList<string> lastErrors = [];
-
-            while (true)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var allowTools = toolRounds < options.MaxToolRounds;
-
-                var llmSw = Stopwatch.StartNew();
-                var response = await client
-                    .CompleteAsync(
-                        new LlmCompletionRequest(messages, allowTools ? readTools.Definitions : [], Temperature: 0.2),
-                        cancellationToken)
-                    .ConfigureAwait(false);
-                llmSw.Stop();
-
-                activeModel = string.IsNullOrWhiteSpace(response.ModelName) ? activeModel : response.ModelName;
-                if (response.Usage is not null)
-                {
-                    promptTokens += response.Usage.PromptTokens;
-                    completionTokens += response.Usage.CompletionTokens;
-                    tokensEstimated = tokensEstimated && response.Usage.IsEstimated;
-                }
-
-                if (response.HasToolCalls && allowTools)
-                {
-                    toolRounds++;
-                    steps.Add(new AgentTraceStep(
-                        stepNumber++,
-                        AgentTraceStepKind.LlmCall,
-                        $"LLM Delegation Tool Round #{toolRounds}",
-                        llmSw.ElapsedMilliseconds,
-                        $"Messages={messages.Count}",
-                        $"Requested {string.Join(", ", response.ToolCalls.Select(c => c.Name))}",
-                        Succeeded: true));
-
-                    messages.Add(new LlmMessage(LlmRole.Assistant, response.Content, response.ToolCalls));
-                    foreach (var tc in response.ToolCalls)
-                    {
-                        var tSw = Stopwatch.StartNew();
-                        var toolRes = await readTools.ExecuteAsync(tc, cancellationToken).ConfigureAwait(false);
-                        tSw.Stop();
-                        steps.Add(new AgentTraceStep(
-                            stepNumber++,
-                            AgentTraceStepKind.ToolCall,
-                            tc.Name,
-                            tSw.ElapsedMilliseconds,
-                            tc.ArgumentsJson,
-                            toolRes.OutputSummary,
-                            toolRes.Succeeded));
-                        messages.Add(new LlmMessage(LlmRole.Tool, toolRes.JsonPayload, ToolCallId: tc.Id, ToolName: tc.Name));
-                    }
-
-                    continue;
-                }
-
-                steps.Add(new AgentTraceStep(
-                    stepNumber++,
-                    AgentTraceStepKind.LlmCall,
-                    retryCount == 0 ? "LLM Delegation Plan" : $"LLM Repair Attempt #{retryCount}",
-                    llmSw.ElapsedMilliseconds,
-                    $"Messages={messages.Count}",
-                    $"Received {(response.Content?.Length ?? 0)} chars",
-                    Succeeded: !string.IsNullOrWhiteSpace(response.Content)));
-
-                var valSw = Stopwatch.StartNew();
-                var validation = await validator
-                    .ValidateAsync(response.Content, cancellationToken, delegatingLeader: leader)
-                    .ConfigureAwait(false);
-                valSw.Stop();
-
-                var guardErrors = new List<string>(validation.Errors);
-                if (validation.IsValid && validation.Plan is not null)
-                {
-                    if (validation.Plan.Actions.Any(a => a.Type != ProposedActionType.Create && a.Type != ProposedActionType.Update))
-                    {
-                        guardErrors.Add("Team delegation plans may only Create or Update tasks.");
-                    }
-                }
-
-                if (validation.IsValid && validation.Plan is not null && guardErrors.Count == 0)
-                {
-                    steps.Add(new AgentTraceStep(
-                        stepNumber++,
-                        AgentTraceStepKind.Validation,
-                        "ActionPlanValidator",
-                        valSw.ElapsedMilliseconds,
-                        "Verify assignee IDs & schema",
-                        $"Passed ({validation.Plan.Actions.Count} delegated task(s))",
-                        Succeeded: true));
-
-                    totalSw.Stop();
-                    return AgentRunResult.Success(validation.Plan, BuildTrace());
-                }
-
-                lastErrors = guardErrors;
-                steps.Add(new AgentTraceStep(
-                    stepNumber++,
-                    AgentTraceStepKind.Validation,
-                    "ActionPlanValidator",
-                    valSw.ElapsedMilliseconds,
-                    "Verify assignee IDs & schema",
-                    $"Blocked ({guardErrors.Count}): {string.Join("; ", guardErrors)}",
-                    Succeeded: false));
-
-                if (retryCount >= options.MaxValidationRetries)
-                {
-                    totalSw.Stop();
-                    return AgentRunResult.Failure(
-                        $"团队派发提案未通过校验门禁：{string.Join(" | ", lastErrors)}",
-                        BuildTrace(),
-                        lastErrors);
-                }
-
-                retryCount++;
-                steps.Add(new AgentTraceStep(
-                    stepNumber++,
-                    AgentTraceStepKind.Retry,
-                    $"Retry #{retryCount}",
-                    0,
-                    $"Feeding {guardErrors.Count} error(s) back to LLM",
-                    "Requesting repaired delegation JSON",
-                    Succeeded: true));
-
-                messages.Add(new LlmMessage(LlmRole.Assistant, response.Content ?? string.Empty));
-                messages.Add(new LlmMessage(
-                    LlmRole.User,
-                    "Your delegation JSON failed validation:\n- "
-                    + string.Join("\n- ", guardErrors)
-                    + "\nUse real member IDs from get_team_workload and return ONLY valid JSON."));
-            }
+            return await AgentLoopRunner.RunAsync(
+                new AgentLoopRequest(
+                    Client: client,
+                    Validator: validator,
+                    Options: options,
+                    Messages: messages,
+                    Temperature: 0.2,
+                    ReadTools: readTools,
+                    DelegatingLeader: leader,
+                    ExtraPlanGuard: plan => plan.Actions.Any(a => a.Type != ProposedActionType.Create && a.Type != ProposedActionType.Update)
+                        ? ["Team delegation plans may only Create or Update tasks."]
+                        : [],
+                    ToolRoundStepPrefix: "LLM Delegation Tool Round (#",
+                    PlanStepName: "LLM Delegation Plan",
+                    ValidationInputSummary: "Verify assignee IDs & schema",
+                    ValidationPassedNoun: "delegated task(s)",
+                    RetryOutputSummary: "Requesting repaired delegation JSON",
+                    CancelledMessage: "已取消团队任务拆分。",
+                    FailureMessagePrefix: "团队任务拆分失败：",
+                    MaxRetriesFailurePrefix: "团队派发提案未通过校验门禁：",
+                    IncludeRetryCountInMaxFailure: false,
+                    RepairPromptBuilder: errs =>
+                        "Your delegation JSON failed validation:\n- "
+                        + string.Join("\n- ", errs)
+                        + "\nUse real member IDs from get_team_workload and return ONLY valid JSON."),
+                cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -285,7 +180,7 @@ internal static class TeamDelegationPlanner
             steps.Add(new AgentTraceStep(stepNumber, AgentTraceStepKind.Error, "Cancelled", 0, "User cancelled", "Stopped", false));
             return AgentRunResult.Failure("已取消团队任务拆分。", BuildTrace());
         }
-        catch (Exception ex) when (ex is TimeoutException or HttpRequestException or InvalidOperationException)
+        catch (Exception ex) when (ex is JsonException or TimeoutException or HttpRequestException or InvalidOperationException)
         {
             totalSw.Stop();
             steps.Add(new AgentTraceStep(stepNumber, AgentTraceStepKind.Error, ex.GetType().Name, 0, "Runtime error", ex.Message, false));

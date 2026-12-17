@@ -143,4 +143,224 @@ public sealed class LanTeamSyncTests
         await client.PullNowAsync();
         Assert.Empty(await memberRepo.ListAllTasksAsync());
     }
+
+    [Fact]
+    public async Task LanHost_ShouldBlockSameNameDeviceTakeover_InvalidateOldSession_AndSurviveRestart()
+    {
+        using var leaderRepo = new SqliteTodoRepository("Data Source=:memory:");
+        using var memberRepo = new SqliteTodoRepository("Data Source=:memory:");
+        using var attackerRepo = new SqliteTodoRepository("Data Source=:memory:");
+        await leaderRepo.InitializeAsync();
+        await memberRepo.InitializeAsync();
+        await attackerRepo.InitializeAsync();
+
+        var leader = TeamMember.Create("张经理", TeamRole.Leader, Now);
+        await leaderRepo.UpsertTeamMemberAsync(leader);
+
+        using var host = new LanTeamSyncHost(leaderRepo);
+        host.Start(port: 0, pairingCode: "112233");
+        var hostUrl = $"http://127.0.0.1:{host.BoundPort}";
+
+        using var legitimateClient = new LanTeamSyncClient(memberRepo, deviceCredential: "legit-device-credential-123456");
+        var (firstJoin, _) = await legitimateClient.JoinAndStartAsync(
+            hostUrl, "112233", "周小雨", ["UI"], TimeSpan.FromMinutes(5));
+
+        // Another device with the same pairing code CANNOT hijack "周小雨" by name (403 Forbidden).
+        using var attackerClient = new LanTeamSyncClient(attackerRepo, deviceCredential: "attacker-device-credential-9999");
+        var hijackEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            attackerClient.JoinAndStartAsync(hostUrl, "112233", "周小雨", ["UI"], TimeSpan.FromMinutes(5)));
+        Assert.Contains("绑定其他设备", hijackEx.Message, StringComparison.Ordinal);
+
+        // Same device rejoining rotates token and invalidates the old session token.
+        var (secondJoin, _) = await legitimateClient.JoinAndStartAsync(
+            hostUrl, "112233", "周小雨", ["UI", "Avalonia"], TimeSpan.FromMinutes(5));
+        Assert.NotEqual(firstJoin.SessionToken, secondJoin.SessionToken);
+
+        using var rawHttp = new HttpClient();
+        using var oldTokenReq = new HttpRequestMessage(HttpMethod.Get, $"{hostUrl}/api/sync/snapshot?since=0");
+        oldTokenReq.Headers.Add(TeamSyncMapper.MemberTokenHeader, firstJoin.SessionToken);
+        using var oldTokenResp = await rawHttp.SendAsync(oldTokenReq);
+        Assert.Equal(System.Net.HttpStatusCode.Unauthorized, oldTokenResp.StatusCode);
+
+        // Host restart preserves persisted session in SQLite so subordinate does NOT get logged out.
+        host.Stop();
+        host.Start(port: 0, pairingCode: "112233");
+        var restartedUrl = $"http://127.0.0.1:{host.BoundPort}";
+        using var newTokenReq = new HttpRequestMessage(HttpMethod.Get, $"{restartedUrl}/api/sync/snapshot?since=0");
+        newTokenReq.Headers.Add(TeamSyncMapper.MemberTokenHeader, secondJoin.SessionToken);
+        using var newTokenResp = await rawHttp.SendAsync(newTokenReq);
+        Assert.Equal(System.Net.HttpStatusCode.OK, newTokenResp.StatusCode);
+    }
+
+    [Fact]
+    public async Task LanHost_TaskUpdate_ShouldEnforceStateTransitionsAndEnumValidationWithHttp400()
+    {
+        using var leaderRepo = new SqliteTodoRepository("Data Source=:memory:");
+        using var memberRepo = new SqliteTodoRepository("Data Source=:memory:");
+        await leaderRepo.InitializeAsync();
+        await memberRepo.InitializeAsync();
+
+        var leader = TeamMember.Create("张经理", TeamRole.Leader, Now);
+        await leaderRepo.UpsertTeamMemberAsync(leader);
+
+        using var host = new LanTeamSyncHost(leaderRepo);
+        host.Start(port: 0, pairingCode: "334455");
+        var hostUrl = $"http://127.0.0.1:{host.BoundPort}";
+
+        using var client = new LanTeamSyncClient(memberRepo);
+        var (joined, _) = await client.JoinAndStartAsync(hostUrl, "334455", "小陈", ["QA"], TimeSpan.FromMinutes(5));
+
+        var archivedTask = TodoItem.Create(
+            "已归档任务", Now, assigneeId: joined.MemberId, assigneeName: joined.MemberName,
+            assignedById: leader.Id, assignedByName: leader.Name);
+        archivedTask.Archive(Now.AddMinutes(1));
+        await leaderRepo.AddAsync(archivedTask);
+
+        using var rawHttp = new HttpClient();
+
+        // 1. Illegal state transition Archived -> Completed must return HTTP 400.
+        var illegalDto = TeamSyncMapper.ToDto(archivedTask) with { Status = TodoStatus.Completed };
+        var illegalJson = System.Text.Json.JsonSerializer.Serialize(
+            new SyncTaskUpdateRequest(illegalDto),
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
+        using var illegalReq = new HttpRequestMessage(HttpMethod.Post, $"{hostUrl}/api/sync/task-update")
+        {
+            Content = new StringContent(illegalJson, System.Text.Encoding.UTF8, "application/json"),
+        };
+        illegalReq.Headers.Add(TeamSyncMapper.MemberTokenHeader, joined.SessionToken);
+        using var illegalResp = await rawHttp.SendAsync(illegalReq);
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, illegalResp.StatusCode);
+
+        // 2. Undefined enum value must return HTTP 400 (not crash/disconnect).
+        var badEnumDto = TeamSyncMapper.ToDto(archivedTask) with { Status = (TodoStatus)999 };
+        var badEnumJson = System.Text.Json.JsonSerializer.Serialize(
+            new SyncTaskUpdateRequest(badEnumDto),
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
+        using var badEnumReq = new HttpRequestMessage(HttpMethod.Post, $"{hostUrl}/api/sync/task-update")
+        {
+            Content = new StringContent(badEnumJson, System.Text.Encoding.UTF8, "application/json"),
+        };
+        badEnumReq.Headers.Add(TeamSyncMapper.MemberTokenHeader, joined.SessionToken);
+        using var badEnumResp = await rawHttp.SendAsync(badEnumReq);
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, badEnumResp.StatusCode);
+    }
+
+    [Fact]
+    public async Task LanHost_ShouldRejectTruncatedBodyAndRateLimitRepeatedPairingFailures()
+    {
+        using var leaderRepo = new SqliteTodoRepository("Data Source=:memory:");
+        await leaderRepo.InitializeAsync();
+        var clock = new MutableTimeProvider(Now);
+
+        using var host = new LanTeamSyncHost(leaderRepo, timeProvider: clock, maxPairingFailures: 3);
+        host.Start(port: 0, pairingCode: "778899");
+        var hostUrl = $"http://127.0.0.1:{host.BoundPort}";
+
+        // 1. Truncated HTTP body (claims Content-Length: 200 but disconnects after 10 bytes) must be rejected.
+        using (var tcp = new System.Net.Sockets.TcpClient())
+        {
+            await tcp.ConnectAsync(System.Net.IPAddress.Loopback, host.BoundPort);
+            await using var stream = tcp.GetStream();
+            var rawRequest =
+                "POST /api/team/join HTTP/1.1\r\n" +
+                $"Host: 127.0.0.1:{host.BoundPort}\r\n" +
+                $"{TeamSyncMapper.PairingCodeHeader}: 778899\r\n" +
+                "Content-Length: 200\r\n\r\n" +
+                "{\"memberNa";
+            var bytes = System.Text.Encoding.ASCII.GetBytes(rawRequest);
+            await stream.WriteAsync(bytes);
+            await stream.FlushAsync();
+            tcp.Client.Shutdown(System.Net.Sockets.SocketShutdown.Send);
+
+            var readBuf = new byte[256];
+            var received = await stream.ReadAsync(readBuf);
+            Assert.Equal(0, received); // Server closed cleanly without applying truncated request.
+        }
+
+        Assert.Empty(await leaderRepo.ListTeamMembersAsync(activeOnly: false));
+
+        // 2. Repeated wrong pairing codes trigger HTTP 429 lockout and recover after lockout expires.
+        using var rawHttp = new HttpClient();
+        for (var i = 0; i < 3; i++)
+        {
+            using var badReq = new HttpRequestMessage(HttpMethod.Get, $"{hostUrl}/api/health");
+            badReq.Headers.Add(TeamSyncMapper.PairingCodeHeader, "000000");
+            using var badResp = await rawHttp.SendAsync(badReq);
+            Assert.Equal(System.Net.HttpStatusCode.Unauthorized, badResp.StatusCode);
+        }
+
+        using (var lockedReq = new HttpRequestMessage(HttpMethod.Get, $"{hostUrl}/api/health"))
+        {
+            lockedReq.Headers.Add(TeamSyncMapper.PairingCodeHeader, "778899");
+            using var lockedResp = await rawHttp.SendAsync(lockedReq);
+            Assert.Equal(System.Net.HttpStatusCode.TooManyRequests, lockedResp.StatusCode);
+        }
+
+        clock.Advance(TimeSpan.FromSeconds(35));
+        using (var recoveredReq = new HttpRequestMessage(HttpMethod.Get, $"{hostUrl}/api/health"))
+        {
+            recoveredReq.Headers.Add(TeamSyncMapper.PairingCodeHeader, "778899");
+            using var recoveredResp = await rawHttp.SendAsync(recoveredReq);
+            Assert.Equal(System.Net.HttpStatusCode.OK, recoveredResp.StatusCode);
+        }
+    }
+
+    [Fact]
+    public async Task LanClient_PullShouldNotOverwriteNewerLocalEdit_AndShouldSerializeConcurrentPulls()
+    {
+        using var leaderRepo = new SqliteTodoRepository("Data Source=:memory:");
+        using var memberRepo = new SqliteTodoRepository("Data Source=:memory:");
+        await leaderRepo.InitializeAsync();
+        await memberRepo.InitializeAsync();
+
+        var clock = new MutableTimeProvider(Now);
+        var leader = TeamMember.Create("张经理", TeamRole.Leader, Now);
+        await leaderRepo.UpsertTeamMemberAsync(leader);
+
+        using var host = new LanTeamSyncHost(leaderRepo, timeProvider: clock);
+        host.Start(port: 0, pairingCode: "556677");
+        var hostUrl = $"http://127.0.0.1:{host.BoundPort}";
+
+        using var client = new LanTeamSyncClient(memberRepo);
+        var (joined, _) = await client.JoinAndStartAsync(hostUrl, "556677", "林雪", ["Backend"], TimeSpan.FromMinutes(5));
+
+        var task = TodoItem.Create(
+            "接口压测", Now, notes: "初始备注",
+            assigneeId: joined.MemberId, assigneeName: joined.MemberName,
+            assignedById: leader.Id, assignedByName: leader.Name);
+        await leaderRepo.AddAsync(task);
+        host.NotifyLocalDataChanged();
+        await client.PullNowAsync();
+
+        // Subordinate edits locally at Now + 10 min without pushing yet (simulating offline/pending edit).
+        var localCopy = (await memberRepo.GetByIdAsync(task.Id))!;
+        localCopy.UpdateDetails(Now.AddMinutes(10), notes: "下属本地较新修改");
+        await memberRepo.UpdateAsync(localCopy);
+        client.MarkLocalChangePending(localCopy.Id);
+
+        // Leader modifies an unrelated field at Now + 2 min (older than subordinate's local edit).
+        var leaderCopy = (await leaderRepo.GetByIdAsync(task.Id))!;
+        leaderCopy.UpdateDetails(Now.AddMinutes(2), notes: "领导旧快照");
+        await leaderRepo.UpdateAsync(leaderCopy);
+        host.NotifyLocalDataChanged();
+
+        // Concurrent PullNowAsync calls must serialize cleanly, flush pending local edit, and NEVER overwrite local edit with older snapshot.
+        await Task.WhenAll(client.PullNowAsync(), client.PullNowAsync(), client.PullNowAsync());
+
+        var afterLocal = (await memberRepo.GetByIdAsync(task.Id))!;
+        Assert.Equal("下属本地较新修改", afterLocal.Notes);
+        var afterLeader = (await leaderRepo.GetByIdAsync(task.Id))!;
+        Assert.Equal("下属本地较新修改", afterLeader.Notes);
+    }
+
+    private sealed class MutableTimeProvider(DateTimeOffset initialUtc) : TimeProvider
+    {
+        private DateTimeOffset _utc = initialUtc;
+
+        public void Advance(TimeSpan delta) => _utc += delta;
+
+        public override DateTimeOffset GetUtcNow() => _utc;
+
+        public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc;
+    }
 }

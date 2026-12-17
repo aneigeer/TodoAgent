@@ -235,6 +235,54 @@ public sealed class TaskPlanningAgentTests
         Assert.Null(result.Plan);
     }
 
+    [Fact]
+    public async Task PlanNote_WhenLlmWrapsJsonInMarkdownCodeFence_ShouldStripFenceAndSucceed()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+        var task = TodoItem.Create("Release checklist", Now, notes: "Check build\nUpload release");
+        await repo.AddAsync(task);
+
+        var fenced = """
+            ```json
+            {"items":["Check build","Upload release"]}
+            ```
+            """;
+        var mock = new ScriptedLlmClient(req =>
+        {
+            Assert.True(req.ResponseFormatJsonObject);
+            return Task.FromResult(new LlmCompletionResponse(fenced, [], "mock"));
+        });
+        var agent = new TaskPlanningAgent(mock, new TodoReadTools(repo), new ActionPlanValidator(repo));
+
+        var result = await agent.PlanNoteAsync(task, "Check build\nUpload release");
+
+        Assert.True(result.Succeeded, result.ErrorMessage);
+        Assert.NotNull(result.Plan);
+        Assert.Equal(2, result.Plan.Actions.Count);
+    }
+
+    [Fact]
+    public async Task PlanAsync_WhenLlmThrowsJsonException_ShouldCaptureInTraceAndFailGracefully()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+
+        var brokenGatewayLlm = new ScriptedLlmClient(
+            _ => Task.FromException<LlmCompletionResponse>(new System.Text.Json.JsonException("Unexpected '<' in HTML gateway error.")));
+
+        var agent = new TaskPlanningAgent(
+            brokenGatewayLlm,
+            new TodoReadTools(repo),
+            new ActionPlanValidator(repo));
+
+        var result = await agent.PlanAsync("Organize tasks");
+
+        Assert.False(result.Succeeded);
+        Assert.Null(result.Plan);
+        Assert.Contains(result.Trace.Steps, s => s.Kind == AgentTraceStepKind.Error && s.Name == nameof(System.Text.Json.JsonException));
+    }
+
     private sealed class ScriptedLlmClient(params Func<LlmCompletionRequest, Task<LlmCompletionResponse>>[] handlers)
         : ILlmClient
     {

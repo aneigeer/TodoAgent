@@ -145,119 +145,41 @@ internal static partial class MeetingTranscriptPlanner
                 return AgentRunResult.Success(validation.Plan, BuildTrace());
             }
 
-            // Real LLM mode: strict Create-only ActionPlan extraction with error-feedback retries.
+            // Real LLM mode: strict Create-only ActionPlan extraction via shared AgentLoopRunner.
             var messages = new List<LlmMessage>
             {
                 new(LlmRole.System, BuildSystemPrompt(today)),
                 new(LlmRole.User, $"<meeting_transcript>\n{trimmedTranscript}\n</meeting_transcript>"),
             };
 
-            IReadOnlyList<string> lastErrors = [];
-            while (true)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                var llmSw = Stopwatch.StartNew();
-                var response = await client
-                    .CompleteAsync(new LlmCompletionRequest(messages, Tools: [], Temperature: 0.15), cancellationToken)
-                    .ConfigureAwait(false);
-                llmSw.Stop();
-
-                activeModel = string.IsNullOrWhiteSpace(response.ModelName) ? activeModel : response.ModelName;
-                if (response.Usage is not null)
-                {
-                    promptTokens += response.Usage.PromptTokens;
-                    completionTokens += response.Usage.CompletionTokens;
-                    tokensEstimated = tokensEstimated && response.Usage.IsEstimated;
-                }
-                else
-                {
-                    promptTokens += Math.Max(1, (int)Math.Ceiling(trimmedTranscript.Length / 3.5));
-                    completionTokens += Math.Max(1, (int)Math.Ceiling((response.Content?.Length ?? 0) / 3.5));
-                }
-
-                steps.Add(new AgentTraceStep(
-                    stepNumber++,
-                    AgentTraceStepKind.LlmCall,
-                    retryCount == 0 ? "LLM Meeting Extraction" : $"LLM Repair Attempt #{retryCount}",
-                    llmSw.ElapsedMilliseconds,
-                    $"Transcript={trimmedTranscript.Length} chars",
-                    $"Received {(response.Content?.Length ?? 0)} chars",
-                    Succeeded: !string.IsNullOrWhiteSpace(response.Content)));
-
-                var valSw = Stopwatch.StartNew();
-                var validation = await validator
-                    .ValidateAsync(response.Content, cancellationToken, delegatingLeader: delegatingLeader)
-                    .ConfigureAwait(false);
-                valSw.Stop();
-
-                var guardErrors = new List<string>(validation.Errors);
-                if (validation.IsValid && validation.Plan is not null)
-                {
-                    // Hard safety boundary: meeting transcripts may ONLY propose Create actions.
-                    if (validation.Plan.Actions.Any(a => a.Type != ProposedActionType.Create))
-                    {
-                        guardErrors.Add("Meeting transcript extraction is restricted to Create actions only.");
-                    }
-                }
-
-                if (validation.IsValid && validation.Plan is not null && guardErrors.Count == 0)
-                {
-                    if (validation.Plan.Actions.Count == 0)
-                    {
-                        totalSw.Stop();
-                        return AgentRunResult.Failure("会议记录中未发现明确的待办行动项。", BuildTrace());
-                    }
-
-                    steps.Add(new AgentTraceStep(
-                        stepNumber++,
-                        AgentTraceStepKind.Validation,
-                        "ActionPlanValidator",
-                        valSw.ElapsedMilliseconds,
-                        "Guardrail schema & Create-only check",
-                        $"Passed ({validation.Plan.Actions.Count} meeting todo(s))",
-                        Succeeded: true));
-
-                    totalSw.Stop();
-                    return AgentRunResult.Success(validation.Plan, BuildTrace());
-                }
-
-                lastErrors = guardErrors;
-                steps.Add(new AgentTraceStep(
-                    stepNumber++,
-                    AgentTraceStepKind.Validation,
-                    "ActionPlanValidator",
-                    valSw.ElapsedMilliseconds,
-                    "Guardrail schema & Create-only check",
-                    $"Blocked ({guardErrors.Count} error(s)): {string.Join("; ", guardErrors)}",
-                    Succeeded: false));
-
-                if (retryCount >= options.MaxValidationRetries)
-                {
-                    totalSw.Stop();
-                    return AgentRunResult.Failure(
-                        $"会议待办提取未通过校验门禁：{string.Join(" | ", lastErrors)}",
-                        BuildTrace(),
-                        lastErrors);
-                }
-
-                retryCount++;
-                steps.Add(new AgentTraceStep(
-                    stepNumber++,
-                    AgentTraceStepKind.Retry,
-                    $"Retry #{retryCount}",
-                    0,
-                    $"Feeding {guardErrors.Count} validation error(s) back to LLM",
-                    "Requesting repaired Create-only ActionPlan JSON",
-                    Succeeded: true));
-
-                messages.Add(new LlmMessage(LlmRole.Assistant, response.Content ?? string.Empty));
-                messages.Add(new LlmMessage(
-                    LlmRole.User,
-                    "Your previous JSON failed strict validation:\n- "
-                    + string.Join("\n- ", guardErrors)
-                    + "\nReturn ONLY a valid JSON ActionPlan containing Create actions."));
-            }
+            return await AgentLoopRunner.RunAsync(
+                new AgentLoopRequest(
+                    Client: client,
+                    Validator: validator,
+                    Options: options,
+                    Messages: messages,
+                    Temperature: 0.15,
+                    ReadTools: null,
+                    DelegatingLeader: delegatingLeader,
+                    ExtraPlanGuard: plan => plan.Actions.Any(a => a.Type != ProposedActionType.Create)
+                        ? ["Meeting transcript extraction is restricted to Create actions only."]
+                        : [],
+                    RejectEmptyActions: true,
+                    EmptyActionsMessage: "会议记录中未发现明确的待办行动项。",
+                    PlanStepName: "LLM Meeting Extraction",
+                    PlanInputSummary: $"Transcript={trimmedTranscript.Length} chars",
+                    ValidationInputSummary: "Guardrail schema & Create-only check",
+                    ValidationPassedNoun: "meeting todo(s)",
+                    RetryOutputSummary: "Requesting repaired Create-only ActionPlan JSON",
+                    CancelledMessage: "已取消会议待办提取。",
+                    FailureMessagePrefix: "会议待办提取失败：",
+                    MaxRetriesFailurePrefix: "会议待办提取未通过校验门禁：",
+                    IncludeRetryCountInMaxFailure: false,
+                    RepairPromptBuilder: errs =>
+                        "Your previous JSON failed strict validation:\n- "
+                        + string.Join("\n- ", errs)
+                        + "\nReturn ONLY a valid JSON ActionPlan containing Create actions."),
+                cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -265,7 +187,7 @@ internal static partial class MeetingTranscriptPlanner
             steps.Add(new AgentTraceStep(stepNumber, AgentTraceStepKind.Error, "Cancelled", 0, "User cancelled", "Stopped cleanly", false));
             return AgentRunResult.Failure("已取消会议待办提取。", BuildTrace());
         }
-        catch (Exception ex) when (ex is TimeoutException or HttpRequestException or InvalidOperationException)
+        catch (Exception ex) when (ex is JsonException or TimeoutException or HttpRequestException or InvalidOperationException)
         {
             totalSw.Stop();
             steps.Add(new AgentTraceStep(stepNumber, AgentTraceStepKind.Error, ex.GetType().Name, 0, "LLM runtime error", ex.Message, false));

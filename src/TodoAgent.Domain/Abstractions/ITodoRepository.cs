@@ -33,4 +33,10 @@ public interface ITodoRepository : ITodoReadRepository
     Task UpsertTeamMemberAsync(TeamMember member, CancellationToken cancellationToken = default);
 
     Task DeleteTeamMemberAsync(Guid id, CancellationToken cancellationToken = default);
+
+    Task ApplySyncSnapshotAsync(
+        IReadOnlyList<TeamMember> members,
+        IReadOnlyList<TodoItem> tasksToUpsert,
+        IReadOnlyList<Guid> taskIdsToDelete,
+        CancellationToken cancellationToken = default);
 }

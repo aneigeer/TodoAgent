@@ -110,6 +110,30 @@ public sealed class TeamDelegationPlannerTests
     }
 
     [Fact]
+    public async Task PlanTeamDelegation_WhenLlmThrowsJsonException_ShouldCaptureInTraceAndFailGracefully()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+        var (leader, _, _, _) = await SeedCustomTeamAsync(repo);
+
+        var brokenLlm = new ScriptedLlmClient(
+            _ => Task.FromException<LlmCompletionResponse>(new System.Text.Json.JsonException("Truncated gateway body.")));
+
+        var fixedTime = new FixedTimeProvider(FixedUtc);
+        var agent = new TaskPlanningAgent(
+            brokenLlm,
+            new TodoReadTools(repo, fixedTime),
+            new ActionPlanValidator(repo, timeProvider: fixedTime),
+            timeProvider: fixedTime);
+
+        var result = await agent.PlanTeamDelegationAsync("拆分本周版本任务", leader);
+
+        Assert.False(result.Succeeded);
+        Assert.Null(result.Plan);
+        Assert.Contains(result.Trace.Steps, s => s.Kind == AgentTraceStepKind.Error && s.Name == nameof(System.Text.Json.JsonException));
+    }
+
+    [Fact]
     public async Task MeetingTranscriptPlanner_WithDelegatingLeader_ShouldAutoMatchTeamMembers()
     {
         using var repo = new SqliteTodoRepository("Data Source=:memory:");
