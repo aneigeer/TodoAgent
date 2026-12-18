@@ -385,7 +385,10 @@ public sealed partial class MainWindowViewModel
         }
 
         await ReloadTasksAsync(null, keepDraft: true, CancellationToken.None).ConfigureAwait(true);
-        if (syncErr is not null) StatusMessage = syncErr;
+        if (syncErr is not null)
+        {
+            StatusMessage = syncErr;
+        }
     }
 
     private void ResetPersonalNoteFilter()

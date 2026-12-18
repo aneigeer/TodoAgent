@@ -54,8 +54,15 @@ public sealed class McpStdioServer : IDisposable
             while (!cancellationToken.IsCancellationRequested)
             {
                 var line = await input.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-                if (line is null) break;
-                if (string.IsNullOrWhiteSpace(line)) continue;
+                if (line is null)
+                {
+                    break;
+                }
+
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
 
                 JsonDocument document;
                 try
@@ -189,7 +196,10 @@ public sealed class McpStdioServer : IDisposable
                 return null;
             }
 
-            if (!root.TryGetProperty("id", out _)) return null;
+            if (!root.TryGetProperty("id", out _))
+            {
+                return null;
+            }
 
             if (method == "initialize")
             {
@@ -227,7 +237,10 @@ public sealed class McpStdioServer : IDisposable
             if (requestKey is not null)
             {
                 registered = _inFlightRequests.TryAdd(requestKey, requestCts);
-                if (!registered) return BuildError(idNode, -32600, "Request ID is already in use.");
+                if (!registered)
+                {
+                    return BuildError(idNode, -32600, "Request ID is already in use.");
+                }
             }
 
             return method switch
@@ -266,14 +279,21 @@ public sealed class McpStdioServer : IDisposable
         }
         finally
         {
-            if (registered) _inFlightRequests.TryRemove(requestKey!, out _);
+            if (registered)
+            {
+                _inFlightRequests.TryRemove(requestKey!, out _);
+            }
+
             requestCts?.Dispose();
         }
     }
 
     private void HandleCancelledNotification(JsonElement paramsEl)
     {
-        if (paramsEl.ValueKind != JsonValueKind.Object || !paramsEl.TryGetProperty("requestId", out var ridEl)) return;
+        if (paramsEl.ValueKind != JsonValueKind.Object || !paramsEl.TryGetProperty("requestId", out var ridEl))
+        {
+            return;
+        }
 
         if (_inFlightRequests.TryGetValue(NormalizeRequestIdKey(ridEl), out var cts))
         {

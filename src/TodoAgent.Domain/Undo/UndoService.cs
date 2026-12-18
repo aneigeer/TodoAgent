@@ -108,13 +108,19 @@ public sealed class UndoService : IUndoService, IDisposable
                 _history.Clear();
                 foreach (var b in undoStack.TakeLast(_maxCapacity))
                 {
-                    if (!b.IsEmpty) _history.AddLast(b);
+                    if (!b.IsEmpty)
+                    {
+                        _history.AddLast(b);
+                    }
                 }
 
                 _redoHistory.Clear();
                 foreach (var b in redoStack.TakeLast(_maxCapacity))
                 {
-                    if (!b.IsEmpty) _redoHistory.AddLast(b);
+                    if (!b.IsEmpty)
+                    {
+                        _redoHistory.AddLast(b);
+                    }
                 }
             }
 

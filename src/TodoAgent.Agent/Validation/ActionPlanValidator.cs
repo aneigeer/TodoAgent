@@ -109,8 +109,16 @@ public sealed class ActionPlanValidator
                 }
                 else if (candidate is not null)
                 {
-                    if (candidate.Type == ProposedActionType.Archive) archiveCount++;
-                    if (candidate.TargetTaskId is { } tid) referencedIds.Add(tid);
+                    if (candidate.Type == ProposedActionType.Archive)
+                    {
+                        archiveCount++;
+                    }
+
+                    if (candidate.TargetTaskId is { } tid)
+                    {
+                        referencedIds.Add(tid);
+                    }
+
                     parsedCandidates.Add((idx, candidate));
                 }
 

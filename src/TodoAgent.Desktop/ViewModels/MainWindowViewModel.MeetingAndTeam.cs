@@ -65,8 +65,16 @@ public sealed partial class MainWindowViewModel
         if (!Meeting.IsMeetingRecording)
         {
             var (_, error, status) = await Meeting.StartRecordingAsync().ConfigureAwait(true);
-            if (error is not null) Assistant.AgentErrorMessage = error;
-            if (status is not null) StatusMessage = status;
+            if (error is not null)
+            {
+                Assistant.AgentErrorMessage = error;
+            }
+
+            if (status is not null)
+            {
+                StatusMessage = status;
+            }
+
             return;
         }
 
@@ -74,7 +82,10 @@ public sealed partial class MainWindowViewModel
         {
             StatusMessage = "正在混音保存 16kHz 会议录音…";
             var captured = await Meeting.StopRecordingAsync().ConfigureAwait(true);
-            if (captured is null) return;
+            if (captured is null)
+            {
+                return;
+            }
 
             var transcribed = await TranscribeAndPlanAudioAsync(captured.WavFilePath).ConfigureAwait(true);
             if (!transcribed || Assistant.AgentErrorMessage is not null)
@@ -93,7 +104,10 @@ public sealed partial class MainWindowViewModel
     [RelayCommand]
     private async Task RunSampleMeetingDemoAsync()
     {
-        if (!CanStartAssistantAction) return;
+        if (!CanStartAssistantAction)
+        {
+            return;
+        }
 
         IsAgentSelected = true;
         Assistant.AgentErrorMessage = null;
@@ -106,7 +120,10 @@ public sealed partial class MainWindowViewModel
     [RelayCommand]
     private async Task ExtractTodosFromMeetingAsync()
     {
-        if (!CanStartAssistantAction) return;
+        if (!CanStartAssistantAction)
+        {
+            return;
+        }
 
         IsAgentSelected = true;
         Assistant.AssistantSection = "Meeting";
@@ -133,7 +150,10 @@ public sealed partial class MainWindowViewModel
     [RelayCommand]
     private async Task SaveMeetingTranscriptAsNoteAsync()
     {
-        if (string.IsNullOrWhiteSpace(Meeting.MeetingTranscript)) return;
+        if (string.IsNullOrWhiteSpace(Meeting.MeetingTranscript))
+        {
+            return;
+        }
 
         try
         {
@@ -195,7 +215,11 @@ public sealed partial class MainWindowViewModel
     [RelayCommand]
     private Task RunSampleTeamDelegationAsync()
     {
-        if (!CanStartAssistantAction) return Task.CompletedTask;
+        if (!CanStartAssistantAction)
+        {
+            return Task.CompletedTask;
+        }
+
         IsAgentSelected = true;
         Team.DelegationGoalPrompt = SamplePromptTeamDelegation;
         return RunTeamDelegationAsync();
@@ -204,7 +228,10 @@ public sealed partial class MainWindowViewModel
     [RelayCommand]
     private async Task RunTeamDelegationAsync()
     {
-        if (!CanStartAssistantAction) return;
+        if (!CanStartAssistantAction)
+        {
+            return;
+        }
 
         IsAgentSelected = true;
         if (!Team.IsEnterpriseLeader || Team.ActiveTeamMember is null)
@@ -247,7 +274,11 @@ public sealed partial class MainWindowViewModel
         StatusMessage = status;
         if (!succeeded)
         {
-            if (error is not null) Assistant.AgentErrorMessage = error;
+            if (error is not null)
+            {
+                Assistant.AgentErrorMessage = error;
+            }
+
             return false;
         }
 

@@ -174,7 +174,10 @@ internal static class OpenAiChatProtocol
 
             while (await reader.ReadLineAsync(timeoutToken).ConfigureAwait(false) is { } line)
             {
-                if (!line.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
 
                 var data = line["data:".Length..].Trim();
                 if (data == "[DONE]")
@@ -183,11 +186,17 @@ internal static class OpenAiChatProtocol
                     break;
                 }
 
-                if (string.IsNullOrEmpty(data)) continue;
+                if (string.IsNullOrEmpty(data))
+                {
+                    continue;
+                }
 
                 using var doc = JsonDocument.Parse(data);
                 var root = doc.RootElement;
-                if (root.ValueKind != JsonValueKind.Object) continue;
+                if (root.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
 
                 model = ReadString(root, "model") ?? model;
                 usage = ReadUsage(root) ?? usage;
@@ -240,7 +249,10 @@ internal static class OpenAiChatProtocol
         foreach (var (_, acc) in toolAccumulators)
         {
             var name = acc.Name.ToString();
-            if (string.IsNullOrWhiteSpace(name)) continue;
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                continue;
+            }
 
             var id = string.IsNullOrWhiteSpace(acc.Id) ? Guid.NewGuid().ToString("N") : acc.Id;
             var args = acc.Arguments.Length == 0 ? "{}" : acc.Arguments.ToString();
@@ -327,7 +339,10 @@ internal static class OpenAiChatProtocol
         var fallbackIdx = 0;
         foreach (var tcDelta in tcArray.EnumerateArray())
         {
-            if (tcDelta.ValueKind != JsonValueKind.Object) continue;
+            if (tcDelta.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
 
             var index = tcDelta.TryGetProperty("index", out var idxEl) && idxEl.TryGetInt32(out var parsedIdx)
                 ? parsedIdx
@@ -339,12 +354,22 @@ internal static class OpenAiChatProtocol
                 accumulators[index] = acc;
             }
 
-            if (ReadString(tcDelta, "id") is { Length: > 0 } idPart) acc.Id = idPart;
+            if (ReadString(tcDelta, "id") is { Length: > 0 } idPart)
+            {
+                acc.Id = idPart;
+            }
 
             if (tcDelta.TryGetProperty("function", out var fnEl) && fnEl.ValueKind == JsonValueKind.Object)
             {
-                if (ReadString(fnEl, "name") is { } namePart) acc.Name.Append(namePart);
-                if (ReadString(fnEl, "arguments") is { } argsPart) acc.Arguments.Append(argsPart);
+                if (ReadString(fnEl, "name") is { } namePart)
+                {
+                    acc.Name.Append(namePart);
+                }
+
+                if (ReadString(fnEl, "arguments") is { } argsPart)
+                {
+                    acc.Arguments.Append(argsPart);
+                }
             }
         }
     }

@@ -141,7 +141,10 @@ internal sealed class SqliteAuditAndUndoStore(SqliteConnectionContext context)
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 var dto = JsonSerializer.Deserialize<PersistedUndoBatchDto>(reader.GetString(1), JsonOptions);
-                if (dto is null) continue;
+                if (dto is null)
+                {
+                    continue;
+                }
 
                 var batch = UndoBatch.Create(
                     dto.Description,
@@ -188,7 +191,10 @@ internal sealed class SqliteAuditAndUndoStore(SqliteConnectionContext context)
 
             foreach (var staleId in existingIds)
             {
-                if (desiredIds.Contains(staleId)) continue;
+                if (desiredIds.Contains(staleId))
+                {
+                    continue;
+                }
 
                 await using var delCmd = connection.CreateCommand();
                 delCmd.Transaction = transaction;
@@ -212,7 +218,10 @@ internal sealed class SqliteAuditAndUndoStore(SqliteConnectionContext context)
             var batch = batches[i];
             var entryId = $"{stackKind}:{batch.BatchId:D}:{i}";
             desiredIds.Add(entryId);
-            if (existingIds.Contains(entryId)) continue;
+            if (existingIds.Contains(entryId))
+            {
+                continue;
+            }
 
             var dto = new PersistedUndoBatchDto(
                 batch.BatchId,

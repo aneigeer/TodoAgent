@@ -107,9 +107,21 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
     {
         get
         {
-            if (IsClientConnected) return $"当前身份：👤 {_syncClient.ConnectedMemberName}（已实名接入领导主机）";
-            if (CanManageTeam) return $"当前身份：👑 {ConfiguredLeaderName}（已通过口令验证的领导）";
-            if (NeedsLeaderUnlock) return $"当前身份：🔒 {ConfiguredLeaderName}（领导权限已锁定，请输入口令解锁）";
+            if (IsClientConnected)
+            {
+                return $"当前身份：👤 {_syncClient.ConnectedMemberName}（已实名接入领导主机）";
+            }
+
+            if (CanManageTeam)
+            {
+                return $"当前身份：👑 {ConfiguredLeaderName}（已通过口令验证的领导）";
+            }
+
+            if (NeedsLeaderUnlock)
+            {
+                return $"当前身份：🔒 {ConfiguredLeaderName}（领导权限已锁定，请输入口令解锁）";
+            }
+
             return "尚未设置企业身份：请在下方填写自己的姓名，选择「我是领导」创建团队，或选择「我是下属」加入团队。";
         }
     }
@@ -130,7 +142,10 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
         var workloads = await _repository.GetTeamWorkloadAsync(today).ConfigureAwait(true);
 
         Members.Clear();
-        foreach (var w in workloads) Members.Add(new TeamMemberWorkloadRowViewModel(w));
+        foreach (var w in workloads)
+        {
+            Members.Add(new TeamMemberWorkloadRowViewModel(w));
+        }
 
         var leader = workloads.FirstOrDefault(w => w.Role == TeamRole.Leader);
         ConfiguredLeaderName = leader?.MemberName ?? "领导";
@@ -159,7 +174,10 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
 
         try
         {
-            if (_syncClient.IsConnected) _syncClient.Disconnect();
+            if (_syncClient.IsConnected)
+            {
+                _syncClient.Disconnect();
+            }
 
             var skills = ParseSkills(LeaderSetupSkills);
             var existingLeader = (await _repository.ListTeamMembersAsync(activeOnly: false).ConfigureAwait(true))
@@ -260,7 +278,10 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
     [RelayCommand]
     private async Task DeleteMemberAsync(TeamMemberWorkloadRowViewModel? row)
     {
-        if (row is null) return;
+        if (row is null)
+        {
+            return;
+        }
 
         TeamErrorMessage = null;
         if (!CanManageTeam) { TeamErrorMessage = "仅通过口令验证的领导可以移除成员。"; return; }

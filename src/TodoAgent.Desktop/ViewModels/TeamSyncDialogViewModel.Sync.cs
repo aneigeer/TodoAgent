@@ -9,7 +9,11 @@ public sealed partial class TeamSyncDialogViewModel
     [RelayCommand]
     private void RegeneratePairingCode()
     {
-        if (IsHostRunning || !CanManageTeam) return;
+        if (IsHostRunning || !CanManageTeam)
+        {
+            return;
+        }
+
         HostPairingCode = LanNetworkHelper.GeneratePairingCode();
     }
 
@@ -34,8 +38,15 @@ public sealed partial class TeamSyncDialogViewModel
                 return;
             }
 
-            if (_syncClient.IsConnected) _syncClient.Disconnect();
-            if (string.IsNullOrWhiteSpace(HostPairingCode)) HostPairingCode = LanNetworkHelper.GeneratePairingCode();
+            if (_syncClient.IsConnected)
+            {
+                _syncClient.Disconnect();
+            }
+
+            if (string.IsNullOrWhiteSpace(HostPairingCode))
+            {
+                HostPairingCode = LanNetworkHelper.GeneratePairingCode();
+            }
 
             var port = Math.Clamp(HostPort, 1024, 65535);
             await _syncHost.StartAsync(port, HostPairingCode).ConfigureAwait(true);
@@ -78,7 +89,10 @@ public sealed partial class TeamSyncDialogViewModel
         IsSyncBusy = true;
         try
         {
-            if (_syncHost.IsRunning) await _syncHost.StopAsync().ConfigureAwait(true);
+            if (_syncHost.IsRunning)
+            {
+                await _syncHost.StopAsync().ConfigureAwait(true);
+            }
 
             var deviceSecret = string.IsNullOrWhiteSpace(_settings.Team.ClientDeviceSecret)
                 ? LeaderPasscodeHasher.GenerateSessionToken()

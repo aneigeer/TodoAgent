@@ -23,10 +23,22 @@ public sealed partial class AssistantPane : UserControl
 
     private void OnAssistantKeyDown(object? sender, KeyEventArgs e)
     {
-        if (e.Key != Key.Enter || !e.KeyModifiers.HasFlag(KeyModifiers.Control)) return;
-        if (DataContext is not MainWindowViewModel vm) return;
+        if (e.Key != Key.Enter || !e.KeyModifiers.HasFlag(KeyModifiers.Control))
+        {
+            return;
+        }
+
+        if (DataContext is not MainWindowViewModel vm)
+        {
+            return;
+        }
+
         var command = vm.Assistant.IsTeamSection ? vm.RunTeamDelegationCommand : vm.RunAgentPlanCommand;
-        if (command.CanExecute(null)) command.Execute(null);
+        if (command.CanExecute(null))
+        {
+            command.Execute(null);
+        }
+
         e.Handled = true;
     }
 }

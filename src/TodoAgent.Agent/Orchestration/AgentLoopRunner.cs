@@ -188,7 +188,11 @@ internal static class AgentLoopRunner
             var toolSw = Stopwatch.StartNew();
             var toolResult = await readTools.ExecuteAsync(toolCall, ctx.RunToken).ConfigureAwait(false);
             toolSw.Stop();
-            if (!toolResult.Succeeded) toolActivity?.SetStatus(ActivityStatusCode.Error, toolResult.OutputSummary);
+            if (!toolResult.Succeeded)
+            {
+                toolActivity?.SetStatus(ActivityStatusCode.Error, toolResult.OutputSummary);
+            }
+
             AgentTelemetry.ToolCallsTotal.Add(1, new KeyValuePair<string, object?>("gen_ai.tool.name", toolCall.Name));
             return (toolCall, toolResult, toolSw.ElapsedMilliseconds);
         })).ConfigureAwait(false);

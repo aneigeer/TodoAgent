@@ -130,7 +130,10 @@ internal static class WavAudioProcessor
         }
         finally
         {
-            foreach (var reader in readers) reader.Dispose();
+            foreach (var reader in readers)
+            {
+                reader.Dispose();
+            }
         }
     }
 }

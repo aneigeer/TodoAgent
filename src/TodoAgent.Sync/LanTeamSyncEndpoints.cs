@@ -49,7 +49,10 @@ internal sealed class LanTeamSyncEndpoints
 
     private async Task HandleHealthAsync(HttpContext context)
     {
-        if (!await CheckPairingAsync(context, "配对码无效，请核对领导端显示的 6 位配对码。").ConfigureAwait(false)) return;
+        if (!await CheckPairingAsync(context, "配对码无效，请核对领导端显示的 6 位配对码。").ConfigureAwait(false))
+        {
+            return;
+        }
 
         var members = await _repository.ListTeamMembersAsync(activeOnly: true, context.RequestAborted).ConfigureAwait(false);
         var leader = members.FirstOrDefault(m => m.IsLeader)?.Name ?? "领导端";
@@ -60,10 +63,16 @@ internal sealed class LanTeamSyncEndpoints
 
     private async Task HandleJoinAsync(HttpContext context)
     {
-        if (!await CheckPairingAsync(context, "配对码无效，无法加入团队。").ConfigureAwait(false)) return;
+        if (!await CheckPairingAsync(context, "配对码无效，无法加入团队。").ConfigureAwait(false))
+        {
+            return;
+        }
 
         var (ok, joinReq) = await TryReadJsonAsync<SyncJoinRequest>(context).ConfigureAwait(false);
-        if (!ok) return;
+        if (!ok)
+        {
+            return;
+        }
 
         if (joinReq is null || string.IsNullOrWhiteSpace(joinReq.MemberName))
         {
@@ -126,7 +135,10 @@ internal sealed class LanTeamSyncEndpoints
     private async Task HandleSnapshotAsync(HttpContext context)
     {
         var authenticatedMember = await AuthenticateMemberAsync(context).ConfigureAwait(false);
-        if (authenticatedMember is null) return;
+        if (authenticatedMember is null)
+        {
+            return;
+        }
 
         var memberRev = await _host.GetEffectiveMemberRevisionAsync(authenticatedMember.Id, context.RequestAborted).ConfigureAwait(false);
         if (context.Request.Query.TryGetValue("since", out var sinceValues)
@@ -152,10 +164,16 @@ internal sealed class LanTeamSyncEndpoints
     private async Task HandleTaskUpdateAsync(HttpContext context)
     {
         var authenticatedMember = await AuthenticateMemberAsync(context).ConfigureAwait(false);
-        if (authenticatedMember is null) return;
+        if (authenticatedMember is null)
+        {
+            return;
+        }
 
         var (ok, updateReq) = await TryReadJsonAsync<SyncTaskUpdateRequest>(context).ConfigureAwait(false);
-        if (!ok) return;
+        if (!ok)
+        {
+            return;
+        }
 
         if (updateReq?.Task is null)
         {
@@ -263,7 +281,10 @@ internal sealed class LanTeamSyncEndpoints
     {
         var remoteIp = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
         var result = _access.CheckPairing(context.Request.Headers, remoteIp);
-        if (result == LanTeamAccess.PairingCheckResult.Valid) return true;
+        if (result == LanTeamAccess.PairingCheckResult.Valid)
+        {
+            return true;
+        }
 
         var locked = result == LanTeamAccess.PairingCheckResult.LockedOut;
         await WriteErrorAsync(

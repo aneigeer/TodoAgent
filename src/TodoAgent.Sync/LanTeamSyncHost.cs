@@ -91,7 +91,10 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
         await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (IsRunning) return;
+            if (IsRunning)
+            {
+                return;
+            }
 
             _access.ResetPairingCode(pairingCode);
             if (_sessionStore is not null)
@@ -152,7 +155,10 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
 
     public async Task StopAsync(CancellationToken cancellationToken = default)
     {
-        if (_disposed) return;
+        if (_disposed)
+        {
+            return;
+        }
 
         WebApplication? appToStop;
         X509Certificate2? certToDispose;
@@ -160,7 +166,10 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
         await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!IsRunning) return;
+            if (!IsRunning)
+            {
+                return;
+            }
 
             IsRunning = false;
             appToStop = _app;
@@ -223,7 +232,11 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed) return;
+        if (_disposed)
+        {
+            return;
+        }
+
         await StopAsync().ConfigureAwait(false);
         _disposed = true;
         _lifecycleGate.Dispose();
@@ -231,7 +244,10 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
+        if (_disposed)
+        {
+            return;
+        }
 
         _disposed = true;
         var app = Interlocked.Exchange(ref _app, null);
@@ -339,7 +355,11 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
         while (value > current)
         {
             var observed = Interlocked.CompareExchange(ref target, value, current);
-            if (observed == current) return;
+            if (observed == current)
+            {
+                return;
+            }
+
             current = observed;
         }
     }

@@ -86,7 +86,10 @@ public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposabl
         if (mode is HybridSearchMode.Hybrid or HybridSearchMode.LexicalOnly)
         {
             lexicalHits = await _repository.SearchAsync(normalizedQuery, candidateDepth, includeArchived, cancellationToken).ConfigureAwait(false);
-            for (var i = 0; i < lexicalHits.Count; i++) lexicalRank[lexicalHits[i].Id] = i + 1;
+            for (var i = 0; i < lexicalHits.Count; i++)
+            {
+                lexicalRank[lexicalHits[i].Id] = i + 1;
+            }
         }
 
         if (mode == HybridSearchMode.LexicalOnly)
@@ -161,11 +164,18 @@ public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposabl
                     if (sim >= MinVectorSimilarityThreshold)
                     {
                         candidates.Enqueue((id, sim), sim);
-                        if (candidates.Count > candidateDepth) candidates.Dequeue();
+                        if (candidates.Count > candidateDepth)
+                        {
+                            candidates.Dequeue();
+                        }
                     }
                 }
 
-                while (candidates.TryDequeue(out var candidate, out _)) vectorScoredIds.Add(candidate);
+                while (candidates.TryDequeue(out var candidate, out _))
+                {
+                    vectorScoredIds.Add(candidate);
+                }
+
                 vectorScoredIds.Reverse();
                 for (var i = 0; i < Math.Min(vectorScoredIds.Count, candidateDepth); i++)
                 {
@@ -200,12 +210,18 @@ public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposabl
     private async Task<ModelVectorCache> GetOrHydrateModelCacheAsync(string modelName, CancellationToken cancellationToken)
     {
         var cache = _cachesByModel.GetOrAdd(modelName, _ => new ModelVectorCache());
-        if (cache.IsHydrated) return cache;
+        if (cache.IsHydrated)
+        {
+            return cache;
+        }
 
         await cache.InitGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (cache.IsHydrated) return cache;
+            if (cache.IsHydrated)
+            {
+                return cache;
+            }
 
             var persisted = await _repository.LoadTaskEmbeddingsAsync(modelName, cancellationToken).ConfigureAwait(false);
             foreach (var (taskId, entry) in persisted)
@@ -233,7 +249,10 @@ public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposabl
         try
         {
             var delta = await _repository.ReadSearchIndexDeltaAsync(_documentRevision, cancellationToken).ConfigureAwait(false);
-            if (delta.Revision == _documentRevision) return new IndexSnapshot(delta.Revision, _documents);
+            if (delta.Revision == _documentRevision)
+            {
+                return new IndexSnapshot(delta.Revision, _documents);
+            }
 
             var next = (delta.FullSnapshot ? ImmutableDictionary<Guid, IndexDocument>.Empty : _documents).ToBuilder();
             foreach (var change in delta.Changes)
@@ -275,7 +294,10 @@ public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposabl
 
             foreach (var id in cache.Entries.Keys)
             {
-                if (!snapshot.Documents.ContainsKey(id)) cache.Entries.TryRemove(id, out _);
+                if (!snapshot.Documents.ContainsKey(id))
+                {
+                    cache.Entries.TryRemove(id, out _);
+                }
             }
 
             var missing = snapshot.Documents.Where(pair =>
@@ -306,7 +328,11 @@ public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposabl
                     _logger?.Debug("Embedding queue saturated for {Model}; local vectors remain available in memory.", provider.ModelName);
                 }
 
-                foreach (var (id, hash, vector) in entries) cache.Entries[id] = (hash, vector);
+                foreach (var (id, hash, vector) in entries)
+                {
+                    cache.Entries[id] = (hash, vector);
+                }
+
                 indexed += entries.Length;
             }
 
@@ -343,7 +369,10 @@ public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposabl
                 catch (Exception ex) { _logger?.Warning(ex, "Background embedding indexing failed for {Model}.", batch.Provider.ModelName); }
                 finally
                 {
-                    if (batch.Precomputed is null) Volatile.Write(ref batch.Cache.IndexQueued, 0);
+                    if (batch.Precomputed is null)
+                    {
+                        Volatile.Write(ref batch.Cache.IndexQueued, 0);
+                    }
                 }
             }
         }
@@ -361,7 +390,11 @@ public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposabl
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         _indexQueue.Writer.TryComplete();
         _shutdownCts.Cancel();
         _ = _backgroundWorker.ContinueWith(

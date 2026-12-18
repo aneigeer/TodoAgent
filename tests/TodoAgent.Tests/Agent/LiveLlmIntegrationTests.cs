@@ -43,7 +43,10 @@ public sealed class LiveLlmIntegrationTests
     [Fact]
     public async Task LiveLlm_01_TaskPlanningAgent_EndToEnd_ToolCalling_ApplyUndoAndRedo()
     {
-        if (!TryGetLiveConfig(out var options)) return;
+        if (!TryGetLiveConfig(out var options))
+        {
+            return;
+        }
 
         await using var telemetry = new AgentTelemetryExporter();
         await using var h = await LiveHarness.CreateAsync(options);
@@ -83,7 +86,10 @@ public sealed class LiveLlmIntegrationTests
     [Fact]
     public async Task LiveLlm_02_CjkHybridSearchTool_And_SplitSubtasksPersistence()
     {
-        if (!TryGetLiveConfig(out var options)) return;
+        if (!TryGetLiveConfig(out var options))
+        {
+            return;
+        }
 
         await using var h = await LiveHarness.CreateAsync(options);
         var now = DateTimeOffset.UtcNow;
@@ -108,7 +114,10 @@ public sealed class LiveLlmIntegrationTests
     [Fact]
     public async Task LiveLlm_03_MeetingTranscriptPlanner_EnforcesCreateOnlyAgainstPromptInjection()
     {
-        if (!TryGetLiveConfig(out var options)) return;
+        if (!TryGetLiveConfig(out var options))
+        {
+            return;
+        }
 
         await using var h = await LiveHarness.CreateAsync(options);
         var protectedTask = TodoItem.Create("现有核心任务绝对不能被修改或归档", DateTimeOffset.UtcNow);
@@ -131,7 +140,10 @@ public sealed class LiveLlmIntegrationTests
     [Fact]
     public async Task LiveLlm_04_NoteChecklistPlanner_ExtractsUnfinishedItemsAndSkipsCompleted()
     {
-        if (!TryGetLiveConfig(out var options)) return;
+        if (!TryGetLiveConfig(out var options))
+        {
+            return;
+        }
 
         await using var h = await LiveHarness.CreateAsync(options);
         var noteTask = TodoItem.Create("本周待办便签", DateTimeOffset.UtcNow);
@@ -160,7 +172,10 @@ public sealed class LiveLlmIntegrationTests
     [Fact]
     public async Task LiveLlm_05_TeamDelegationPlanner_SkillAndWorkloadAwareAssignment()
     {
-        if (!TryGetLiveConfig(out var options)) return;
+        if (!TryGetLiveConfig(out var options))
+        {
+            return;
+        }
 
         await using var h = await LiveHarness.CreateAsync(options);
         var now = DateTimeOffset.UtcNow;
@@ -202,7 +217,10 @@ public sealed class LiveLlmIntegrationTests
     [Fact]
     public async Task LiveLlm_06_StructuredOutputs_JsonSchemaCascade_And_SseStreaming()
     {
-        if (!TryGetLiveConfig(out var options)) return;
+        if (!TryGetLiveConfig(out var options))
+        {
+            return;
+        }
 
         using var httpClient = new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(2) });
         var client = new OpenAiCompatibleLlmClient(httpClient, options);
@@ -235,7 +253,10 @@ public sealed class LiveLlmIntegrationTests
     [Fact]
     public async Task LiveLlm_07_DuplicateCreateIdempotency_PreventsDuplicateActiveTasks()
     {
-        if (!TryGetLiveConfig(out var options)) return;
+        if (!TryGetLiveConfig(out var options))
+        {
+            return;
+        }
 
         await using var h = await LiveHarness.CreateAsync(options);
         const string existingTitle = "提交出差新干线车票发票报销单";
@@ -251,7 +272,10 @@ public sealed class LiveLlmIntegrationTests
     [Fact]
     public async Task LiveLlm_08_TightContextWindow_AtomicTrimmingAndTruncation_NoHttp400()
     {
-        if (!TryGetLiveConfig(out var options)) return;
+        if (!TryGetLiveConfig(out var options))
+        {
+            return;
+        }
 
         await using var h = await LiveHarness.CreateAsync(options, new TaskPlanningAgentOptions(MaxToolRounds: 2, MaxValidationRetries: 2, MaxContextChars: 4800));
         var now = DateTimeOffset.UtcNow;

@@ -34,12 +34,19 @@ public sealed partial class TaskLibrary : UserControl
 
     private void OnQuickAddKeyDown(object? sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter) e.Handled = AddTask();
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = AddTask();
+        }
     }
 
     private bool AddTask()
     {
-        if (DataContext is not MainWindowViewModel vm || !vm.QuickAddTaskCommand.CanExecute(null)) return false;
+        if (DataContext is not MainWindowViewModel vm || !vm.QuickAddTaskCommand.CanExecute(null))
+        {
+            return false;
+        }
+
         vm.QuickAddTaskCommand.Execute(null);
         return true;
     }

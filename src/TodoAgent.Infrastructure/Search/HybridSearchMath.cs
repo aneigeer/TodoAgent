@@ -41,10 +41,16 @@ internal static class HybridSearchMath
             squaredNorm += value * value;
         }
 
-        if (!double.IsFinite(squaredNorm) || squaredNorm <= 0) return [];
+        if (!double.IsFinite(squaredNorm) || squaredNorm <= 0)
+        {
+            return [];
+        }
 
         var scale = 1 / Math.Sqrt(squaredNorm);
-        if (Math.Abs(scale - 1) < 1e-7) return vector;
+        if (Math.Abs(scale - 1) < 1e-7)
+        {
+            return vector;
+        }
 
         var normalized = new float[vector.Length];
         for (var i = 0; i < vector.Length; i++)
@@ -57,7 +63,10 @@ internal static class HybridSearchMath
 
     public static double DotProduct(ReadOnlySpan<float> left, ReadOnlySpan<float> right)
     {
-        if (left.Length == 0 || left.Length != right.Length) return 0;
+        if (left.Length == 0 || left.Length != right.Length)
+        {
+            return 0;
+        }
 
         var accumulator = Vector<float>.Zero;
         var width = Vector<float>.Count;
@@ -87,7 +96,11 @@ internal static class HybridSearchMath
         var fused = new List<HybridSearchHit>(tasksById.Count);
         foreach (var (id, task) in tasksById)
         {
-            if (!includeArchived && task.Status == TodoStatus.Archived) continue;
+            if (!includeArchived && task.Status == TodoStatus.Archived)
+            {
+                continue;
+            }
+
             var hasLex = lexicalRank.TryGetValue(id, out var lRank);
             var hasVec = vectorRank.TryGetValue(id, out var vInfo);
 
@@ -95,10 +108,25 @@ internal static class HybridSearchMath
                 + (hasVec ? VectorWeight / (RrfK + vInfo.Rank) : 0.0);
 
             var rerankBoost = 0.0;
-            if (task.Title.Contains(normalizedQuery, StringComparison.OrdinalIgnoreCase)) rerankBoost += 0.010;
-            if (task.Tags.Any(tag => tag.Equals(normalizedQuery.TrimStart('#'), StringComparison.OrdinalIgnoreCase))) rerankBoost += 0.008;
-            if (hasVec) rerankBoost += vInfo.Similarity * 0.012;
-            if (task.IsActive) rerankBoost += 0.001 + ((int)task.Priority * 0.0002);
+            if (task.Title.Contains(normalizedQuery, StringComparison.OrdinalIgnoreCase))
+            {
+                rerankBoost += 0.010;
+            }
+
+            if (task.Tags.Any(tag => tag.Equals(normalizedQuery.TrimStart('#'), StringComparison.OrdinalIgnoreCase)))
+            {
+                rerankBoost += 0.008;
+            }
+
+            if (hasVec)
+            {
+                rerankBoost += vInfo.Similarity * 0.012;
+            }
+
+            if (task.IsActive)
+            {
+                rerankBoost += 0.001 + ((int)task.Priority * 0.0002);
+            }
 
             var reason = (hasLex, hasVec) switch
             {

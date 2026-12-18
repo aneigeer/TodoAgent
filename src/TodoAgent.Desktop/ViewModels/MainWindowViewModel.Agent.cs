@@ -13,7 +13,11 @@ public sealed partial class MainWindowViewModel
     [RelayCommand]
     private Task RunSampleOverdueTriageAsync()
     {
-        if (!CanStartAssistantAction) return Task.CompletedTask;
+        if (!CanStartAssistantAction)
+        {
+            return Task.CompletedTask;
+        }
+
         IsAgentSelected = true;
         Assistant.AgentPrompt = SamplePromptOverdueTriage;
         return RunAgentPlanAsync();
@@ -22,7 +26,11 @@ public sealed partial class MainWindowViewModel
     [RelayCommand]
     private Task RunSampleSplitComplexTaskAsync()
     {
-        if (!CanStartAssistantAction) return Task.CompletedTask;
+        if (!CanStartAssistantAction)
+        {
+            return Task.CompletedTask;
+        }
+
         IsAgentSelected = true;
         Assistant.AgentPrompt = SamplePromptSplitComplex;
         return RunAgentPlanAsync();
@@ -35,8 +43,16 @@ public sealed partial class MainWindowViewModel
     private Task ExtractChecklistAsync(string? selectedText)
     {
         IsAgentSelected = true;
-        if (IsMeetingBusy) return Task.CompletedTask;
-        if (!Assistant.HasPendingPlan) Assistant.AssistantSection = "Notes";
+        if (IsMeetingBusy)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (!Assistant.HasPendingPlan)
+        {
+            Assistant.AssistantSection = "Notes";
+        }
+
         if (TaskWorkspace.SelectedTask is null || Assistant.HasPendingPlan)
         {
             Assistant.AgentErrorMessage = Assistant.HasPendingPlan ? "请先处理下方的提案。" : "请先选择便签。";
@@ -113,7 +129,10 @@ public sealed partial class MainWindowViewModel
 
     private async Task RunPlanAsync(TodoItem? note, string? source)
     {
-        if (!CanStartAssistantAction) return;
+        if (!CanStartAssistantAction)
+        {
+            return;
+        }
 
         Assistant.AssistantSection = "Notes";
         if (note is null && string.IsNullOrWhiteSpace(Assistant.AgentPrompt))

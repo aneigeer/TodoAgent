@@ -67,12 +67,20 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
-                if (await TryDelayRetryAsync(attempt, maxRetries, null, cancellationToken).ConfigureAwait(false)) continue;
+                if (await TryDelayRetryAsync(attempt, maxRetries, null, cancellationToken).ConfigureAwait(false))
+                {
+                    continue;
+                }
+
                 throw new TimeoutException($"LLM request timed out after {_options.TimeoutSeconds}s.");
             }
             catch (Exception ex) when (IsTransientNetworkException(ex))
             {
-                if (await TryDelayRetryAsync(attempt, maxRetries, null, cancellationToken).ConfigureAwait(false)) continue;
+                if (await TryDelayRetryAsync(attempt, maxRetries, null, cancellationToken).ConfigureAwait(false))
+                {
+                    continue;
+                }
+
                 throw;
             }
 
@@ -93,7 +101,11 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
                             && (ex is TimeoutException || IsTransientNetworkException(ex)))
                         {
                             // Retry only while no partial text has been emitted to subscribers.
-                            if (await TryDelayRetryAsync(attempt, maxRetries, null, cancellationToken).ConfigureAwait(false)) continue;
+                            if (await TryDelayRetryAsync(attempt, maxRetries, null, cancellationToken).ConfigureAwait(false))
+                            {
+                                continue;
+                            }
+
                             throw;
                         }
                     }
@@ -101,7 +113,11 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
                     var (okRead, okBody) = await TryReadBodyAsync(response, timeoutCts.Token, cancellationToken).ConfigureAwait(false);
                     if (!okRead)
                     {
-                        if (await TryDelayRetryAsync(attempt, maxRetries, null, cancellationToken).ConfigureAwait(false)) continue;
+                        if (await TryDelayRetryAsync(attempt, maxRetries, null, cancellationToken).ConfigureAwait(false))
+                        {
+                            continue;
+                        }
+
                         throw new TimeoutException($"LLM response body timed out after {_options.TimeoutSeconds}s.");
                     }
 
@@ -117,7 +133,11 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
                 var (errRead, errorBody) = await TryReadBodyAsync(response, timeoutCts.Token, cancellationToken).ConfigureAwait(false);
                 if (!errRead)
                 {
-                    if (await TryDelayRetryAsync(attempt, maxRetries, null, cancellationToken).ConfigureAwait(false)) continue;
+                    if (await TryDelayRetryAsync(attempt, maxRetries, null, cancellationToken).ConfigureAwait(false))
+                    {
+                        continue;
+                    }
+
                     throw new TimeoutException($"LLM error response timed out after {_options.TimeoutSeconds}s.");
                 }
 
@@ -145,7 +165,10 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
 
     private ChatResponseFormatMode ResolveInitialFormatMode(LlmCompletionRequest request)
     {
-        if (request.Tools.Count > 0) return ChatResponseFormatMode.None;
+        if (request.Tools.Count > 0)
+        {
+            return ChatResponseFormatMode.None;
+        }
 
         var mode = !string.IsNullOrWhiteSpace(request.ResponseJsonSchema)
             ? ChatResponseFormatMode.JsonSchema
@@ -192,7 +215,10 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
         ref bool retriedWithoutStreamOptions,
         ref ChatResponseFormatMode formatMode)
     {
-        if (statusCode != HttpStatusCode.BadRequest) return false;
+        if (statusCode != HttpStatusCode.BadRequest)
+        {
+            return false;
+        }
 
         if (useStreamOptions && !retriedWithoutStreamOptions
             && (errorBody.Contains("stream_options", StringComparison.OrdinalIgnoreCase)
@@ -225,7 +251,11 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
     private async Task<bool> TryDelayRetryAsync(
         int attempt, int maxRetries, RetryConditionHeaderValue? retryAfter, CancellationToken cancellationToken)
     {
-        if (attempt >= maxRetries) return false;
+        if (attempt >= maxRetries)
+        {
+            return false;
+        }
+
         await _delayAsync(ComputeRetryDelay(retryAfter, attempt), cancellationToken).ConfigureAwait(false);
         return true;
     }

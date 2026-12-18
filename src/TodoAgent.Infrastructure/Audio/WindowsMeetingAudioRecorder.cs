@@ -61,7 +61,11 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
 
     public bool IsRecording
     {
-        get { lock (_sync) return _isRecording; }
+        get { lock (_sync)
+            {
+                return _isRecording;
+            }
+        }
     }
 
     public string PlatformNote => IsSupported
@@ -78,7 +82,10 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
 
         lock (_sync)
         {
-            if (_isRecording) throw new InvalidOperationException("已经在录音中，请先停止当前录音。");
+            if (_isRecording)
+            {
+                throw new InvalidOperationException("已经在录音中，请先停止当前录音。");
+            }
 
             Directory.CreateDirectory(_recordingsDirectory);
             EnsureSufficientDiskSpace(_recordingsDirectory, _minFreeDiskBytes);
@@ -143,7 +150,10 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
 
         lock (_sync)
         {
-            if (!_isRecording) throw new InvalidOperationException("当前没有正在进行的录音。");
+            if (!_isRecording)
+            {
+                throw new InvalidOperationException("当前没有正在进行的录音。");
+            }
 
             sysTrack = _systemTrack;
             micTrack = _micTrack;
@@ -181,7 +191,10 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
 
             var length = new FileInfo(staging).Length;
             File.Move(staging, finalPath);
-            foreach (var input in inputs) TryDeleteFile(input);
+            foreach (var input in inputs)
+            {
+                TryDeleteFile(input);
+            }
 
             _logger?.Information("Stopped meeting recording: Path={Path} Duration={Duration} Bytes={Bytes}",
                 finalPath, duration, length);
@@ -223,7 +236,10 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
 
     public int CleanupOrphanedTempTracks(TimeSpan olderThan)
     {
-        if (!Directory.Exists(_recordingsDirectory)) return 0;
+        if (!Directory.Exists(_recordingsDirectory))
+        {
+            return 0;
+        }
 
         var cutoffUtc = DateTime.UtcNow - olderThan;
         var deleted = 0;
@@ -275,12 +291,18 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
 
     private static void EnsureSufficientDiskSpace(string directory, long minFreeBytes)
     {
-        if (minFreeBytes <= 0) return;
+        if (minFreeBytes <= 0)
+        {
+            return;
+        }
 
         try
         {
             var root = Path.GetPathRoot(Path.GetFullPath(directory));
-            if (string.IsNullOrWhiteSpace(root)) return;
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                return;
+            }
 
             var drive = new DriveInfo(root);
             if (drive.IsReady && drive.AvailableFreeSpace < minFreeBytes)
@@ -299,7 +321,10 @@ public sealed class WindowsMeetingAudioRecorder : IMeetingAudioRecorder, IDispos
     {
         try
         {
-            if (File.Exists(path)) File.Delete(path);
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
         }
         catch (IOException)
         {

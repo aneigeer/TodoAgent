@@ -83,7 +83,11 @@ public sealed class LanTeamSyncClient : IDisposable
 
     public string? PinnedCertificateFingerprint
     {
-        get { lock (_pinLock) return _pinnedCertificateFingerprint; }
+        get { lock (_pinLock)
+            {
+                return _pinnedCertificateFingerprint;
+            }
+        }
     }
 
     public Guid ConnectedMemberId { get; private set; }
@@ -94,12 +98,18 @@ public sealed class LanTeamSyncClient : IDisposable
 
     public void SetExpectedCertificateFingerprint(string? sha256Fingerprint)
     {
-        lock (_pinLock) _pinnedCertificateFingerprint = NormalizeFingerprint(sha256Fingerprint);
+        lock (_pinLock)
+        {
+            _pinnedCertificateFingerprint = NormalizeFingerprint(sha256Fingerprint);
+        }
     }
 
     public void MarkLocalChangePending(Guid taskId)
     {
-        if (taskId != Guid.Empty) _pendingPushTaskIds[taskId] = 0;
+        if (taskId != Guid.Empty)
+        {
+            _pendingPushTaskIds[taskId] = 0;
+        }
     }
 
     public async Task<SyncServerInfo> FetchHealthAsync(
@@ -125,8 +135,15 @@ public sealed class LanTeamSyncClient : IDisposable
         }
 
         Disconnect();
-        if (!string.IsNullOrWhiteSpace(deviceCredential)) _deviceCredential = deviceCredential.Trim();
-        if (expectedCertificateFingerprint is not null) SetExpectedCertificateFingerprint(expectedCertificateFingerprint);
+        if (!string.IsNullOrWhiteSpace(deviceCredential))
+        {
+            _deviceCredential = deviceCredential.Trim();
+        }
+
+        if (expectedCertificateFingerprint is not null)
+        {
+            SetExpectedCertificateFingerprint(expectedCertificateFingerprint);
+        }
 
         var normalizedUrl = NormalizeHostUrl(hostUrl);
         using var req = CreateRequest(
@@ -200,7 +217,11 @@ public sealed class LanTeamSyncClient : IDisposable
                 .ConfigureAwait(false);
             _lastRevision = snapshot.Revision;
 
-            foreach (var conflict in plan.Conflicts) SyncConflictDetected?.Invoke(this, conflict);
+            foreach (var conflict in plan.Conflicts)
+            {
+                SyncConflictDetected?.Invoke(this, conflict);
+            }
+
             if (plan.AppliedArgs.AddedCount > 0 || plan.AppliedArgs.UpdatedCount > 0)
             {
                 SnapshotApplied?.Invoke(this, plan.AppliedArgs);
@@ -242,13 +263,19 @@ public sealed class LanTeamSyncClient : IDisposable
     {
         Disconnect();
         _pullLock.Dispose();
-        if (_ownsHttpClient) _httpClient.Dispose();
+        if (_ownsHttpClient)
+        {
+            _httpClient.Dispose();
+        }
     }
 
     private bool ValidateHostCertificate(
         object sender, X509Certificate? certificate, X509Chain? chain, SslPolicyErrors sslPolicyErrors)
     {
-        if (certificate is null) return false;
+        if (certificate is null)
+        {
+            return false;
+        }
 
         var actualFingerprint = LanTlsCertificateHelper.ComputeSha256Fingerprint(certificate);
         lock (_pinLock)
@@ -319,7 +346,10 @@ public sealed class LanTeamSyncClient : IDisposable
         await EnsureSuccessAsync(resp, cancellationToken).ConfigureAwait(false);
         var result = JsonSerializer.Deserialize<SyncTaskUpdateResponse>(
             await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false), JsonOptions);
-        if (result is not { Accepted: true }) return false;
+        if (result is not { Accepted: true })
+        {
+            return false;
+        }
 
         _pendingPushTaskIds.TryRemove(updatedTask.Id, out _);
         if (result.ServerUpdatedAt is { } serverUpdatedAt)

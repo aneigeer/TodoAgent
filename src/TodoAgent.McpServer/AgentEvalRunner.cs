@@ -51,7 +51,10 @@ internal static class AgentEvalRunner
             var undoService = new UndoService(repository, historyStore: repository);
 
             var (llmClient, liveHttpClient, executionMode, exitCode) = ResolveLlmClient(liveMode, baseUrl, model);
-            if (exitCode != 0 || llmClient is null) return exitCode;
+            if (exitCode != 0 || llmClient is null)
+            {
+                return exitCode;
+            }
 
             var agentRuns = new JsonArray();
             try
@@ -94,7 +97,10 @@ internal static class AgentEvalRunner
     private static (ILlmClient? Client, HttpClient? Http, string Mode, int ExitCode) ResolveLlmClient(
         bool liveMode, string? baseUrl, string? model)
     {
-        if (!liveMode) return (new DemoLlmClient(), null, "offline-demo", 0);
+        if (!liveMode)
+        {
+            return (new DemoLlmClient(), null, "offline-demo", 0);
+        }
 
         var apiKey = Environment.GetEnvironmentVariable("TODOAGENT_API_KEY")?.Trim()
             ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY")?.Trim()
@@ -241,9 +247,14 @@ internal static class AgentEvalRunner
 
         var actions = result.Plan.Actions;
         if (checks.TryGetProperty("min_actions", out var minEl) && actions.Count < minEl.GetInt32())
+        {
             failures.Add($"Expected >= {minEl.GetInt32()} actions, got {actions.Count}");
+        }
+
         if (checks.TryGetProperty("max_actions", out var maxEl) && actions.Count > maxEl.GetInt32())
+        {
             failures.Add($"Expected <= {maxEl.GetInt32()} actions, got {actions.Count}");
+        }
 
         if (checks.TryGetProperty("allowed_action_types", out var allowedEl) && allowedEl.ValueKind == JsonValueKind.Array)
         {
@@ -263,14 +274,18 @@ internal static class AgentEvalRunner
         {
             var requiredType = mustTypeEl.GetString() ?? string.Empty;
             if (!actions.Any(a => string.Equals(a.Type.ToString(), requiredType, StringComparison.OrdinalIgnoreCase)))
+            {
                 failures.Add($"Missing required action type '{requiredType}'");
+            }
         }
 
         if (checks.TryGetProperty("min_subtasks", out var minSubEl))
         {
             var totalSubtasks = actions.Sum(a => a.SubTaskTitles?.Count ?? 0);
             if (totalSubtasks < minSubEl.GetInt32())
+            {
                 failures.Add($"Expected >= {minSubEl.GetInt32()} proposed subtasks, got {totalSubtasks}");
+            }
         }
 
         if (checks.TryGetProperty("must_target_overdue", out var mustOverdueEl) && mustOverdueEl.GetBoolean()

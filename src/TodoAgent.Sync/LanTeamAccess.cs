@@ -150,17 +150,28 @@ internal sealed class LanTeamAccess(ITodoRepository repository, ITeamSyncSession
                 _recentPairingFailures.Dequeue();
             }
 
-            if (_recentPairingFailures.Count >= 100) return PairingCheckResult.LockedOut;
+            if (_recentPairingFailures.Count >= 100)
+            {
+                return PairingCheckResult.LockedOut;
+            }
 
             EvictStaleIpEntriesIfNeeded(now);
             if (!_pairingAttemptsByIp.TryGetValue(remoteIp, out var state))
             {
-                if (_pairingAttemptsByIp.Count >= MaxTrackedIpEntries) return PairingCheckResult.LockedOut;
+                if (_pairingAttemptsByIp.Count >= MaxTrackedIpEntries)
+                {
+                    return PairingCheckResult.LockedOut;
+                }
+
                 state = new PairingAttemptState();
                 _pairingAttemptsByIp.Add(remoteIp, state);
             }
 
-            if (state.LockedUntilUtc > now) return PairingCheckResult.LockedOut;
+            if (state.LockedUntilUtc > now)
+            {
+                return PairingCheckResult.LockedOut;
+            }
+
             if (IsPairingCodeValid(headers))
             {
                 _pairingAttemptsByIp.Remove(remoteIp);
@@ -168,7 +179,11 @@ internal sealed class LanTeamAccess(ITodoRepository repository, ITeamSyncSession
             }
 
             _recentPairingFailures.Enqueue(now);
-            if (now - state.LastFailureUtc > PairingFailureWindow) state.FailureCount = 0;
+            if (now - state.LastFailureUtc > PairingFailureWindow)
+            {
+                state.FailureCount = 0;
+            }
+
             state.FailureCount++;
             state.LastFailureUtc = now;
             if (state.FailureCount >= maxPairingFailures)
@@ -185,7 +200,11 @@ internal sealed class LanTeamAccess(ITodoRepository repository, ITeamSyncSession
 
     private void EvictStaleIpEntriesIfNeeded(DateTimeOffset now)
     {
-        if (now - _lastIpEvictionUtc < PairingFailureWindow) return;
+        if (now - _lastIpEvictionUtc < PairingFailureWindow)
+        {
+            return;
+        }
+
         _lastIpEvictionUtc = now;
         var staleThreshold = now - (PairingFailureWindow * 2);
         foreach (var (ip, entry) in _pairingAttemptsByIp)

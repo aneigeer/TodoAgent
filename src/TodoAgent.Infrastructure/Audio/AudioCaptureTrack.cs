@@ -39,23 +39,36 @@ internal sealed class AudioCaptureTrack : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
+        if (_disposed)
+        {
+            return;
+        }
 
         _disposed = true;
         _capture.DataAvailable -= OnDataAvailable;
         _capture.RecordingStopped -= OnRecordingStopped;
-        lock (_writeSync) _writer.Dispose();
+        lock (_writeSync)
+        {
+            _writer.Dispose();
+        }
+
         _capture.Dispose();
     }
 
     private void OnDataAvailable(object? sender, WaveInEventArgs e)
     {
-        if (e.BytesRecorded <= 0) return;
+        if (e.BytesRecorded <= 0)
+        {
+            return;
+        }
 
         var shouldStop = false;
         lock (_writeSync)
         {
-            if (_disposed || _capReached) return;
+            if (_disposed || _capReached)
+            {
+                return;
+            }
 
             var remaining = _maxBytes - _bytesWritten;
             if (remaining <= 0)
@@ -84,7 +97,13 @@ internal sealed class AudioCaptureTrack : IDisposable
 
     private void OnRecordingStopped(object? sender, StoppedEventArgs e)
     {
-        if (e.Exception is { } error) _stoppedTcs.TrySetException(error);
-        else _stoppedTcs.TrySetResult();
+        if (e.Exception is { } error)
+        {
+            _stoppedTcs.TrySetException(error);
+        }
+        else
+        {
+            _stoppedTcs.TrySetResult();
+        }
     }
 }

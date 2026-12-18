@@ -140,7 +140,11 @@ internal static class EvalRunner
                     priority: (TodoPriority)(i % 4),
                     dueDate: today.AddDays((i % 30) - 5),
                     tags: [$"mod{i % 32}", isNeedle ? "needle" : "bench"]);
-                if (isNeedle) needleId = item.Id;
+                if (isNeedle)
+                {
+                    needleId = item.Id;
+                }
+
                 await repository.AddAsync(item, cancellationToken).ConfigureAwait(false);
             }
 
@@ -257,7 +261,11 @@ internal static class EvalRunner
 
     private static double Percentile(List<double> values, double p)
     {
-        if (values.Count == 0) return 0;
+        if (values.Count == 0)
+        {
+            return 0;
+        }
+
         var sorted = values.OrderBy(v => v).ToArray();
         var idx = (int)Math.Round((p / 100.0) * (sorted.Length - 1));
         return sorted[Math.Clamp(idx, 0, sorted.Length - 1)];

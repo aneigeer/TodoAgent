@@ -76,7 +76,10 @@ internal sealed class JsonlTelemetrySink
 
     private void CleanupExpiredFiles(DateOnly todayUtc)
     {
-        if (!Directory.Exists(_directory)) return;
+        if (!Directory.Exists(_directory))
+        {
+            return;
+        }
 
         try
         {

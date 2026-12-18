@@ -165,7 +165,11 @@ internal static class ActionPlanJsonParser
 
     private static TodoPriority? ParsePriority(JsonElement el, int index, List<string> errors)
     {
-        if (!el.TryGetProperty("priority", out var prop) || prop.ValueKind == JsonValueKind.Null) return null;
+        if (!el.TryGetProperty("priority", out var prop) || prop.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+
         if (prop.ValueKind == JsonValueKind.String
             && Enum.TryParse<TodoPriority>(prop.GetString(), ignoreCase: true, out var parsed))
         {
@@ -178,7 +182,10 @@ internal static class ActionPlanJsonParser
 
     private static DateOnly? ParseDueDate(JsonElement el, int index, List<string> errors)
     {
-        if (!el.TryGetProperty("dueDate", out var prop) || prop.ValueKind == JsonValueKind.Null) return null;
+        if (!el.TryGetProperty("dueDate", out var prop) || prop.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
 
         var rawDue = prop.ValueKind == JsonValueKind.String ? prop.GetString() : null;
         if (string.IsNullOrWhiteSpace(rawDue)
@@ -193,7 +200,11 @@ internal static class ActionPlanJsonParser
 
     private static IReadOnlyList<string>? ParseTags(JsonElement el, int index, List<string> errors)
     {
-        if (!el.TryGetProperty("tags", out var prop) || prop.ValueKind == JsonValueKind.Null) return null;
+        if (!el.TryGetProperty("tags", out var prop) || prop.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+
         if (prop.ValueKind != JsonValueKind.Array)
         {
             errors.Add($"actions[{index}]: 'tags' must be an array of strings.");
@@ -209,7 +220,11 @@ internal static class ActionPlanJsonParser
 
     private static IReadOnlyList<string>? ParseSubTaskTitles(JsonElement el, int index, List<string> errors)
     {
-        if (!el.TryGetProperty("subTaskTitles", out var prop) || prop.ValueKind == JsonValueKind.Null) return null;
+        if (!el.TryGetProperty("subTaskTitles", out var prop) || prop.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+
         if (prop.ValueKind != JsonValueKind.Array)
         {
             errors.Add($"actions[{index}]: 'subTaskTitles' must be an array of strings.");
@@ -226,7 +241,10 @@ internal static class ActionPlanJsonParser
             }
 
             var normalized = TryValidateField<string?>(index, errors, () => DomainRules.NormalizeAndValidateSubTaskTitle(item.GetString()), null);
-            if (normalized is not null) list.Add(normalized);
+            if (normalized is not null)
+            {
+                list.Add(normalized);
+            }
         }
 
         return list;

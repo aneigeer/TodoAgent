@@ -174,8 +174,15 @@ internal sealed class SqliteTeamMemberStore(SqliteConnectionContext context)
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                 {
                     var candidate = ReadTeamMember(reader);
-                    if (candidate.IsLeader) leaderName = candidate.Name;
-                    if (string.Equals(candidate.Name, trimmedName, StringComparison.OrdinalIgnoreCase)) existing = candidate;
+                    if (candidate.IsLeader)
+                    {
+                        leaderName = candidate.Name;
+                    }
+
+                    if (string.Equals(candidate.Name, trimmedName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        existing = candidate;
+                    }
                 }
             }
 

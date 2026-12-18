@@ -108,7 +108,11 @@ public sealed class DemoLlmClient : ILlmClient
     {
         const string marker = "acting for Leader \"";
         var start = systemPrompt.IndexOf(marker, StringComparison.Ordinal);
-        if (start < 0) return "领导";
+        if (start < 0)
+        {
+            return "领导";
+        }
+
         var end = systemPrompt.IndexOf('"', start + marker.Length);
         return end > start + marker.Length ? systemPrompt[(start + marker.Length)..end] : "领导";
     }
@@ -116,19 +120,32 @@ public sealed class DemoLlmClient : ILlmClient
     private static IReadOnlyList<TeamMember> ParseTeamMembersFromSystemPrompt(string systemPrompt)
     {
         var json = ExtractXmlTag(systemPrompt, "team_members_json");
-        if (string.IsNullOrWhiteSpace(json)) return [];
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return [];
+        }
 
         var list = new List<TeamMember>();
         try
         {
             using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Array) return list;
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                return list;
+            }
 
             foreach (var el in doc.RootElement.EnumerateArray())
             {
-                if (!el.TryGetProperty("id", out var idEl) || !Guid.TryParse(idEl.GetString(), out var id)) continue;
+                if (!el.TryGetProperty("id", out var idEl) || !Guid.TryParse(idEl.GetString(), out var id))
+                {
+                    continue;
+                }
+
                 var name = ReadStr(el, "name");
-                if (string.IsNullOrWhiteSpace(name)) continue;
+                if (string.IsNullOrWhiteSpace(name))
+                {
+                    continue;
+                }
 
                 var role = Enum.TryParse<TeamRole>(ReadStr(el, "role"), ignoreCase: true, out var parsed)
                     ? parsed
@@ -169,8 +186,15 @@ public sealed class DemoLlmClient : ILlmClient
         List<ToolTaskSnapshot> overdueTasks,
         List<ToolTaskSnapshot> allTasks)
     {
-        if (IsSplitIntent(userPrompt)) return BuildSplitSubtasksPlan(userPrompt, today, allTasks);
-        if (IsOverdueOrTriageIntent(userPrompt)) return BuildOverdueTriagePlan(today, overdueTasks, allTasks);
+        if (IsSplitIntent(userPrompt))
+        {
+            return BuildSplitSubtasksPlan(userPrompt, today, allTasks);
+        }
+
+        if (IsOverdueOrTriageIntent(userPrompt))
+        {
+            return BuildOverdueTriagePlan(today, overdueTasks, allTasks);
+        }
 
         if (IsCompleteIntent(userPrompt) && FindBestMatchingActiveTask(userPrompt, allTasks) is { } matched)
         {
@@ -302,7 +326,11 @@ public sealed class DemoLlmClient : ILlmClient
                     ["priority"] = "High",
                     ["rationale"] = "为拆解后的核心任务明确高优先级与目标节奏。",
                 };
-                if (target.DueDate is null) updateAction["dueDate"] = FormatIsoDate(today.AddDays(3));
+                if (target.DueDate is null)
+                {
+                    updateAction["dueDate"] = FormatIsoDate(today.AddDays(3));
+                }
+
                 actions.Add(updateAction);
             }
 
@@ -337,8 +365,15 @@ public sealed class DemoLlmClient : ILlmClient
     private static string BuildCreateOrSmartPlan(string userPrompt, DateOnly today)
     {
         var cleaned = userPrompt.Trim();
-        if (cleaned.Length > 80) cleaned = cleaned[..80].Trim();
-        if (string.IsNullOrWhiteSpace(cleaned)) cleaned = "整理今日待办与重点目标";
+        if (cleaned.Length > 80)
+        {
+            cleaned = cleaned[..80].Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(cleaned))
+        {
+            cleaned = "整理今日待办与重点目标";
+        }
 
         var priority = ContainsAny(cleaned, "紧急", "urgent")
             ? "Urgent"
@@ -409,7 +444,10 @@ public sealed class DemoLlmClient : ILlmClient
 
     private static ToolTaskSnapshot? FindBestMatchingActiveTask(string prompt, List<ToolTaskSnapshot> tasks)
     {
-        if (string.IsNullOrWhiteSpace(prompt)) return null;
+        if (string.IsNullOrWhiteSpace(prompt))
+        {
+            return null;
+        }
 
         ToolTaskSnapshot? best = null;
         var bestScore = 0;
@@ -434,7 +472,10 @@ public sealed class DemoLlmClient : ILlmClient
         var results = new List<ToolTaskSnapshot>();
         foreach (var msg in toolMessages.Where(m => string.Equals(m.ToolName, toolName, StringComparison.Ordinal)))
         {
-            if (string.IsNullOrWhiteSpace(msg.Content)) continue;
+            if (string.IsNullOrWhiteSpace(msg.Content))
+            {
+                continue;
+            }
 
             try
             {
@@ -447,7 +488,10 @@ public sealed class DemoLlmClient : ILlmClient
                 foreach (var el in tasksEl.EnumerateArray())
                 {
                     var id = ReadStr(el, "id");
-                    if (string.IsNullOrWhiteSpace(id)) continue;
+                    if (string.IsNullOrWhiteSpace(id))
+                    {
+                        continue;
+                    }
 
                     var dueDate = el.TryGetProperty("dueDate", out var dEl) && dEl.ValueKind == JsonValueKind.String ? dEl.GetString() : null;
                     var subtaskCount = el.TryGetProperty("subtaskCount", out var scEl) && scEl.TryGetInt32(out var sc) ? sc : 0;

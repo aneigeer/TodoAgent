@@ -139,7 +139,10 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
 
     public async Task FlushAsync(CancellationToken cancellationToken = default)
     {
-        if (Volatile.Read(ref _disposed) != 0) return;
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
 
         var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         try
@@ -170,7 +173,11 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         _activityListener.Dispose();
         _meterListener.Dispose();
         _channel.Writer.TryComplete();
@@ -186,8 +193,15 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
 
     private void FlushOtlp()
     {
-        if (_tracer?.ForceFlush(5_000) == false) _diagnostic("OTLP trace flush timed out.");
-        if (_meter?.ForceFlush(5_000) == false) _diagnostic("OTLP metric flush timed out.");
+        if (_tracer?.ForceFlush(5_000) == false)
+        {
+            _diagnostic("OTLP trace flush timed out.");
+        }
+
+        if (_meter?.ForceFlush(5_000) == false)
+        {
+            _diagnostic("OTLP metric flush timed out.");
+        }
     }
 
     private static void ConfigureOtlp(OtlpExporterOptions options, Uri endpoint, string signal, HttpClient? httpClient)
@@ -205,15 +219,24 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
         options.Protocol = OtlpExportProtocol.HttpProtobuf;
         options.Endpoint = new Uri($"{root}/v1/{signal}");
         options.TimeoutMilliseconds = 5_000;
-        if (httpClient is not null) options.HttpClientFactory = () => httpClient;
+        if (httpClient is not null)
+        {
+            options.HttpClientFactory = () => httpClient;
+        }
     }
 
     private void OnActivityStopped(Activity activity)
     {
-        if (Volatile.Read(ref _disposed) != 0) return;
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
 
         var tags = new Dictionary<string, string?>(StringComparer.Ordinal);
-        foreach (var kv in activity.TagObjects) tags[kv.Key] = kv.Value?.ToString();
+        foreach (var kv in activity.TagObjects)
+        {
+            tags[kv.Key] = kv.Value?.ToString();
+        }
 
         var span = new RecordedTelemetrySpan(
             TraceId: activity.TraceId.ToString(),
@@ -232,10 +255,16 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
 
     private void RecordMetric(string instrumentName, double value, ReadOnlySpan<KeyValuePair<string, object?>> tags)
     {
-        if (Volatile.Read(ref _disposed) != 0) return;
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
 
         var tagDict = new Dictionary<string, string?>(StringComparer.Ordinal);
-        foreach (var kv in tags) tagDict[kv.Key] = kv.Value?.ToString();
+        foreach (var kv in tags)
+        {
+            tagDict[kv.Key] = kv.Value?.ToString();
+        }
 
         var metric = new RecordedTelemetryMetric(instrumentName, value, _timeProvider.GetUtcNow(), tagDict);
         EnqueueBounded(_recentMetrics, metric);
@@ -255,9 +284,20 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
                 var batchDeadline = DateTimeOffset.UtcNow + FlushInterval;
                 while (_channel.Reader.TryRead(out var env))
                 {
-                    if (env.Span is not null) spansBatch.Add(env.Span);
-                    if (env.Metric is not null) metricsBatch.Add(env.Metric);
-                    if (env.FlushSignal is not null) flushWaiters.Add(env.FlushSignal);
+                    if (env.Span is not null)
+                    {
+                        spansBatch.Add(env.Span);
+                    }
+
+                    if (env.Metric is not null)
+                    {
+                        metricsBatch.Add(env.Metric);
+                    }
+
+                    if (env.FlushSignal is not null)
+                    {
+                        flushWaiters.Add(env.FlushSignal);
+                    }
 
                     if (spansBatch.Count + metricsBatch.Count >= MaxBatchSize || flushWaiters.Count > 0 || DateTimeOffset.UtcNow >= batchDeadline)
                     {
@@ -272,7 +312,11 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
 
                 spansBatch.Clear();
                 metricsBatch.Clear();
-                foreach (var waiter in flushWaiters) waiter.TrySetResult();
+                foreach (var waiter in flushWaiters)
+                {
+                    waiter.TrySetResult();
+                }
+
                 flushWaiters.Clear();
             }
         }

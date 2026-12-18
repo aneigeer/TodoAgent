@@ -4,7 +4,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
-    <AnalysisLevel>latest</AnalysisLevel>
+    <AnalysisLevel>8.0</AnalysisLevel>
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <Deterministic>true</Deterministic>
@@ -12,7 +12,7 @@
   </PropertyGroup>
 
   <ItemGroup Condition="'$(DisableTodoAgentAnalyzers)' != 'true' AND '$(MSBuildProjectName)' != 'TodoAgent.Analyzers' AND '$(MSBuildProjectName)' != 'TodoAgent.Tests'">
-    <ProjectReference Include="$(MSBuildThisFileDirectory)src\TodoAgent.Analyzers\TodoAgent.Analyzers.csproj"
+    <ProjectReference Include="$(MSBuildThisFileDirectory)src/TodoAgent.Analyzers/TodoAgent.Analyzers.csproj"
                       OutputItemType="Analyzer"
                       ReferenceOutputAssembly="false" />
   </ItemGroup>

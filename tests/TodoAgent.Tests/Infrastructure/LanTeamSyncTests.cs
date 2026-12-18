@@ -78,7 +78,10 @@ public sealed class LanTeamSyncTests
             assigneeId: joined.MemberId, assigneeName: joined.MemberName,
             assignedById: Guid.NewGuid(), assignedByName: "主管");
         await leader.AddAsync(task);
-        if (!durableSessions) await host.NotifyLocalDataChangedAsync(joined.MemberId);
+        if (!durableSessions)
+        {
+            await host.NotifyLocalDataChangedAsync(joined.MemberId);
+        }
 
         await client.PullNowAsync();
         var local = Assert.Single(await member.ListAllTasksAsync());
@@ -516,7 +519,10 @@ public sealed class LanTeamSyncTests
         }
         finally
         {
-            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
         }
     }
 

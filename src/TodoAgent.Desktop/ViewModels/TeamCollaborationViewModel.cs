@@ -317,7 +317,11 @@ public sealed partial class TeamCollaborationViewModel : ObservableObject, IDisp
     {
         _uiDispatcher(() =>
         {
-            if (!IsEnterpriseModeEnabled) return;
+            if (!IsEnterpriseModeEnabled)
+            {
+                return;
+            }
+
             HostRemoteTaskUpdated?.Invoke(this, e);
         });
     }
@@ -326,7 +330,11 @@ public sealed partial class TeamCollaborationViewModel : ObservableObject, IDisp
     {
         _uiDispatcher(() =>
         {
-            if (!IsEnterpriseModeEnabled) return;
+            if (!IsEnterpriseModeEnabled)
+            {
+                return;
+            }
+
             HostRemoteMemberJoined?.Invoke(this, e);
         });
     }
@@ -335,7 +343,11 @@ public sealed partial class TeamCollaborationViewModel : ObservableObject, IDisp
     {
         _uiDispatcher(() =>
         {
-            if (!IsEnterpriseModeEnabled) return;
+            if (!IsEnterpriseModeEnabled)
+            {
+                return;
+            }
+
             ClientSnapshotApplied?.Invoke(this, e);
         });
     }
@@ -344,7 +356,11 @@ public sealed partial class TeamCollaborationViewModel : ObservableObject, IDisp
     {
         _uiDispatcher(() =>
         {
-            if (!IsEnterpriseModeEnabled) return;
+            if (!IsEnterpriseModeEnabled)
+            {
+                return;
+            }
+
             ClientSyncConflictDetected?.Invoke(this, e);
         });
     }

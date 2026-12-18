@@ -42,7 +42,11 @@ internal static class LanSnapshotReconciler
                 tasksToUpsert.Add(remoteTask);
                 lastSyncedServerUpdatedAt[remoteTask.Id] = remoteTask.UpdatedAt;
                 added++;
-                if (remoteTask.IsDelegated) newlyDelegatedTitles.Add(remoteTask.Title);
+                if (remoteTask.IsDelegated)
+                {
+                    newlyDelegatedTitles.Add(remoteTask.Title);
+                }
+
                 continue;
             }
 
