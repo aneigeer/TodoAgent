@@ -122,48 +122,53 @@ public sealed partial class MainWindowViewModel
             return;
         }
 
+        var snapshot = TaskWorkspace.EditNotes;
+        await GenerateProposalAsync(
+            (agent, token) => note is null
+                ? agent.PlanAsync(Assistant.AgentPrompt, token)
+                : agent.PlanNoteAsync(note, source ?? string.Empty, token),
+            async (plan, trace) =>
+            {
+                Assistant.SetPendingPlan(plan, isChecklistPlan: note is not null, checklistTargetId: note?.Id,
+                    checklistSourceSnapshot: note is null ? null : snapshot);
+                if (note is null)
+                {
+                    await PersistPendingPlanAsync(plan, trace).ConfigureAwait(true);
+                }
+
+                StatusMessage = note is null
+                    ? $"有 {plan.Actions.Count} 项变更待确认"
+                    : $"提取到 {plan.Actions.Count} 条待办，请勾选后添加";
+            },
+            progress: note is null ? "正在分析待办…" : "正在从便签提取待办…",
+            failure: "生成提案失败。", errorPrefix: "运行异常", errorStatus: "AI 规划执行出错").ConfigureAwait(true);
+    }
+
+    private async Task GenerateProposalAsync(
+        Func<TaskPlanningAgent, CancellationToken, Task<AgentRunResult>> generate,
+        Func<AgentActionPlan, AgentTrace, Task> present,
+        string progress, string failure, string errorPrefix, string errorStatus,
+        string unchanged = "本次未修改任何任务")
+    {
         var token = Assistant.BeginNewRunToken();
         Assistant.IsAgentRunning = true;
         Assistant.ClearPendingProposal();
-        var snapshot = TaskWorkspace.EditNotes;
-        StatusMessage = note is null ? "正在分析待办…" : "正在从便签提取待办…";
+        StatusMessage = progress;
 
         try
         {
-            var agent = _agentRunnerFactory.Create(_currentSettings);
-            var result = note is null
-                ? await agent.PlanAsync(Assistant.AgentPrompt, token).ConfigureAwait(true)
-                : await agent.PlanNoteAsync(note, source ?? string.Empty, token).ConfigureAwait(true);
-
-            if (Assistant.IsCurrentRunCancelled)
-            {
-                StatusMessage = "已取消生成";
-                return;
-            }
-
+            var result = await generate(_agentRunnerFactory.Create(_currentSettings), token).ConfigureAwait(true);
+            token.ThrowIfCancellationRequested();
             Assistant.PopulateTrace(result.Trace);
-
             if (!result.Succeeded || result.Plan is null)
             {
-                Assistant.AgentErrorMessage = result.ErrorMessage ?? "生成提案失败。";
-                StatusMessage = "本次未修改任何任务";
+                Assistant.AgentErrorMessage = result.ErrorMessage ?? failure;
+                StatusMessage = unchanged;
                 _logger?.Warning("Agent planning failed: {Error}", Assistant.AgentErrorMessage);
                 return;
             }
 
-            Assistant.SetPendingPlan(
-                result.Plan,
-                isChecklistPlan: note is not null,
-                checklistTargetId: note?.Id,
-                checklistSourceSnapshot: note is null ? null : snapshot);
-            if (note is null)
-            {
-                await PersistPendingPlanAsync(result.Plan, result.Trace).ConfigureAwait(true);
-            }
-
-            StatusMessage = note is null
-                ? $"有 {result.Plan.Actions.Count} 项变更待确认"
-                : $"提取到 {result.Plan.Actions.Count} 条待办，请勾选后添加";
+            await present(result.Plan, result.Trace).ConfigureAwait(true);
         }
         catch (OperationCanceledException)
         {
@@ -171,9 +176,9 @@ public sealed partial class MainWindowViewModel
         }
         catch (Exception ex)
         {
-            _logger?.Error(ex, "Unexpected error while running planning agent");
-            Assistant.AgentErrorMessage = $"运行异常：{ex.Message}";
-            StatusMessage = "AI 规划执行出错";
+            _logger?.Error(ex, "Agent request failed: {Operation}", errorStatus);
+            Assistant.AgentErrorMessage = $"{errorPrefix}：{ex.Message}";
+            StatusMessage = errorStatus;
         }
         finally
         {

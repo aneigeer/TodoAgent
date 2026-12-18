@@ -1,52 +1,54 @@
 # TodoAgent Technical Design Specification & Operations Runbook
 
-> **Document Version**: 2.2.0 (`Schema v5`, `Prompt 2026.12-v3`, `MCP 2024-11-05`)  
-> **Scope**: Formal architecture specification, state-machine & JSON Schema contracts, RAG scaling & token-cost model, security boundaries, and production failure-mode runbook.
+> **Document Version**: 2.3.0 (`SQLite Schema v8`, `Prompt 2026.12-v3`, `MCP 2024-11-05`)  
+> **Scope**: Architecture invariants, storage schema, agent state machine and wire contracts, hybrid search design, LAN sync security, telemetry, and failure runbook.
 
 ---
 
 ## 1. System Overview & Architectural Invariants
 
-TodoAgent is a **Local-first desktop task manager** with a **Human-in-the-loop AI planning runtime**, an optional **embedded Kestrel HTTPS LAN sync host**, and a **headless MCP stdio server** packaged in a lightweight Linux container (`mcr.microsoft.com/dotnet/runtime:8.0`, zero ASP.NET Core dependency).
+TodoAgent is a **local-first desktop task manager** built on Avalonia 11, .NET 8, and SQLite. AI planning runs strictly behind read-only tool interfaces and a deterministic validation gate, requiring explicit human review before any write transaction executes. LAN synchronization is isolated in `TodoAgent.Sync`, keeping `TodoAgent.Infrastructure` and the headless `TodoAgent.McpServer` free of ASP.NET Core dependencies (`mcr.microsoft.com/dotnet/runtime:8.0`).
 
-### 1.1 Hard Compile-Time & CI Invariants
+### 1.1 Compile-Time & CI Invariants
 
-| Invariant | Enforcement Mechanism |
+| Invariant | Enforcement |
 | :--- | :--- |
-| Zero external dependencies in `TodoAgent.Domain` | `DomainArchitectureTests` in CI |
-| Agent layer cannot mutate persistence directly | `TodoReadTools` and `ActionPlanValidator` accept ONLY `ITodoReadRepository` |
-| Headless `TodoAgent.Infrastructure` & `TodoAgent.McpServer` carry zero ASP.NET Core bloat | Kestrel isolated in `TodoAgent.Sync`; guarded by `InfrastructureArchitectureTests` |
-| Zero sync-over-async blocking (`.GetAwaiter().GetResult()`, `.Wait()`, `.Result`) in production code | Custom Roslyn Analyzer `TDA001` (`severity = error`, `TreatWarningsAsErrors = true`) |
-| Zero `async void` outside Avalonia `*.axaml.cs` UI handlers | Custom Roslyn Analyzer `TDA002` (`severity = error`) |
-| Zero concrete repository casts in ViewModels | `MainWindowViewModel` depends strictly on `ITodoRepository`, `IUndoService`, `IAgentRunStore` |
-| Zero vulnerable direct or transitive NuGet dependencies | CI JSON vulnerability gate (`dotnet list package --vulnerable --include-transitive`) |
+| Zero external package dependencies in `TodoAgent.Domain` | `DomainArchitectureTests` |
+| Agent layer cannot mutate persistence directly | `TodoReadTools` and `ActionPlanValidator` depend only on `ITodoReadRepository` |
+| No ASP.NET Core references in `TodoAgent.Infrastructure` or `TodoAgent.McpServer` | Kestrel isolated in `TodoAgent.Sync`; `InfrastructureArchitectureTests` |
+| No sync-over-async blocking (`.GetAwaiter().GetResult()`, `.Wait()`, `.Result`, `Thread.Sleep`) | Roslyn Analyzer `TDA001` (`error`, `TreatWarningsAsErrors = true`) |
+| No `async void` outside exception-guarded Avalonia `*.axaml.cs` event handlers | Roslyn Analyzer `TDA002` (`error`) |
+| No concrete repository casts in ViewModels | ViewModels depend strictly on `ITodoRepository`, `IUndoService`, `IAgentRunStore` |
+| No vulnerable direct or transitive NuGet packages | CI `dotnet list package --vulnerable --include-transitive` check |
+| Layered line coverage gates | CI enforces Domain ≥ 80%, Agent ≥ 80%, Infrastructure ≥ 75%, Sync ≥ 70%, Overall ≥ 60% |
 
 ---
 
-## 2. Storage Engine & Schema Evolution (SQLite v5)
+## 2. Storage Engine & Schema (`SQLite Schema v8`)
 
-All database migrations (`v1 → v5`) execute atomically inside a `BEGIN IMMEDIATE` transaction paired with `PRAGMA user_version = N`, guaranteeing a crash never leaves a half-migrated schema. Database-level WAL (`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;`) is configured **once** during initialization.
+`SqliteConnectionContext` manages WAL mode (`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;` set once at initialization), per-connection `foreign_keys = ON` + `busy_timeout = 5000`, and `BEGIN IMMEDIATE` write transactions. `SqliteSchema` initializes fresh databases directly to v8 in a single transaction while supporting transactional upgrades for older schema versions (`PRAGMA user_version`).
 
-### 2.1 Core Tables & Indexes
+### 2.1 Tables, Indexes & Triggers
 
-- **`todo_items` + `todo_subtasks`**: Primary aggregate storage with `ON DELETE CASCADE`, UTC ISO-8601 timestamps, and `DateOnly` due dates.
-- **`todo_tags (task_id, tag_lower)`** (`v5`): Normalized indexed tag lookup table (`idx_todo_tags_tag_lower`) replacing full-table `LIKE` scans.
-- **`todo_items_fts` (`trigram`) + `todo_items_fts_bigrams` (`unicode61`, `v5`)**: Dual FTS5 virtual tables. Multi-char (≥3) queries execute against `todo_items_fts` (`bm25(10.0, 2.0, 4.0)`); 2-char Chinese words (e.g., `"组会"`, `"报销"`) and mixed short tokens (e.g., `"AI 面试"`) execute against pre-tokenized CJK bigrams in `todo_items_fts_bigrams` (`bm25(0.0, 10.0, 2.0, 4.0)`), avoiding `LIKE` full-table scans.
-- **`todo_embeddings (task_id, model)`** (`v4`): Composite primary key allowing multiple embedding models (e.g. `local-ngram-hash-256` and `text-embedding-3-small`) to coexist with SHA-256 `content_hash` staleness tracking.
-- **`agent_runs (run_id, status, plan_json, trace_json, updated_at)`**: Multi-run lifecycle audit table (`pending → applied | dismissed | superseded`) indexed on `(status, updated_at DESC)`.
-- **`undo_history`**: Incremental diff-synced Memento Undo/Redo stacks with `ExpectedCurrentUpdatedAt` optimistic concurrency tokens.
-- **`team_members` + `team_sync_sessions` + `sync_revisions`** (`v2`/`v5`): Case-insensitive unique member names, referential name-sync triggers, TTL-bounded session tokens (`expires_at`), and durable monotonic sync revisions surviving host restarts.
+- **`todo_items` + `todo_subtasks`**: Primary task aggregate with `ON DELETE CASCADE`, UTC ISO-8601 timestamps, `DateOnly` due dates, and normalized `title_key` indexed for active tasks (`WHERE status IN (0, 1)`) to enforce duplicate-title idempotency.
+- **`todo_tags (task_id, tag_lower)`**: Normalized tag lookup table (`idx_todo_tags_tag_lower`) queried via `EXISTS`.
+- **`todo_items_fts` (`trigram`) + `todo_items_fts_bigrams` (`unicode61`)**: Dual FTS5 indexes. Tokens ≥ 3 characters query `todo_items_fts` (`bm25(10.0, 2.0, 4.0)`); 2-character CJK words and mixed short tokens query pre-tokenized bigrams in `todo_items_fts_bigrams` (`bm25(0.0, 10.0, 2.0, 4.0)`).
+- **`todo_embeddings (task_id, model)`**: Composite primary key allowing multiple embedding models to coexist with SHA-256 `content_hash` staleness tracking.
+- **`todo_search_changes`**: Trigger-maintained ring-buffered change log (last 4,096 revisions) enabling incremental in-memory index synchronization without rescanning unchanged rows.
+- **`agent_runs`**: Multi-run lifecycle audit table (`pending → applied | dismissed | superseded`) indexed on `(status, updated_at DESC)`. Applying a saved proposal marks its row `applied` inside the same transaction as the task writes.
+- **`undo_history`**: Incremental diff-synced Undo/Redo stacks storing `ExpectedCurrentUpdatedAt` optimistic concurrency tokens.
+- **`team_members` + `team_sync_sessions` + `sync_revisions`**: Case-insensitive unique member names, referential name-sync triggers, TTL-bounded session tokens, and trigger-maintained monotonic sync revisions (`global`, `roster`, `member:<id>`).
 
 ---
 
-## 3. Explicit Agent State Machine & Wire Contracts
+## 3. Agent State Machine & Wire Contracts
 
 ### 3.1 Finite State Machine (`AgentLoopRunner`)
 
 ```mermaid
 stateDiagram-v2
     [*] --> PrepareTurn
-    PrepareTurn --> Failed : Pre-flight Token Budget Exceeded
+    PrepareTurn --> Failed : Context or Token Budget Exceeded
     PrepareTurn --> InvokeLlm : Context Trimmed & Budget OK
     InvokeLlm --> ExecuteTools : HasToolCalls && toolRounds < MaxToolRounds
     InvokeLlm --> ValidatePlan : Final JSON Candidate
@@ -59,75 +61,68 @@ stateDiagram-v2
     Failed --> [*]
 ```
 
-### 3.2 Budget, Context Trimming & Protocol Hardening
+### 3.2 Budgeting, Context Window & Protocol Behavior
 
 1. **Pre-Flight Token Budgeting (`TokenEstimator`)**:
-   - Token approximation distinguishes CJK characters (`1.4 tok/char`), JSON/code punctuation (`0.5 tok/char`), ASCII prose (`0.28 tok/char`), plus chat framing overhead (`+4 tok/msg`).
-   - Before every `InvokeLlm` call, `PrepareTurn` verifies `usedTokens + estimatedNextPrompt <= MaxTotalTokens` (default `32,000`).
-2. **Protocol-Atomic Context Trimming**:
-   - `messages[2..]` is partitioned into indivisible atomic groups: each `Assistant(tool_calls)` message plus all immediately following `Tool(tool_call_id)` responses are evicted **together**, preventing HTTP 400 orphaned tool-call errors on OpenAI/DeepSeek/Qwen.
-   - Character budgets count `Content`, `ReasoningContent`, `ToolCallId`, `ToolName`, and all `ToolCalls` arguments.
-   - **Single-Payload Guard**: If a single remaining `Tool` or `User` message still exceeds `MaxContextChars`, its content is truncated cleanly with `\n...[truncated to fit context window]`.
-3. **Structured Outputs & Multi-Provider Compatibility (`OpenAiCompatibleLlmClient`)**:
-   - Final plan turns send OpenAI Structured Outputs (`response_format: { type: "json_schema", json_schema: { name: "todoagent_action_plan", schema: ... } }`) from `PromptRegistry` (`version = 2026.12-v3`).
-   - On HTTP 400 gateway rejection, the client cascades automatically: `json_schema → json_object → plain text` (and `stream_options` → stream without `stream_options`).
-   - **SSE Streaming Safety**: Supports incremental `delta.tool_calls` assembly and DeepSeek `reasoning_content` round-tripping. Single-attempt timeouts retry with jittered exponential backoff **only before the first text chunk has been emitted** (`emittedAnyChunk == false`), eliminating duplicate dirty partial text on the UI.
-4. **Deterministic Guardrail (`ActionPlanValidator`)**:
-   - Validates JSON extraction, real SQLite Task/Assignee IDs, date bounds, status transitions, cumulative per-task `SplitSubtasks` limit (≤20), mutually exclusive actions (e.g. `Archive` + `Update`), bulk archive cap (≤5), and **duplicate-Create idempotency** (rejects creating an active title that already exists or appears twice in one plan).
+   - Estimates prompt tokens distinguishing CJK characters, JSON/code punctuation, ASCII text, and chat message framing.
+   - Before every `InvokeLlm` turn, `PrepareTurn` verifies remaining budget against `MaxTotalTokens` (default `32,000`) and bounds `max_tokens` / `max_completion_tokens` accordingly.
+2. **Protocol-Atomic Context Trimming (`AgentContextWindow`)**:
+   - Partitions `messages[2..]` into atomic units so each `Assistant(tool_calls)` message and all paired `Tool` responses are evicted together, preventing orphaned tool-call HTTP 400 errors.
+   - Oversized tool outputs are summarized into valid JSON payloads rather than raw string slices.
+3. **OpenAI-Compatible Transport (`OpenAiCompatibleLlmClient` + `OpenAiChatProtocol`)**:
+   - Sends OpenAI Structured Outputs (`response_format: { type: "json_schema", ... }`) on final plan turns when supported, using `json_object` directly on `api.deepseek.com`, and cascades `json_schema → json_object → plain text` (and drops `stream_options`) on HTTP 400 rejections.
+   - Assembles incremental SSE `delta.tool_calls` and round-trips `reasoning_content`. Transient timeout/network retries run with jittered exponential backoff only before the first stream chunk is emitted.
+4. **Deterministic Validation (`ActionPlanValidator` + `ActionPlanJsonParser`)**:
+   - Validates JSON structure, field constraints, live SQLite task/assignee IDs, sequential state transitions, cumulative subtask limits (≤ 20), bulk archive caps (≤ 5), duplicate active title prevention, and workflow-specific guards (such as `Create`-only for meeting transcripts).
 
 ---
 
-## 4. Hybrid Search & Scaling Model
+## 4. Hybrid Search Architecture (`SqliteHybridSearchService`)
 
-### 4.1 Architecture
-
-- **Read Hot Path**:
-  1. Executes FTS5 BM25 (`todo_items_fts` or `todo_items_fts_bigrams`).
-  2. Scores all eligible task headers against a warm in-memory per-model vector cache (`ConcurrentDictionary<string, ModelVectorCache>`) — **no 500-task cutoff** and **zero per-query BLOB deserialization**.
-  3. Hydrates full `TodoItem` + `SubTaskItem` objects **only for top-K winning IDs** via `GetByIdsAsync`.
-  4. Fuses lexical & vector ranks via Reciprocal Rank Fusion (`1.05 / (60 + rank_lex) + 1.0 / (60 + rank_vec)`) plus title/tag/similarity rerank boosts.
-- **Non-Blocking Remote Indexing**:
-  - When a remote `OpenAiCompatibleEmbeddingProvider` (`IsLocalFast == false`) is configured, `SearchAsync` never blocks on HTTP `/v1/embeddings` or SQLite write transactions; missing tasks are enqueued onto a bounded background `Channel` worker (batch size ≤32, retries strictly limited to transient 429/5xx/network faults — never 400/401/403).
-- **Honest Capability Boundary**:
-  - Default offline `local-ngram-hash-256` provides fast lexical/subword vector recall with zero network dependency, but has **0% true cross-lingual synonym understanding** (transparently measured in `evals/eval_search.py`'s `paraphrase-crosslingual` category). Configure `TODOAGENT_EMBEDDING_MODEL` (e.g., `text-embedding-3-small` or Ollama `bge-m3`) for true neural semantic retrieval.
-  - Up to ~50k tasks fits comfortably in memory (~50 MB for 256-dim floats, sub-15 ms p95). Beyond 100k tasks, migrate the vector branch to `sqlite-vec` or PostgreSQL `pgvector` HNSW.
+- **Read Path**:
+  1. Executes SQLite FTS5 BM25 (`todo_items_fts` or `todo_items_fts_bigrams`).
+  2. Synchronizes incremental document deltas from `todo_search_changes` and scores all eligible tasks against the warm per-model in-memory vector cache using SIMD dot products (`HybridSearchMath`).
+  3. Hydrates full `TodoItem` + `SubTaskItem` aggregates only for top-K winning IDs via `GetByIdsAsync`.
+  4. Combines lexical and vector ranks via Reciprocal Rank Fusion (`1.05 / (60 + rank_lex) + 1.0 / (60 + rank_vec)`) plus title, tag, similarity, and active-priority boosts.
+- **Background Remote Indexing**:
+  - When a remote `OpenAiCompatibleEmbeddingProvider` (`IsLocalFast == false`) is configured, search queries never block on remote `/v1/embeddings` HTTP calls; missing/stale documents are coalesced onto a bounded background `Channel` worker (batch size ≤ 64, retries restricted to transient 429/5xx/network failures).
+- **Capability & Scale Boundary**:
+  - Default offline `local-ngram-hash-256` provides fast lexical/subword recall with zero network dependencies, but does not capture zero-overlap cross-lingual synonyms. Configure `TODOAGENT_EMBEDDING_MODEL` (e.g. `text-embedding-3-small` or Ollama `bge-m3`) for neural semantic retrieval.
+  - Up to ~50k tasks fits comfortably in memory (~50 MB for 256-dim floats). Beyond 100k tasks, migrate the vector index to `sqlite-vec` or `pgvector`.
 
 ---
 
-## 5. Security & LAN Sync Protocol (`TodoAgent.Sync`)
+## 5. Security & LAN Sync (`TodoAgent.Sync`)
 
-- **Transport Security**: Embedded ASP.NET Core Kestrel listens strictly over **HTTPS** using a persisted ECDSA P-256 certificate (`lan-sync-cert.pfx`, atomic `0600` write on Unix, auto-renewed within 7 days of expiry). Clients validate the host's SHA-256 certificate fingerprint (explicit pinning or TOFU).
-- **Concurrency & Consistency**:
-  - `POST /api/team/join`: Single `BEGIN IMMEDIATE` transaction (`AtomicJoinSubordinateAsync`) enforcing leader impersonation block (`403`), device-credential binding (`409`), and 7-day TTL `MemberSessionToken` (`expires_at`).
-  - `POST /api/sync/task-update`: Single `BEGIN IMMEDIATE` transaction (`AtomicUpdateTaskAsync`) validating ownership (`403`), optimistic lock `ExpectedUpdatedAt` (`409 Conflict`, eliminating TOCTOU Lost Updates), state transitions (`400`), and strictly monotonic server timestamps.
-  - `sync_revisions` persists global/roster/per-member revision counters in SQLite so host restarts never reset client `since` cursors.
-- **Lifecycle Safety**: `LanTeamSyncHost` uses `SemaphoreSlim` with full async `StartAsync` / `StopAsync` / `IAsyncDisposable` (zero sync-over-async).
+- **Transport & Pinning**: `LanTeamSyncHost` runs Kestrel strictly over HTTPS using a locally persisted, encrypted ECDSA P-256 certificate (`lan-sync-cert.pfx`, auto-renewed within 7 days of expiry). `LanTeamSyncClient` validates the host SHA-256 fingerprint via explicit pinning or TOFU.
+- **Access Control & Concurrency (`LanTeamAccess`, `LanTeamSyncEndpoints`, `MemberTaskUpdate`)**:
+  - `POST /api/team/join`: Transactional join enforcing pairing-code rate limiting (HTTP 429), leader impersonation rejection (`403`), device-credential binding (`403`), and 7-day TTL session tokens.
+  - `POST /api/sync/task-update`: Enforces ownership (`403`), member self-created task quota (`429`), delegated field restrictions, optimistic concurrency via `ExpectedUpdatedAt` (`409 Conflict`), and server-authoritative timestamps.
+  - `GET /api/sync/snapshot?since=N`: Returns `Unchanged: true` when durable `sync_revisions` matches `since`, surviving host restarts.
 - **Local Secrets (`LocalSecretProtector`)**:
-  - Windows: DPAPI (`ProtectedData`, `DataProtectionScope.CurrentUser`).
-  - Linux/macOS: AES-256-GCM with atomic `FileStreamOptions.UnixCreateMode = 0600` key creation inside `0700` `.keyring/secret.key` (overrideable outside the settings directory via `TODOAGENT_MASTER_KEY_FILE`, e.g., `/run/secrets/todoagent.key`). Decryption failures emit structured Serilog warnings instead of failing silently.
+  - Windows uses DPAPI (`DataProtectionScope.CurrentUser`); Linux/macOS uses AES-256-GCM with an atomic `0600` key in `.keyring/secret.key` (overrideable via `TODOAGENT_MASTER_KEY_FILE`).
 
 ---
 
-## 6. Observability & MCP Protocol
+## 6. Observability & MCP Server
 
-- **Telemetry (`AgentTelemetryExporter`)**:
-  - Subscribes via `ActivityListener` + `MeterListener` so `ActivitySource.StartActivity` is always active.
-  - Hot-path callbacks perform lock-free `Channel.Writer.TryWrite` only; a background batch worker flushes dynamically UTC-date-rolled `logs/telemetry-YYYYMMDD.jsonl` (14-day retention cleanup) and batched OTLP/HTTP JSON to both `/v1/traces` and `/v1/metrics` when `OTEL_EXPORTER_OTLP_ENDPOINT` is configured.
-  - Emits `gen_ai.system`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.tool.name`, and `ActivityStatusCode.Error` on faults.
-- **MCP Stdio Server (`TodoAgent.McpServer`)**:
-  - Concurrent JSON-RPC 2.0 dispatch (bounded semaphore + serialized stdout writer) so slow tool calls never block `ping`.
-  - Enforces `initialize` handshake (`-32002`), supports `notifications/cancelled` via per-request `CancellationTokenSource`, catches unhandled exceptions into `-32603` without crashing stdio, and exposes `tools/*`, `resources/*` (`todoagent://tasks/summary`, `todoagent://tasks/overdue`, `todoagent://schemas/action-plan`), and `prompts/*` (`overdue_triage`, `split_complex_task`).
+- **Telemetry (`AgentTelemetryExporter` + `JsonlTelemetrySink`)**:
+  - Subscribes to `AgentTelemetry.ActivitySource` and `AgentTelemetry.Meter` using lock-free `Channel` enqueueing on the hot path.
+  - Background worker flushes UTC date-rolled `logs/telemetry-YYYYMMDD.jsonl` with 14-day retention cleanup.
+  - When `OTEL_EXPORTER_OTLP_ENDPOINT` is configured, uses the OpenTelemetry .NET SDK to export OTLP/HTTP Protobuf traces (`/v1/traces`) and metrics (`/v1/metrics`, including explicit histogram buckets for `todoagent.agent.run.duration`) with `gen_ai.*` semantic attributes.
+- **MCP Stdio Server (`McpStdioServer` + `McpCapabilities`)**:
+  - Bounded concurrent JSON-RPC 2.0 dispatch with serialized stdout writes, `initialize` handshake enforcement (`-32002`), per-request cancellation via `notifications/cancelled`, and `tools/*`, `resources/*`, and `prompts/*` endpoints.
 
 ---
 
 ## 7. Failure Modes & Operations Runbook
 
-| Failure Scenario | System Behavior & Automatic Degradation | Operator Diagnosis / Recovery |
+| Failure Scenario | System Behavior & Degradation | Operator Action |
 | :--- | :--- | :--- |
-| **LLM HTTP 429 / 5xx / single-attempt timeout** | Jittered exponential backoff retry (up to `MaxTransientRetries`); SSE timeout retries only if 0 chunks emitted | Inspect `logs/telemetry-YYYYMMDD.jsonl` (`todoagent.llm.retries`) and `logs/todoagent-*.log` |
-| **Gateway rejects `json_schema` or `stream_options` (HTTP 400)** | Automatically cascades `json_schema → json_object → plain text` and drops `stream_options` | Transparent; no user action needed |
-| **Remote `/v1/embeddings` outage or 401/403** | 400/401/403 fail immediately without retry; `SqliteHybridSearchService` degrades gracefully to SQLite FTS5 BM25 | Verify `TODOAGENT_EMBEDDING_API_KEY` / `TODOAGENT_EMBEDDING_MODEL` or unset to use offline fallback |
-| **Corrupted `settings.json`** | Quarantined to `settings.json.corrupt.<timestamp>.bak`; automatically restored from rolling `settings.json.bak` | Inspect quarantined file; re-enter secrets if DPAPI/key changed |
-| **LAN Sync HTTP 409 Conflict / `UNDO_CONFLICT`** | Server rejects stale write with `serverUpdatedAt`; Undo refuses to overwrite newer synced task | Pull latest snapshot (`SyncNow`) before re-applying changes |
-| **Host TLS certificate compromised or expired** | Auto-renews within 7 days of expiry | Delete `lan-sync-cert.pfx`, restart host, and re-verify new SHA-256 fingerprint on clients |
-| **Undo background SQLite persistence error** | Emits `UndoService.PersistenceFailed` instead of silent swallow | Check disk space / DB file permissions in `LocalApplicationData/TodoAgent/` |
+| **LLM HTTP 429 / 5xx / timeout** | Jittered exponential backoff up to `MaxTransientRetries`; SSE retries only before first emitted chunk | Check `logs/telemetry-YYYYMMDD.jsonl` and `logs/todoagent-*.log` |
+| **Gateway rejects `json_schema` or `stream_options` (HTTP 400)** | Automatically falls back `json_schema → json_object → plain text` and omits `stream_options` | None required |
+| **Remote `/v1/embeddings` outage or 401/403** | 4xx fails immediately without retry; hybrid search degrades to SQLite FTS5 BM25 | Verify `TODOAGENT_EMBEDDING_API_KEY` / `TODOAGENT_EMBEDDING_MODEL` or unset for offline fallback |
+| **Corrupted `settings.json`** | Quarantined to `settings.json.corrupt.<timestamp>.bak`; restored from rolling `settings.json.bak` | Inspect quarantined file; re-enter API keys if host key changed |
+| **LAN Sync HTTP 409 Conflict / `UNDO_CONFLICT`** | Rejects stale write with `serverUpdatedAt`; Undo refuses to clobber newer synced state | Pull latest snapshot before retrying edits |
+| **Host TLS certificate rotated or compromised** | Auto-renews within 7 days of expiry | Delete `lan-sync-cert.pfx`, restart host, re-verify SHA-256 fingerprint on clients |
+| **Undo background persistence error** | Emits `UndoService.PersistenceFailed` and logs warning | Verify disk space and file permissions in `LocalApplicationData/TodoAgent/` |

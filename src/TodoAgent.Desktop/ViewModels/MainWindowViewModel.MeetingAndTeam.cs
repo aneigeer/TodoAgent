@@ -116,52 +116,18 @@ public sealed partial class MainWindowViewModel
             return;
         }
 
-        var token = Assistant.BeginNewRunToken();
-        Assistant.IsAgentRunning = true;
-        Assistant.ClearPendingProposal();
-        StatusMessage = "正在从会议记录提取可执行待办…";
-
-        try
-        {
-            var agent = _agentRunnerFactory.Create(_currentSettings);
-            var delegatingLeader = Team.IsEnterpriseLeader ? Team.ActiveTeamMember : null;
-            var result = await agent
-                .PlanMeetingTranscriptAsync(Meeting.MeetingTranscript, token, delegatingLeader: delegatingLeader)
-                .ConfigureAwait(true);
-
-            if (Assistant.IsCurrentRunCancelled)
+        await GenerateProposalAsync(
+            (agent, token) => agent.PlanMeetingTranscriptAsync(Meeting.MeetingTranscript, token,
+                delegatingLeader: Team.IsEnterpriseLeader ? Team.ActiveTeamMember : null),
+            (plan, _) =>
             {
-                StatusMessage = "已取消生成";
-                return;
-            }
-
-            Assistant.PopulateTrace(result.Trace);
-
-            if (!result.Succeeded || result.Plan is null)
-            {
-                Assistant.AgentErrorMessage = result.ErrorMessage ?? "未能从会议记录提取有效待办。";
-                StatusMessage = "本次未修改任何任务";
-                return;
-            }
-
-            var assignees = Team.IsEnterpriseLeader ? Team.AssigneePickerOptions.ToList() : null;
-            Assistant.SetPendingPlan(result.Plan, isChecklistPlan: false, assigneeOptions: assignees);
-            StatusMessage = $"已从会议记录提取 {result.Plan.Actions.Count} 条待办，请勾选确认后入库";
-        }
-        catch (OperationCanceledException)
-        {
-            StatusMessage = "已取消生成";
-        }
-        catch (Exception ex)
-        {
-            _logger?.Error(ex, "Unexpected error while extracting meeting todos");
-            Assistant.AgentErrorMessage = $"会议待办提取异常：{ex.Message}";
-            StatusMessage = "会议待办提取失败";
-        }
-        finally
-        {
-            Assistant.IsAgentRunning = false;
-        }
+                var assignees = Team.IsEnterpriseLeader ? Team.AssigneePickerOptions.ToList() : null;
+                Assistant.SetPendingPlan(plan, isChecklistPlan: false, assigneeOptions: assignees);
+                StatusMessage = $"已从会议记录提取 {plan.Actions.Count} 条待办，请勾选确认后入库";
+                return Task.CompletedTask;
+            },
+            progress: "正在从会议记录提取可执行待办…", failure: "未能从会议记录提取有效待办。",
+            errorPrefix: "会议待办提取异常", errorStatus: "会议待办提取失败").ConfigureAwait(true);
     }
 
     [RelayCommand]
@@ -254,53 +220,17 @@ public sealed partial class MainWindowViewModel
             return;
         }
 
-        var token = Assistant.BeginNewRunToken();
-        Assistant.IsAgentRunning = true;
-        Assistant.ClearPendingProposal();
-        StatusMessage = "AI 正在读取全员技能与当前任务负载，生成拆分与派发提案…";
-
-        try
-        {
-            var agent = _agentRunnerFactory.Create(_currentSettings);
-            var result = await agent
-                .PlanTeamDelegationAsync(Team.DelegationGoalPrompt, Team.ActiveTeamMember, token)
-                .ConfigureAwait(true);
-
-            if (Assistant.IsCurrentRunCancelled)
+        var leader = Team.ActiveTeamMember;
+        await GenerateProposalAsync(
+            (agent, token) => agent.PlanTeamDelegationAsync(Team.DelegationGoalPrompt, leader, token),
+            (plan, _) =>
             {
-                StatusMessage = "已取消生成";
-                return;
-            }
-
-            Assistant.PopulateTrace(result.Trace);
-
-            if (!result.Succeeded || result.Plan is null)
-            {
-                Assistant.AgentErrorMessage = result.ErrorMessage ?? "团队任务拆分失败。";
-                StatusMessage = "本次未下发任何任务";
-                return;
-            }
-
-            Assistant.SetPendingPlan(
-                result.Plan,
-                isChecklistPlan: false,
-                assigneeOptions: Team.AssigneePickerOptions.ToList());
-            StatusMessage = $"已生成 {result.Plan.Actions.Count} 条待下发任务，可在卡片内微调指派人后确认下发";
-        }
-        catch (OperationCanceledException)
-        {
-            StatusMessage = "已取消生成";
-        }
-        catch (Exception ex)
-        {
-            _logger?.Error(ex, "Unexpected error during team delegation");
-            Assistant.AgentErrorMessage = $"团队拆分异常：{ex.Message}";
-            StatusMessage = "团队拆分执行出错";
-        }
-        finally
-        {
-            Assistant.IsAgentRunning = false;
-        }
+                Assistant.SetPendingPlan(plan, isChecklistPlan: false, assigneeOptions: Team.AssigneePickerOptions.ToList());
+                StatusMessage = $"已生成 {plan.Actions.Count} 条待下发任务，可在卡片内微调指派人后确认下发";
+                return Task.CompletedTask;
+            },
+            progress: "AI 正在读取全员技能与当前任务负载，生成拆分与派发提案…", failure: "团队任务拆分失败。",
+            errorPrefix: "团队拆分异常", errorStatus: "团队拆分执行出错", unchanged: "本次未下发任何任务").ConfigureAwait(true);
     }
 
     private async Task<bool> TranscribeAndPlanAudioAsync(string wavFilePath)

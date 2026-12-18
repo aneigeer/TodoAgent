@@ -135,9 +135,9 @@ public sealed partial class MainWindow : Window
                                 || e.KeyModifiers.HasFlag(KeyModifiers.Meta);
         if (e.Key == Key.Escape && !isPrimaryModifier)
         {
-            if (_viewModel.IsWritingNote)
+            if (_viewModel.TaskWorkspace.IsWritingNote)
             {
-                _viewModel.IsWritingNote = false;
+                _viewModel.TaskWorkspace.IsWritingNote = false;
             }
             else if (_viewModel.IsAgentSelected)
             {
@@ -157,7 +157,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (_viewModel.IsWritingNote)
+        if (_viewModel.TaskWorkspace.IsWritingNote)
         {
             if (e.Key == Key.S && _viewModel.SaveNewNoteCommand.CanExecute(null))
             {
@@ -179,7 +179,7 @@ public sealed partial class MainWindow : Window
                 e.Handled = true;
                 break;
 
-            case Key.S when _viewModel.HasSelectedTask:
+            case Key.S when _viewModel.TaskWorkspace.HasSelectedTask:
                 if (_viewModel.SaveSelectedTaskCommand.CanExecute(null))
                 {
                     _viewModel.SaveSelectedTaskCommand.Execute(null);
@@ -194,15 +194,13 @@ public sealed partial class MainWindow : Window
 
             case Key.N:
                 _viewModel.ShowLibrary();
-                QuickAddTextBox.Focus();
-                QuickAddTextBox.SelectAll();
+                Library.FocusQuickAdd();
                 e.Handled = true;
                 break;
 
             case Key.F:
                 _viewModel.ShowLibrary();
-                SearchTextBox.Focus();
-                SearchTextBox.SelectAll();
+                Library.FocusSearch();
                 e.Handled = true;
                 break;
 
@@ -235,14 +233,6 @@ public sealed partial class MainWindow : Window
         ComposeNote();
     }
 
-    private void OnAssistantKeyDown(object? sender, KeyEventArgs e)
-    {
-        if (e.Key != Key.Enter || !e.KeyModifiers.HasFlag(KeyModifiers.Control)) return;
-        var command = _viewModel.IsTeamSection ? _viewModel.RunTeamDelegationCommand : _viewModel.RunAgentPlanCommand;
-        if (command.CanExecute(null)) command.Execute(null);
-        e.Handled = true;
-    }
-
     private void OnNoteKeyDown(object? sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter && e.KeyModifiers.HasFlag(KeyModifiers.Shift)
@@ -255,12 +245,12 @@ public sealed partial class MainWindow : Window
 
     private void ComposeNote()
     {
-        _viewModel.IsWritingNote = true;
+        _viewModel.TaskWorkspace.IsWritingNote = true;
         NewNoteEditor.Focus();
     }
 
     private void OnReturnClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
-        => _viewModel.IsWritingNote = false;
+        => _viewModel.TaskWorkspace.IsWritingNote = false;
 
     private void OnExtractClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
         => ExtractChecklist();
@@ -270,26 +260,8 @@ public sealed partial class MainWindow : Window
         var selected = NoteBody.SelectedText;
         if (_viewModel.ExtractChecklistCommand.CanExecute(selected))
         {
-            AgentScroll.ScrollToHome();
+            AssistantPane.ScrollToHome();
             _viewModel.ExtractChecklistCommand.Execute(selected);
-        }
-    }
-
-    private void OnAddClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
-    {
-        QuickAddTextBox.Focus();
-        if (_viewModel.QuickAddTaskCommand.CanExecute(null))
-        {
-            _viewModel.QuickAddTaskCommand.Execute(null);
-        }
-    }
-
-    private void OnQuickAddKeyDown(object? sender, KeyEventArgs e)
-    {
-        if (e.Key == Key.Enter && _viewModel?.QuickAddTaskCommand.CanExecute(null) == true)
-        {
-            _viewModel.QuickAddTaskCommand.Execute(null);
-            e.Handled = true;
         }
     }
 

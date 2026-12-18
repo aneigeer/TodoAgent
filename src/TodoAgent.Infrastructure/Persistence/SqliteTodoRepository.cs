@@ -9,24 +9,25 @@ using TodoAgent.Infrastructure.Sync;
 
 namespace TodoAgent.Infrastructure.Persistence;
 
-/// <summary>
-/// SQLite + FTS5 (trigram) facade implementing <see cref="ITodoRepository"/> and <see cref="ITeamSyncSessionStore"/>,
-/// delegating to focused domain stores (<see cref="SqliteTodoTaskStore"/>, <see cref="SqliteTeamMemberStore"/>,
-/// and <see cref="SqlitePlanTransactionStore"/>).
-/// </summary>
 public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStore, IUndoHistoryStore, IAgentRunStore, IDisposable
 {
     private readonly SqliteConnectionContext _context;
     private readonly SqliteTodoTaskStore _tasks;
+    private readonly SqliteTaskQueries _queries;
+    private readonly SqliteTaskIndex _index;
     private readonly SqliteTeamMemberStore _team;
     private readonly SqlitePlanTransactionStore _transactions;
+    private readonly SqliteAuditAndUndoStore _auditAndUndo;
 
     public SqliteTodoRepository(string connectionString, ILogger? logger = null)
     {
         _context = new SqliteConnectionContext(connectionString, logger);
-        _tasks = new SqliteTodoTaskStore(_context, logger);
+        _tasks = new SqliteTodoTaskStore(_context);
+        _queries = new SqliteTaskQueries(_context, logger);
+        _index = new SqliteTaskIndex(_context);
         _team = new SqliteTeamMemberStore(_context);
         _transactions = new SqlitePlanTransactionStore(_context, logger);
+        _auditAndUndo = new SqliteAuditAndUndoStore(_context);
     }
 
     public static SqliteTodoRepository FromDatabasePath(string databasePath, ILogger? logger = null)
@@ -56,59 +57,53 @@ public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStor
         _context.InitializeSchemaAsync(cancellationToken);
 
     public Task<TodoItem?> GetByIdAsync(Guid id, CancellationToken cancellationToken = default) =>
-        _tasks.GetByIdAsync(id, cancellationToken);
+        _queries.GetByIdAsync(id, cancellationToken);
 
     public Task<IReadOnlyList<TodoItem>> GetByIdsAsync(
         IEnumerable<Guid> ids,
         CancellationToken cancellationToken = default) =>
-        _tasks.GetByIdsAsync(ids, cancellationToken);
+        _queries.GetByIdsAsync(ids, cancellationToken);
 
     public Task<IReadOnlyList<TodoItem>> ListAllTasksAsync(CancellationToken cancellationToken = default) =>
-        _tasks.ListAllTasksAsync(cancellationToken);
+        _queries.ListAllTasksAsync(cancellationToken);
 
     public Task<IReadOnlyList<TodoItem>> QueryAsync(
         TodoQuery query,
         DateOnly today,
         CancellationToken cancellationToken = default) =>
-        _tasks.QueryAsync(query, today, cancellationToken);
+        _queries.QueryAsync(query, today, cancellationToken);
 
     public Task<bool> HasActiveTitleAsync(string title, CancellationToken cancellationToken = default) =>
-        _tasks.HasActiveTitleAsync(title, cancellationToken);
+        _queries.HasActiveTitleAsync(title, cancellationToken);
 
     public Task<IReadOnlyList<TodoItem>> SearchAsync(
         string searchText,
         int limit = 50,
         bool includeArchived = false,
         CancellationToken cancellationToken = default) =>
-        _tasks.SearchAsync(searchText, limit, includeArchived, cancellationToken);
+        _queries.SearchAsync(searchText, limit, includeArchived, cancellationToken);
 
     public Task<IReadOnlyList<TodoItem>> ListOverdueAsync(
         DateOnly today,
         int limit = 50,
         CancellationToken cancellationToken = default) =>
-        _tasks.ListOverdueAsync(today, limit, cancellationToken);
+        _queries.ListOverdueAsync(today, limit, cancellationToken);
 
     public Task<IReadOnlyList<TodoItem>> ListTasksByAssigneeAsync(
         Guid assigneeId,
         CancellationToken cancellationToken = default) =>
-        _tasks.ListTasksByAssigneeAsync(assigneeId, cancellationToken);
+        _queries.ListTasksByAssigneeAsync(assigneeId, cancellationToken);
 
-    internal Task<SqliteTodoTaskStore.TaskSearchIndexDelta> ReadSearchIndexDeltaAsync(
+    internal Task<SqliteTaskIndex.TaskSearchIndexDelta> ReadSearchIndexDeltaAsync(
         long? previousRevision, CancellationToken cancellationToken) =>
-        _tasks.ReadSearchIndexDeltaAsync(previousRevision, cancellationToken);
-
-    internal Task<IReadOnlyList<TodoItem>> ListSearchCandidatesAsync(
-        bool includeArchived,
-        int maxCount = 500,
-        CancellationToken cancellationToken = default) =>
-        _tasks.ListSearchCandidatesAsync(includeArchived, maxCount, cancellationToken);
+        _index.ReadSearchIndexDeltaAsync(previousRevision, cancellationToken);
 
     public Task<WorkloadSummary> GetWorkloadSummaryAsync(
         DateOnly today,
         Guid? assigneeId = null,
         CancellationToken cancellationToken = default,
         bool includeUnassigned = false) =>
-        _tasks.GetWorkloadSummaryAsync(today, assigneeId, cancellationToken, includeUnassigned);
+        _queries.GetWorkloadSummaryAsync(today, assigneeId, cancellationToken, includeUnassigned);
 
     public Task<IReadOnlyList<TeamMember>> ListTeamMembersAsync(
         bool activeOnly = true,
@@ -212,25 +207,25 @@ public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStor
 
     public Task<(IReadOnlyList<UndoBatch> UndoStack, IReadOnlyList<UndoBatch> RedoStack)> LoadUndoHistoryAsync(
         CancellationToken cancellationToken = default) =>
-        _transactions.LoadUndoHistoryAsync(cancellationToken);
+        _auditAndUndo.LoadUndoHistoryAsync(cancellationToken);
 
     public Task SaveUndoHistoryAsync(
         IReadOnlyList<UndoBatch> undoStack,
         IReadOnlyList<UndoBatch> redoStack,
         CancellationToken cancellationToken = default) =>
-        _transactions.SaveUndoHistoryAsync(undoStack, redoStack, cancellationToken);
+        _auditAndUndo.SaveUndoHistoryAsync(undoStack, redoStack, cancellationToken);
 
     internal Task<Dictionary<Guid, (string ContentHash, float[] Vector)>> LoadTaskEmbeddingsAsync(
         string modelName,
         CancellationToken cancellationToken = default) =>
-        _tasks.LoadTaskEmbeddingsAsync(modelName, cancellationToken);
+        _index.LoadTaskEmbeddingsAsync(modelName, cancellationToken);
 
     internal Task UpsertTaskEmbeddingsAsync(
         string modelName,
         IReadOnlyList<(Guid TaskId, string ContentHash, float[] Vector)> entries,
         DateTimeOffset now,
         CancellationToken cancellationToken = default) =>
-        _tasks.UpsertTaskEmbeddingsAsync(modelName, entries, now, cancellationToken);
+        _index.UpsertTaskEmbeddingsAsync(modelName, entries, now, cancellationToken);
 
     public Task SavePendingAgentRunAsync(
         Guid runId,
@@ -238,25 +233,25 @@ public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStor
         string traceJson,
         DateTimeOffset now,
         CancellationToken cancellationToken = default) =>
-        _transactions.SavePendingAgentRunAsync(runId, planJson, traceJson, now, cancellationToken);
+        _auditAndUndo.SavePendingAgentRunAsync(runId, planJson, traceJson, now, cancellationToken);
 
     public Task<(Guid RunId, string PlanJson, string TraceJson)?> LoadLatestPendingAgentRunAsync(
         CancellationToken cancellationToken = default) =>
-        _transactions.LoadLatestPendingAgentRunAsync(cancellationToken);
+        _auditAndUndo.LoadLatestPendingAgentRunAsync(cancellationToken);
 
     public Task ClearPendingAgentRunsAsync(CancellationToken cancellationToken = default) =>
-        _transactions.ClearPendingAgentRunsAsync(cancellationToken);
+        _auditAndUndo.ClearPendingAgentRunsAsync(cancellationToken);
 
     public Task MarkPendingAgentRunsAsync(
         string finalStatus,
         DateTimeOffset now,
         CancellationToken cancellationToken = default) =>
-        _transactions.MarkPendingAgentRunsAsync(finalStatus, now, cancellationToken);
+        _auditAndUndo.MarkPendingAgentRunsAsync(finalStatus, now, cancellationToken);
 
     public Task<IReadOnlyList<PersistedAgentRun>> ListRecentRunsAsync(
         int limit = 20,
         CancellationToken cancellationToken = default) =>
-        _transactions.ListRecentRunsAsync(limit, cancellationToken);
+        _auditAndUndo.ListRecentRunsAsync(limit, cancellationToken);
 
     public void Dispose() => _context.Dispose();
 }

@@ -46,6 +46,10 @@ logs/
 .env.*
 appsettings.Local.json
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
 # OS generated files
 .DS_Store
 Thumbs.db

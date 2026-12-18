@@ -38,31 +38,31 @@ public sealed class EnterpriseModeViewModelTests
                 Team = new TeamSettings { IsEnterpriseModeEnabled = true, ActiveMemberId = member.MemberId },
             });
             await vm.RefreshTeamRosterAsync(member.MemberId);
-            Assert.True(vm.IsEnterpriseSubordinate);
+            Assert.True(vm.Team.IsEnterpriseSubordinate);
 
-            vm.NewNoteBody = "个人记录";
+            vm.TaskWorkspace.NewNoteBody = "个人记录";
             await vm.SaveNewNoteCommand.ExecuteAsync(null);
-            Assert.Equal("个人记录", vm.SelectedTask?.Title);
-            vm.EditNotes = "更新的个人记录";
+            Assert.Equal("个人记录", vm.TaskWorkspace.SelectedTask?.Title);
+            vm.TaskWorkspace.EditNotes = "更新的个人记录";
             await vm.SaveSelectedTaskCommand.ExecuteAsync(null);
-            vm.MeetingTranscript = "私人纪要";
+            vm.Meeting.MeetingTranscript = "私人纪要";
             await vm.SaveMeetingTranscriptAsNoteCommand.ExecuteAsync(null);
-            Assert.Equal(2, vm.InboxCount);
-            Assert.Equal(2, vm.Tasks.Count);
-            Assert.Equal("私人纪要", vm.EditNotes);
+            Assert.Equal(2, vm.TaskWorkspace.InboxCount);
+            Assert.Equal(2, vm.TaskWorkspace.Tasks.Count);
+            Assert.Equal("私人纪要", vm.TaskWorkspace.EditNotes);
             Assert.Empty(await leader.ListAllTasksAsync());
 
             await host.StartAsync(0, "654321");
             await vm.ToggleEnterpriseModeCommand.ExecuteAsync(null);
             Assert.False(host.IsRunning);
             Assert.False(client.IsConnected);
-            Assert.False(vm.IsSyncActive);
-            vm.QuickAddTitle = "个人待办";
+            Assert.False(vm.Team.IsSyncActive);
+            vm.TaskWorkspace.QuickAddTitle = "个人待办";
             await vm.QuickAddTaskCommand.ExecuteAsync(null);
             Assert.Empty(await leader.ListAllTasksAsync());
             await vm.ToggleEnterpriseModeCommand.ExecuteAsync(null);
-            Assert.True(vm.IsEnterpriseSubordinate);
-            Assert.Equal(3, vm.InboxCount);
+            Assert.True(vm.Team.IsEnterpriseSubordinate);
+            Assert.Equal(3, vm.TaskWorkspace.InboxCount);
         }
         finally
         {
@@ -101,9 +101,9 @@ public sealed class EnterpriseModeViewModelTests
 
             // Enabling Enterprise Mode must NOT seed any fake preset team members.
             await vm.ToggleEnterpriseModeCommand.ExecuteAsync(null);
-            Assert.True(vm.IsEnterpriseModeEnabled);
-            Assert.Empty(vm.TeamMembers);
-            Assert.False(vm.IsEnterpriseLeader);
+            Assert.True(vm.Team.IsEnterpriseModeEnabled);
+            Assert.Empty(vm.Team.TeamMembers);
+            Assert.False(vm.Team.IsEnterpriseLeader);
 
             // User creates their own Leader identity with a passcode via TeamSyncDialogViewModel.
             var dialogVm = vm.CreateTeamSyncDialogViewModel();
@@ -116,13 +116,13 @@ public sealed class EnterpriseModeViewModelTests
             await dialogVm.CreateLeaderIdentityCommand.ExecuteAsync(null);
 
             Assert.True(dialogVm.CanManageTeam);
-            Assert.True(vm.IsEnterpriseLeader);
-            Assert.Equal("我自己", vm.ActiveTeamMember?.Name);
+            Assert.True(vm.Team.IsEnterpriseLeader);
+            Assert.Equal("我自己", vm.Team.ActiveTeamMember?.Name);
 
             // Lock Leader -> cannot manage team until correct passcode is entered.
             await dialogVm.LockLeaderCommand.ExecuteAsync(null);
             Assert.False(dialogVm.CanManageTeam);
-            Assert.False(vm.IsEnterpriseLeader);
+            Assert.False(vm.Team.IsEnterpriseLeader);
 
             dialogVm.UnlockPasscodeInput = "wrong-code";
             await dialogVm.UnlockLeaderCommand.ExecuteAsync(null);
@@ -132,7 +132,7 @@ public sealed class EnterpriseModeViewModelTests
             dialogVm.UnlockPasscodeInput = "secret888";
             await dialogVm.UnlockLeaderCommand.ExecuteAsync(null);
             Assert.True(dialogVm.CanManageTeam);
-            Assert.True(vm.IsEnterpriseLeader);
+            Assert.True(vm.Team.IsEnterpriseLeader);
 
             // Leader adds two real subordinates.
             dialogVm.NewMemberName = "小红";
@@ -143,21 +143,21 @@ public sealed class EnterpriseModeViewModelTests
             dialogVm.NewMemberSkills = "SQLite, 后端, AI";
             await dialogVm.AddSubordinateCommand.ExecuteAsync(null);
 
-            Assert.Equal(3, vm.TeamMembers.Count);
+            Assert.Equal(3, vm.Team.TeamMembers.Count);
 
             // Leader runs AI delegation, overrides 1 assignee inline, applies, and undoes batch.
             await vm.RunSampleTeamDelegationCommand.ExecuteAsync(null);
-            Assert.True(vm.HasPendingPlan);
-            Assert.Equal(3, vm.ProposedActions.Count);
+            Assert.True(vm.Assistant.HasPendingPlan);
+            Assert.Equal(3, vm.Assistant.ProposedActions.Count);
 
-            var xiaoHongOption = vm.AssigneePickerOptions.First(a => a.DisplayName == "小红");
-            vm.ProposedActions[0].SelectedAssignee = xiaoHongOption;
+            var xiaoHongOption = vm.Team.AssigneePickerOptions.First(a => a.DisplayName == "小红");
+            vm.Assistant.ProposedActions[0].SelectedAssignee = xiaoHongOption;
 
             await vm.ApplySelectedProposalsCommand.ExecuteAsync(null);
-            Assert.Equal(3, vm.InboxCount);
+            Assert.Equal(3, vm.TaskWorkspace.InboxCount);
 
             await vm.UndoLatestCommand.ExecuteAsync(null);
-            Assert.Equal(0, vm.InboxCount);
+            Assert.Equal(0, vm.TaskWorkspace.InboxCount);
         }
         finally
         {

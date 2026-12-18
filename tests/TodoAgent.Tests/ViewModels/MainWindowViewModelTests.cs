@@ -18,34 +18,34 @@ public sealed class MainWindowViewModelTests
         var vm = harness.ViewModel;
 
         // Seeded data has 5 active (1 today, 2 overdue) + 1 completed.
-        Assert.Equal(5, vm.InboxCount);
-        Assert.Equal(1, vm.TodayCount);
-        Assert.Equal(2, vm.OverdueCount);
-        Assert.Equal(1, vm.CompletedCount);
-        Assert.Equal(5, vm.Tasks.Count);
+        Assert.Equal(5, vm.TaskWorkspace.InboxCount);
+        Assert.Equal(1, vm.TaskWorkspace.TodayCount);
+        Assert.Equal(2, vm.TaskWorkspace.OverdueCount);
+        Assert.Equal(1, vm.TaskWorkspace.CompletedCount);
+        Assert.Equal(5, vm.TaskWorkspace.Tasks.Count);
 
         await vm.SelectViewCommand.ExecuteAsync(TodoViewFilter.Overdue);
-        Assert.Equal(2, vm.Tasks.Count);
-        Assert.True(vm.IsOverdueSelected);
+        Assert.Equal(2, vm.TaskWorkspace.Tasks.Count);
+        Assert.True(vm.TaskWorkspace.IsOverdueSelected);
 
         await vm.SelectViewCommand.ExecuteAsync(TodoViewFilter.Today);
-        Assert.Single(vm.Tasks);
+        Assert.Single(vm.TaskWorkspace.Tasks);
 
         // Quick-add inside Today view automatically defaults dueDate = today.
-        vm.QuickAddTitle = "验证 Avalonia 快捷键体验";
-        vm.QuickAddPriorityIndex = (int)TodoPriority.High;
+        vm.TaskWorkspace.QuickAddTitle = "验证 Avalonia 快捷键体验";
+        vm.TaskWorkspace.QuickAddPriorityIndex = (int)TodoPriority.High;
         await vm.QuickAddTaskCommand.ExecuteAsync(null);
 
-        Assert.Equal(string.Empty, vm.QuickAddTitle);
-        Assert.Equal(2, vm.TodayCount);
-        Assert.Equal(6, vm.InboxCount);
+        Assert.Equal(string.Empty, vm.TaskWorkspace.QuickAddTitle);
+        Assert.Equal(2, vm.TaskWorkspace.TodayCount);
+        Assert.Equal(6, vm.TaskWorkspace.InboxCount);
 
         // Search via FTS5 / short CJK fallback.
         await vm.SelectViewCommand.ExecuteAsync(TodoViewFilter.Inbox);
         vm.SetSearchTextWithoutAutoRefresh("周报");
         await vm.RefreshTasksAsync();
-        Assert.Single(vm.Tasks);
-        Assert.Contains("周报", vm.Tasks[0].Title, StringComparison.Ordinal);
+        Assert.Single(vm.TaskWorkspace.Tasks);
+        Assert.Contains("周报", vm.TaskWorkspace.Tasks[0].Title, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -53,20 +53,20 @@ public sealed class MainWindowViewModelTests
     {
         using var harness = await TestHarness.CreateAsync();
         var vm = harness.ViewModel;
-        Assert.Contains("work", vm.VisibleTags);
+        Assert.Contains("work", vm.TaskWorkspace.VisibleTags);
 
         await vm.FilterByTagCommand.ExecuteAsync("work");
-        Assert.Equal("#work", vm.SearchText);
-        Assert.Contains("work", Assert.Single(vm.Tasks).Tags);
-        Assert.DoesNotContain("release", vm.VisibleTags);
+        Assert.Equal("#work", vm.TaskWorkspace.SearchText);
+        Assert.Contains("work", Assert.Single(vm.TaskWorkspace.Tasks).Tags);
+        Assert.DoesNotContain("release", vm.TaskWorkspace.VisibleTags);
 
         await vm.FilterByTagCommand.ExecuteAsync("work");
-        Assert.Empty(vm.SearchText);
-        Assert.Equal(vm.InboxCount, vm.Tasks.Count);
+        Assert.Empty(vm.TaskWorkspace.SearchText);
+        Assert.Equal(vm.TaskWorkspace.InboxCount, vm.TaskWorkspace.Tasks.Count);
 
         await vm.FilterByTagCommand.ExecuteAsync("wor");
-        Assert.Empty(vm.Tasks);
-        Assert.False(vm.HasVisibleTags);
+        Assert.Empty(vm.TaskWorkspace.Tasks);
+        Assert.False(vm.TaskWorkspace.HasVisibleTags);
     }
 
     [Fact]
@@ -76,12 +76,12 @@ public sealed class MainWindowViewModelTests
         var vm = harness.ViewModel;
         await vm.FilterByTagCommand.ExecuteAsync("release");
         vm.IsAgentSelected = true;
-        vm.QuickAddTitle = "新的记录";
+        vm.TaskWorkspace.QuickAddTitle = "新的记录";
         await vm.QuickAddTaskCommand.ExecuteAsync(null);
 
-        Assert.Empty(vm.SearchText);
+        Assert.Empty(vm.TaskWorkspace.SearchText);
         Assert.False(vm.IsAgentSelected);
-        Assert.Equal("新的记录", vm.SelectedTask?.Title);
+        Assert.Equal("新的记录", vm.TaskWorkspace.SelectedTask?.Title);
     }
 
     [Fact]
@@ -90,30 +90,30 @@ public sealed class MainWindowViewModelTests
         using var harness = await TestHarness.CreateAsync();
         var vm = harness.ViewModel;
         await vm.SelectViewCommand.ExecuteAsync(TodoViewFilter.Today);
-        var original = Assert.Single(vm.Tasks);
-        vm.EditTitle = "待保存的标题";
-        vm.EditNotes = "第一段\n第二段";
-        vm.EditTagsText = "draft, test";
-        vm.EditDueDateText = "2026-12-18";
-        vm.EditPriorityIndex = (int)TodoPriority.Low;
-        vm.EditStatusIndex = (int)TodoStatus.InProgress;
+        var original = Assert.Single(vm.TaskWorkspace.Tasks);
+        vm.TaskWorkspace.EditTitle = "待保存的标题";
+        vm.TaskWorkspace.EditNotes = "第一段\n第二段";
+        vm.TaskWorkspace.EditTagsText = "draft, test";
+        vm.TaskWorkspace.EditDueDateText = "2026-12-18";
+        vm.TaskWorkspace.EditPriorityIndex = (int)TodoPriority.Low;
+        vm.TaskWorkspace.EditStatusIndex = (int)TodoStatus.InProgress;
 
-        vm.NewSubTaskTitle = "新增步骤";
+        vm.TaskWorkspace.NewSubTaskTitle = "新增步骤";
         await vm.AddSubTaskCommand.ExecuteAsync(null);
-        Assert.Empty(vm.NewSubTaskTitle);
-        vm.NewSubTaskTitle = "尚未添加";
-        await vm.ToggleSubTaskCommand.ExecuteAsync(vm.EditSubTasks.Last());
-        Assert.True(vm.EditSubTasks.Last().IsCompleted);
-        await vm.RemoveSubTaskCommand.ExecuteAsync(vm.EditSubTasks.Last());
+        Assert.Empty(vm.TaskWorkspace.NewSubTaskTitle);
+        vm.TaskWorkspace.NewSubTaskTitle = "尚未添加";
+        await vm.ToggleSubTaskCommand.ExecuteAsync(vm.TaskWorkspace.EditSubTasks.Last());
+        Assert.True(vm.TaskWorkspace.EditSubTasks.Last().IsCompleted);
+        await vm.RemoveSubTaskCommand.ExecuteAsync(vm.TaskWorkspace.EditSubTasks.Last());
 
-        Assert.Equal(original.SubTaskTotal, vm.EditSubTasks.Count);
-        Assert.Equal("尚未添加", vm.NewSubTaskTitle);
-        Assert.Equal("待保存的标题", vm.EditTitle);
-        Assert.Equal("第一段\n第二段", vm.EditNotes);
-        Assert.Equal("draft, test", vm.EditTagsText);
-        Assert.Equal("2026-12-18", vm.EditDueDateText);
-        Assert.Equal((int)TodoPriority.Low, vm.EditPriorityIndex);
-        Assert.Equal((int)TodoStatus.InProgress, vm.EditStatusIndex);
+        Assert.Equal(original.SubTaskTotal, vm.TaskWorkspace.EditSubTasks.Count);
+        Assert.Equal("尚未添加", vm.TaskWorkspace.NewSubTaskTitle);
+        Assert.Equal("待保存的标题", vm.TaskWorkspace.EditTitle);
+        Assert.Equal("第一段\n第二段", vm.TaskWorkspace.EditNotes);
+        Assert.Equal("draft, test", vm.TaskWorkspace.EditTagsText);
+        Assert.Equal("2026-12-18", vm.TaskWorkspace.EditDueDateText);
+        Assert.Equal((int)TodoPriority.Low, vm.TaskWorkspace.EditPriorityIndex);
+        Assert.Equal((int)TodoStatus.InProgress, vm.TaskWorkspace.EditStatusIndex);
         var persisted = await harness.Repository.GetByIdAsync(original.Id);
         Assert.Equal(original.Notes, persisted?.Notes);
         Assert.Equal(original.Title, persisted?.Title);
@@ -124,17 +124,17 @@ public sealed class MainWindowViewModelTests
     {
         using var harness = await TestHarness.CreateAsync();
         var vm = harness.ViewModel;
-        var original = vm.Tasks[0];
-        vm.EditNotes = "未保存的正文";
-        vm.EditTitle = "草稿标题";
-        vm.SelectedTask = vm.Tasks[1];
-        Assert.False(vm.HasUnsavedText);
-        vm.SelectedTask = original;
-        Assert.True(vm.HasUnsavedText);
-        Assert.Equal("未保存的正文", vm.EditNotes);
+        var original = vm.TaskWorkspace.Tasks[0];
+        vm.TaskWorkspace.EditNotes = "未保存的正文";
+        vm.TaskWorkspace.EditTitle = "草稿标题";
+        vm.TaskWorkspace.SelectedTask = vm.TaskWorkspace.Tasks[1];
+        Assert.False(vm.TaskWorkspace.HasUnsavedText);
+        vm.TaskWorkspace.SelectedTask = original;
+        Assert.True(vm.TaskWorkspace.HasUnsavedText);
+        Assert.Equal("未保存的正文", vm.TaskWorkspace.EditNotes);
         Assert.Equal(original.Notes, (await harness.Repository.GetByIdAsync(original.Id))!.Notes);
         await vm.SaveSelectedTaskCommand.ExecuteAsync(null);
-        Assert.False(vm.HasUnsavedText);
+        Assert.False(vm.TaskWorkspace.HasUnsavedText);
         Assert.Equal("未保存的正文", (await harness.Repository.GetByIdAsync(original.Id))!.Notes);
     }
 
@@ -143,21 +143,21 @@ public sealed class MainWindowViewModelTests
     {
         using var harness = await TestHarness.CreateAsync();
         var vm = harness.ViewModel;
-        var before = vm.InboxCount;
-        vm.IsWritingNote = true;
+        var before = vm.TaskWorkspace.InboxCount;
+        vm.TaskWorkspace.IsWritingNote = true;
         await vm.SaveNewNoteCommand.ExecuteAsync(null);
-        Assert.NotNull(vm.NewNoteError);
-        Assert.Equal(before, vm.InboxCount);
+        Assert.NotNull(vm.TaskWorkspace.NewNoteError);
+        Assert.Equal(before, vm.TaskWorkspace.InboxCount);
 
         await vm.SelectViewCommand.ExecuteAsync(TodoViewFilter.Today);
-        vm.NewNoteBody = "  会议纪要\n\n核对排期\n通知同事";
+        vm.TaskWorkspace.NewNoteBody = "  会议纪要\n\n核对排期\n通知同事";
         await vm.SaveNewNoteCommand.ExecuteAsync(null);
-        Assert.False(vm.IsWritingNote);
-        Assert.Equal("会议纪要", vm.EditTitle);
-        Assert.Contains("通知同事", vm.EditNotes, StringComparison.Ordinal);
-        Assert.True(vm.SelectedTask?.IsDueToday);
-        Assert.Equal(before + 1, vm.InboxCount);
-        Assert.Empty(vm.NewNoteBody);
+        Assert.False(vm.TaskWorkspace.IsWritingNote);
+        Assert.Equal("会议纪要", vm.TaskWorkspace.EditTitle);
+        Assert.Contains("通知同事", vm.TaskWorkspace.EditNotes, StringComparison.Ordinal);
+        Assert.True(vm.TaskWorkspace.SelectedTask?.IsDueToday);
+        Assert.Equal(before + 1, vm.TaskWorkspace.InboxCount);
+        Assert.Empty(vm.TaskWorkspace.NewNoteBody);
     }
 
     [Fact]
@@ -165,28 +165,28 @@ public sealed class MainWindowViewModelTests
     {
         using var harness = await TestHarness.CreateAsync();
         var vm = harness.ViewModel;
-        vm.NewNoteTitle = "周会";
-        vm.NewNoteBody = "本周安排：\n- [x] 预订会议室\n- [ ] 确认时间\n1. 准备材料\n确认时间\n✓ 记录结论";
+        vm.TaskWorkspace.NewNoteTitle = "周会";
+        vm.TaskWorkspace.NewNoteBody = "本周安排：\n- [x] 预订会议室\n- [ ] 确认时间\n1. 准备材料\n确认时间\n✓ 记录结论";
         await vm.SaveNewNoteCommand.ExecuteAsync(null);
-        var note = Assert.Single(vm.Tasks, task => task.Title == "周会");
+        var note = Assert.Single(vm.TaskWorkspace.Tasks, task => task.Title == "周会");
         await vm.ExtractChecklistCommand.ExecuteAsync(null);
         Assert.True(vm.IsAgentSelected);
-        Assert.True(vm.HasPendingPlan);
-        Assert.Equal(new[] { "确认时间", "准备材料" }, vm.ProposedActions.Select(a => a.HeaderTitle));
+        Assert.True(vm.Assistant.HasPendingPlan);
+        Assert.Equal(new[] { "确认时间", "准备材料" }, vm.Assistant.ProposedActions.Select(a => a.HeaderTitle));
         Assert.Empty((await harness.Repository.GetByIdAsync(note.Id))!.SubTasks);
 
-        vm.ProposedActions[1].IsSelected = false;
+        vm.Assistant.ProposedActions[1].IsSelected = false;
         await vm.ApplySelectedProposalsCommand.ExecuteAsync(null);
         var saved = await harness.Repository.GetByIdAsync(note.Id);
         Assert.Equal(note.Notes, saved!.Notes);
         Assert.Equal("确认时间", Assert.Single(saved.SubTasks).Title);
         await vm.ExtractChecklistCommand.ExecuteAsync(null);
-        Assert.Equal("准备材料", Assert.Single(vm.ProposedActions).HeaderTitle);
+        Assert.Equal("准备材料", Assert.Single(vm.Assistant.ProposedActions).HeaderTitle);
         vm.DismissProposalCommand.Execute(null);
-        vm.EditNotes += "\n未保存的补充";
+        vm.TaskWorkspace.EditNotes += "\n未保存的补充";
         await vm.UndoLatestCommand.ExecuteAsync(null);
-        Assert.Empty(vm.EditSubTasks);
-        Assert.EndsWith("未保存的补充", vm.EditNotes, StringComparison.Ordinal);
+        Assert.Empty(vm.TaskWorkspace.EditSubTasks);
+        Assert.EndsWith("未保存的补充", vm.TaskWorkspace.EditNotes, StringComparison.Ordinal);
         Assert.Equal(note.Notes, (await harness.Repository.GetByIdAsync(note.Id))!.Notes);
     }
 
@@ -195,17 +195,17 @@ public sealed class MainWindowViewModelTests
     {
         using var harness = await TestHarness.CreateAsync();
         var vm = harness.ViewModel;
-        var original = vm.Tasks[0];
-        vm.EditNotes = "原文\n只提取这一行";
+        var original = vm.TaskWorkspace.Tasks[0];
+        vm.TaskWorkspace.EditNotes = "原文\n只提取这一行";
         await vm.ExtractChecklistCommand.ExecuteAsync("只提取这一行");
-        Assert.Equal("只提取这一行", Assert.Single(vm.ProposedActions).HeaderTitle);
-        vm.EditNotes = "修改后的便签";
+        Assert.Equal("只提取这一行", Assert.Single(vm.Assistant.ProposedActions).HeaderTitle);
+        vm.TaskWorkspace.EditNotes = "修改后的便签";
         await vm.ApplySelectedProposalsCommand.ExecuteAsync(null);
-        Assert.NotNull(vm.AgentErrorMessage);
-        Assert.True(vm.HasPendingPlan);
-        vm.SelectedTask = vm.Tasks[1];
+        Assert.NotNull(vm.Assistant.AgentErrorMessage);
+        Assert.True(vm.Assistant.HasPendingPlan);
+        vm.TaskWorkspace.SelectedTask = vm.TaskWorkspace.Tasks[1];
         await vm.ApplySelectedProposalsCommand.ExecuteAsync(null);
-        Assert.True(vm.HasPendingPlan);
+        Assert.True(vm.Assistant.HasPendingPlan);
         Assert.Equal(original.SubTaskTotal, (await harness.Repository.GetByIdAsync(original.Id))!.SubTasks.Count);
     }
 
@@ -234,21 +234,21 @@ public sealed class MainWindowViewModelTests
         using var harness = await TestHarness.CreateAsync();
         var vm = harness.ViewModel;
 
-        var target = vm.Tasks[0];
-        var initialCount = vm.InboxCount;
+        var target = vm.TaskWorkspace.Tasks[0];
+        var initialCount = vm.TaskWorkspace.InboxCount;
 
         await vm.DeleteTaskCommand.ExecuteAsync(target);
 
-        Assert.Equal(initialCount - 1, vm.InboxCount);
+        Assert.Equal(initialCount - 1, vm.TaskWorkspace.InboxCount);
         Assert.True(vm.IsUndoToastVisible);
         Assert.True(vm.CanUndo);
-        Assert.DoesNotContain(vm.Tasks, t => t.Id == target.Id);
+        Assert.DoesNotContain(vm.TaskWorkspace.Tasks, t => t.Id == target.Id);
 
         await vm.UndoLatestCommand.ExecuteAsync(null);
 
-        Assert.Equal(initialCount, vm.InboxCount);
+        Assert.Equal(initialCount, vm.TaskWorkspace.InboxCount);
         Assert.False(vm.IsUndoToastVisible);
-        Assert.Contains(vm.Tasks, t => t.Id == target.Id);
+        Assert.Contains(vm.TaskWorkspace.Tasks, t => t.Id == target.Id);
     }
 
     [Fact]
@@ -257,31 +257,31 @@ public sealed class MainWindowViewModelTests
         using var harness = await TestHarness.CreateAsync();
         var vm = harness.ViewModel;
 
-        Assert.Equal(2, vm.OverdueCount);
+        Assert.Equal(2, vm.TaskWorkspace.OverdueCount);
 
         // Run one-click Demo overdue triage sample.
         await vm.RunSampleOverdueTriageCommand.ExecuteAsync(null);
 
-        Assert.True(vm.HasPendingPlan);
-        Assert.True(vm.HasTrace);
-        Assert.NotEmpty(vm.TraceSteps);
-        Assert.True(vm.ProposedActions.Count >= 2);
-        Assert.Equal(vm.ProposedActions.Count, vm.SelectedProposalCount);
+        Assert.True(vm.Assistant.HasPendingPlan);
+        Assert.True(vm.Assistant.HasTrace);
+        Assert.NotEmpty(vm.Assistant.TraceSteps);
+        Assert.True(vm.Assistant.ProposedActions.Count >= 2);
+        Assert.Equal(vm.Assistant.ProposedActions.Count, vm.Assistant.SelectedProposalCount);
 
         // Uncheck the last proposal item to test selective approval.
-        vm.ProposedActions[^1].IsSelected = false;
-        Assert.Equal(vm.ProposedActions.Count - 1, vm.SelectedProposalCount);
+        vm.Assistant.ProposedActions[^1].IsSelected = false;
+        Assert.Equal(vm.Assistant.ProposedActions.Count - 1, vm.Assistant.SelectedProposalCount);
 
         await vm.ApplySelectedProposalsCommand.ExecuteAsync(null);
 
-        Assert.False(vm.HasPendingPlan);
+        Assert.False(vm.Assistant.HasPendingPlan);
         Assert.True(vm.IsUndoToastVisible);
         Assert.True(vm.CanUndo);
-        Assert.True(vm.OverdueCount < 2);
+        Assert.True(vm.TaskWorkspace.OverdueCount < 2);
 
         // Undo the entire Agent batch and confirm overdue count returns to 2.
         await vm.UndoLatestCommand.ExecuteAsync(null);
-        Assert.Equal(2, vm.OverdueCount);
+        Assert.Equal(2, vm.TaskWorkspace.OverdueCount);
     }
 
     [Fact]
@@ -291,14 +291,14 @@ public sealed class MainWindowViewModelTests
         var vm = harness.ViewModel;
 
         await vm.RunSampleSplitComplexTaskCommand.ExecuteAsync(null);
-        Assert.True(vm.HasPendingPlan);
+        Assert.True(vm.Assistant.HasPendingPlan);
 
-        var splitTargetId = vm.ProposedActions[0].Action.TargetTaskId;
+        var splitTargetId = vm.Assistant.ProposedActions[0].Action.TargetTaskId;
         Assert.NotNull(splitTargetId);
 
         vm.DismissProposalCommand.Execute(null);
-        Assert.False(vm.HasPendingPlan);
-        Assert.Empty(vm.ProposedActions);
+        Assert.False(vm.Assistant.HasPendingPlan);
+        Assert.Empty(vm.Assistant.ProposedActions);
 
         var dbItem = await harness.Repository.GetByIdAsync(splitTargetId.Value);
         Assert.NotNull(dbItem);

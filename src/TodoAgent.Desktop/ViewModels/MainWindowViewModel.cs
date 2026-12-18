@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using CommunityToolkit.Mvvm.Messaging;
@@ -16,7 +17,6 @@ namespace TodoAgent.Desktop.ViewModels;
 /// <summary>
 /// Shell ViewModel coordinating the four domain sub-ViewModels:
 /// <see cref="TaskWorkspace"/>, <see cref="Assistant"/>, <see cref="Meeting"/>, and <see cref="Team"/>.
-/// Split across focused partial modules: Tasks, Agent, MeetingAndTeam, and Bindings.
 /// </summary>
 public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 {
@@ -123,7 +123,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
             this,
             static (r, m) => r.StatusMessage = m.Message);
 
-        TaskWorkspace.PropertyChanged += OnTaskWorkspacePropertyChanged;
         TaskWorkspace.SearchTextAutoRefreshRequested += OnSearchTextAutoRefreshRequested;
         Assistant.PropertyChanged += OnAssistantPropertyChanged;
         Meeting.PropertyChanged += OnMeetingPropertyChanged;
@@ -287,7 +286,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
     {
         _messenger.UnregisterAll(this);
         _undoService.StateChanged -= OnUndoStateChanged;
-        TaskWorkspace.PropertyChanged -= OnTaskWorkspacePropertyChanged;
         TaskWorkspace.SearchTextAutoRefreshRequested -= OnSearchTextAutoRefreshRequested;
         Assistant.PropertyChanged -= OnAssistantPropertyChanged;
         Meeting.PropertyChanged -= OnMeetingPropertyChanged;
@@ -354,4 +352,35 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     private void OnTeamMemberFilterChanged(object? sender, EventArgs e) =>
         _messenger.Send(new TasksRefreshRequestedMessage());
+
+    private void OnAssistantPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(AssistantPanelViewModel.IsAgentRunning)
+            or nameof(AssistantPanelViewModel.HasPendingPlan))
+        {
+            OnPropertyChanged(nameof(IsMeetingBusy));
+            OnPropertyChanged(nameof(CanStartAssistantAction));
+        }
+    }
+
+    private void OnMeetingPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(MeetingRecorderViewModel.IsMeetingRecording)
+            or nameof(MeetingRecorderViewModel.IsChangingRecording)
+            or nameof(MeetingRecorderViewModel.IsTranscribing))
+        {
+            OnPropertyChanged(nameof(IsMeetingBusy));
+            OnPropertyChanged(nameof(CanStartAssistantAction));
+        }
+    }
+
+    private void OnTeamPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(TeamCollaborationViewModel.IsLeaderUnlocked)
+            && !Team.IsLeaderUnlocked
+            && Assistant.IsTeamSection)
+        {
+            Assistant.AssistantSection = "Notes";
+        }
+    }
 }

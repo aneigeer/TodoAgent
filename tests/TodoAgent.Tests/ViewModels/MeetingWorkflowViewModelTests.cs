@@ -52,46 +52,46 @@ public sealed class MeetingWorkflowViewModelTests
                 speechServiceFactory: fakeSpeechFactory);
 
             await vm.InitializeAsync(seedIfEmpty: false);
-            Assert.Equal(0, vm.InboxCount);
+            Assert.Equal(0, vm.TaskWorkspace.InboxCount);
 
             // Start recording.
             await vm.ToggleMeetingRecordingCommand.ExecuteAsync(null);
-            Assert.True(vm.IsMeetingRecording);
+            Assert.True(vm.Meeting.IsMeetingRecording);
             Assert.True(fakeRecorder.IsRecording);
             await vm.RunSampleOverdueTriageCommand.ExecuteAsync(null);
             await vm.RunSampleMeetingDemoCommand.ExecuteAsync(null);
             await vm.ExtractChecklistCommand.ExecuteAsync(null);
-            Assert.False(vm.HasPendingPlan);
-            Assert.True(vm.IsMeetingSection);
-            Assert.True(vm.IsMeetingRecording);
+            Assert.False(vm.Assistant.HasPendingPlan);
+            Assert.True(vm.Assistant.IsMeetingSection);
+            Assert.True(vm.Meeting.IsMeetingRecording);
 
             // Stop recording -> transcribe -> extract pending Diff plan.
             await vm.ToggleMeetingRecordingCommand.ExecuteAsync(null);
-            Assert.False(vm.IsMeetingRecording);
-            Assert.False(vm.IsTranscribing);
-            Assert.True(vm.HasMeetingTranscript);
-            Assert.True(vm.HasPendingPlan);
-            Assert.Equal(2, vm.ProposedActions.Count);
+            Assert.False(vm.Meeting.IsMeetingRecording);
+            Assert.False(vm.Meeting.IsTranscribing);
+            Assert.True(vm.Meeting.HasMeetingTranscript);
+            Assert.True(vm.Assistant.HasPendingPlan);
+            Assert.Equal(2, vm.Assistant.ProposedActions.Count);
             await vm.ToggleMeetingRecordingCommand.ExecuteAsync(null);
             Assert.False(fakeRecorder.IsRecording);
 
             // Approve both extracted meeting tasks.
             await vm.ApplySelectedProposalsCommand.ExecuteAsync(null);
-            Assert.False(vm.HasPendingPlan);
-            Assert.Equal(2, vm.InboxCount);
+            Assert.False(vm.Assistant.HasPendingPlan);
+            Assert.Equal(2, vm.TaskWorkspace.InboxCount);
             Assert.True(vm.IsUndoToastVisible);
 
             // Undo the entire meeting batch in one shot.
             await vm.UndoLatestCommand.ExecuteAsync(null);
-            Assert.Equal(0, vm.InboxCount);
+            Assert.Equal(0, vm.TaskWorkspace.InboxCount);
 
             // Save transcript as a permanent meeting note.
-            vm.MeetingTranscript += new string('文', 25_000) + "纪要结尾";
+            vm.Meeting.MeetingTranscript += new string('文', 25_000) + "纪要结尾";
             vm.SetSearchTextWithoutAutoRefresh("旧筛选");
             await vm.SaveMeetingTranscriptAsNoteCommand.ExecuteAsync(null);
-            Assert.Equal(1, vm.InboxCount);
-            Assert.Contains("会议纪要", vm.Tasks[0].Title, StringComparison.Ordinal);
-            Assert.Equal(vm.MeetingTranscript, Assert.Single(await repo.ListAllTasksAsync()).Notes);
+            Assert.Equal(1, vm.TaskWorkspace.InboxCount);
+            Assert.Contains("会议纪要", vm.TaskWorkspace.Tasks[0].Title, StringComparison.Ordinal);
+            Assert.Equal(vm.Meeting.MeetingTranscript, Assert.Single(await repo.ListAllTasksAsync()).Notes);
 
             await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 new DemoSpeechToTextService().TranscribeAsync(fakeWavPath));
@@ -100,15 +100,15 @@ public sealed class MeetingWorkflowViewModelTests
                 writer.Write(new byte[32000], 0, 32000);
             }
 
-            var savedTranscript = vm.MeetingTranscript;
+            var savedTranscript = vm.Meeting.MeetingTranscript;
             await vm.ImportMeetingAudioAsync(fakeWavPath);
-            Assert.Equal(savedTranscript, vm.MeetingTranscript);
-            Assert.False(vm.HasPendingPlan);
-            vm.MeetingTranscript = DemoSpeechToTextService.SampleMeetingTranscript;
+            Assert.Equal(savedTranscript, vm.Meeting.MeetingTranscript);
+            Assert.False(vm.Assistant.HasPendingPlan);
+            vm.Meeting.MeetingTranscript = DemoSpeechToTextService.SampleMeetingTranscript;
             await vm.ImportMeetingAudioAsync(fakeWavPath);
-            Assert.False(vm.HasMeetingTranscript);
-            Assert.False(vm.HasPendingPlan);
-            Assert.Contains("静音", vm.AgentErrorMessage, StringComparison.Ordinal);
+            Assert.False(vm.Meeting.HasMeetingTranscript);
+            Assert.False(vm.Assistant.HasPendingPlan);
+            Assert.Contains("静音", vm.Assistant.AgentErrorMessage, StringComparison.Ordinal);
         }
         finally
         {

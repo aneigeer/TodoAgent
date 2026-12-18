@@ -2,15 +2,13 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Diagnostics.Tracing;
+using System.Globalization;
+using System.Threading.Channels;
 using OpenTelemetry;
 using OpenTelemetry.Exporter;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
-using System.Globalization;
-using System.Text;
-using System.Text.Json;
-using System.Threading.Channels;
 
 namespace TodoAgent.Agent.Observability;
 
@@ -32,36 +30,31 @@ public sealed record RecordedTelemetryMetric(
     IReadOnlyDictionary<string, string?> Tags);
 
 /// <summary>
-/// Non-blocking, batched OpenTelemetry-compatible listener and exporter subscribing to
+/// Non-blocking, batched OpenTelemetry listener and exporter subscribing to
 /// <see cref="AgentTelemetry.ActivitySource"/> and <see cref="AgentTelemetry.Meter"/>.
-/// - Zero hot-path disk I/O or lock contention: callbacks only enqueue into a bounded <see cref="Channel{T}"/>.
-/// - Background batch processor writes dynamically date-rolled <c>telemetry-YYYYMMDD.jsonl</c> with retention cleanup.
-/// - OpenTelemetry SDK OTLP/HTTP Protobuf export for traces (<c>/v1/traces</c>) and metrics (<c>/v1/metrics</c>)
-///   when <c>OTEL_EXPORTER_OTLP_ENDPOINT</c> is set.
-/// - Supports graceful <see cref="FlushAsync"/> / <see cref="DisposeAsync"/> before process exit.
+/// Writes local date-rolled JSONL via <see cref="JsonlTelemetrySink"/> and exports OTLP/HTTP Protobuf
+/// when <c>OTEL_EXPORTER_OTLP_ENDPOINT</c> is configured.
 /// </summary>
 public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
 {
     private const int MaxInMemoryRecords = 512;
     private const int ChannelCapacity = 2048;
     private const int MaxBatchSize = 64;
-    private const int RetentionDays = 14;
     private static readonly TimeSpan FlushInterval = TimeSpan.FromMilliseconds(250);
 
     private readonly ActivityListener _activityListener;
     private readonly MeterListener _meterListener;
-    private readonly string? _jsonlDirectory;
+    private readonly JsonlTelemetrySink? _jsonlSink;
     private readonly TracerProvider? _tracer;
     private readonly MeterProvider? _meter;
     private readonly OtlpDiagnostics? _otlpDiagnostics;
     private readonly Action<string> _diagnostic;
-    private long _droppedLocalRecords;
     private readonly TimeProvider _timeProvider;
     private readonly Channel<TelemetryEnvelope> _channel;
     private readonly Task _workerTask;
     private readonly ConcurrentQueue<RecordedTelemetrySpan> _recentSpans = new();
     private readonly ConcurrentQueue<RecordedTelemetryMetric> _recentMetrics = new();
-    private DateOnly _lastRetentionCleanupDate = DateOnly.MinValue;
+    private long _droppedLocalRecords;
     private int _disposed;
 
     public AgentTelemetryExporter(
@@ -75,8 +68,7 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
         _diagnostic = diagnostic ?? (message => Trace.TraceWarning(message));
         if (!string.IsNullOrWhiteSpace(jsonlDirectory))
         {
-            Directory.CreateDirectory(jsonlDirectory);
-            _jsonlDirectory = jsonlDirectory;
+            _jsonlSink = new JsonlTelemetrySink(jsonlDirectory, _timeProvider, _diagnostic);
         }
 
         var endpointText = string.IsNullOrWhiteSpace(otlpEndpoint)
@@ -112,7 +104,6 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
             SingleReader = true,
             SingleWriter = false,
         });
-
         _workerTask = Task.Run(RunBatchProcessorAsync);
 
         _activityListener = new ActivityListener
@@ -133,8 +124,8 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
                 }
             },
         };
-        _meterListener.SetMeasurementEventCallback<long>(OnLongMeasurement);
-        _meterListener.SetMeasurementEventCallback<double>(OnDoubleMeasurement);
+        _meterListener.SetMeasurementEventCallback<long>((inst, val, tags, _) => RecordMetric(inst.Name, val, tags));
+        _meterListener.SetMeasurementEventCallback<double>((inst, val, tags, _) => RecordMetric(inst.Name, val, tags));
         _meterListener.Start();
     }
 
@@ -142,16 +133,10 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
 
     public IReadOnlyList<RecordedTelemetryMetric> RecentMetrics => _recentMetrics.ToArray();
 
-    /// <summary>
-    /// Current date-rolled JSONL telemetry file path (rolls dynamically across UTC midnight).
-    /// </summary>
-    public string? JsonlFilePath => _jsonlDirectory is null
-        ? null
-        : Path.Combine(_jsonlDirectory, $"telemetry-{_timeProvider.GetUtcNow():yyyyMMdd}.jsonl");
+    public string? JsonlFilePath => _jsonlSink?.CurrentFilePath;
 
-    /// <summary>
-    /// Flushes all currently enqueued spans and metrics to disk and OTLP before returning.
-    /// </summary>
+    public long DroppedLocalRecords => Interlocked.Read(ref _droppedLocalRecords);
+
     public async Task FlushAsync(CancellationToken cancellationToken = default)
     {
         if (Volatile.Read(ref _disposed) != 0) return;
@@ -191,8 +176,6 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
         _channel.Writer.TryComplete();
     }
 
-    public long DroppedLocalRecords => Interlocked.Read(ref _droppedLocalRecords);
-
     private void EnqueueLocal(TelemetryEnvelope envelope)
     {
         if (!_channel.Writer.TryWrite(envelope))
@@ -227,23 +210,10 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
 
     private void OnActivityStopped(Activity activity)
     {
-        if (Volatile.Read(ref _disposed) != 0)
-        {
-            return;
-        }
+        if (Volatile.Read(ref _disposed) != 0) return;
 
         var tags = new Dictionary<string, string?>(StringComparer.Ordinal);
-        foreach (var kv in activity.TagObjects)
-        {
-            tags[kv.Key] = kv.Value?.ToString();
-        }
-
-        var status = activity.Status switch
-        {
-            ActivityStatusCode.Error => "ERROR",
-            ActivityStatusCode.Ok => "OK",
-            _ => "UNSET",
-        };
+        foreach (var kv in activity.TagObjects) tags[kv.Key] = kv.Value?.ToString();
 
         var span = new RecordedTelemetrySpan(
             TraceId: activity.TraceId.ToString(),
@@ -252,52 +222,24 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
             Name: activity.DisplayName,
             StartTimeUtc: new DateTimeOffset(activity.StartTimeUtc, TimeSpan.Zero),
             DurationMs: Math.Round(activity.Duration.TotalMilliseconds, 3),
-            Status: status,
+            Status: activity.Status switch { ActivityStatusCode.Error => "ERROR", ActivityStatusCode.Ok => "OK", _ => "UNSET" },
             StatusDescription: activity.StatusDescription,
             Tags: tags);
 
         EnqueueBounded(_recentSpans, span);
-        EnqueueLocal(new TelemetryEnvelope(Span: span, Metric: null, FlushSignal: null));
+        EnqueueLocal(new TelemetryEnvelope(span, null, null));
     }
 
-    private void OnLongMeasurement(
-        Instrument instrument,
-        long measurement,
-        ReadOnlySpan<KeyValuePair<string, object?>> tags,
-        object? state) =>
-        RecordMetric(instrument.Name, measurement, tags);
-
-    private void OnDoubleMeasurement(
-        Instrument instrument,
-        double measurement,
-        ReadOnlySpan<KeyValuePair<string, object?>> tags,
-        object? state) =>
-        RecordMetric(instrument.Name, measurement, tags);
-
-    private void RecordMetric(
-        string instrumentName,
-        double value,
-        ReadOnlySpan<KeyValuePair<string, object?>> tags)
+    private void RecordMetric(string instrumentName, double value, ReadOnlySpan<KeyValuePair<string, object?>> tags)
     {
-        if (Volatile.Read(ref _disposed) != 0)
-        {
-            return;
-        }
+        if (Volatile.Read(ref _disposed) != 0) return;
 
         var tagDict = new Dictionary<string, string?>(StringComparer.Ordinal);
-        foreach (var kv in tags)
-        {
-            tagDict[kv.Key] = kv.Value?.ToString();
-        }
+        foreach (var kv in tags) tagDict[kv.Key] = kv.Value?.ToString();
 
-        var metric = new RecordedTelemetryMetric(
-            InstrumentName: instrumentName,
-            Value: value,
-            TimestampUtc: _timeProvider.GetUtcNow(),
-            Tags: tagDict);
-
+        var metric = new RecordedTelemetryMetric(instrumentName, value, _timeProvider.GetUtcNow(), tagDict);
         EnqueueBounded(_recentMetrics, metric);
-        EnqueueLocal(new TelemetryEnvelope(Span: null, Metric: metric, FlushSignal: null));
+        EnqueueLocal(new TelemetryEnvelope(null, metric, null));
     }
 
     private async Task RunBatchProcessorAsync()
@@ -323,15 +265,14 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
                     }
                 }
 
-                await ExportBatchAsync(spansBatch, metricsBatch).ConfigureAwait(false);
-                spansBatch.Clear();
-                metricsBatch.Clear();
-
-                foreach (var waiter in flushWaiters)
+                if (_jsonlSink is not null && (spansBatch.Count > 0 || metricsBatch.Count > 0))
                 {
-                    waiter.TrySetResult();
+                    await _jsonlSink.WriteBatchAsync(spansBatch, metricsBatch).ConfigureAwait(false);
                 }
 
+                spansBatch.Clear();
+                metricsBatch.Clear();
+                foreach (var waiter in flushWaiters) waiter.TrySetResult();
                 flushWaiters.Clear();
             }
         }
@@ -344,94 +285,10 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
         }
     }
 
-    private async Task ExportBatchAsync(
-        List<RecordedTelemetrySpan> spans,
-        List<RecordedTelemetryMetric> metrics)
+    private static void EnqueueBounded<T>(ConcurrentQueue<T> queue, T item)
     {
-        if (spans.Count == 0 && metrics.Count == 0)
-        {
-            return;
-        }
-
-        if (_jsonlDirectory is not null)
-        {
-            await WriteJsonlBatchAsync(spans, metrics).ConfigureAwait(false);
-        }
-
-    }
-
-    private async Task WriteJsonlBatchAsync(
-        List<RecordedTelemetrySpan> spans,
-        List<RecordedTelemetryMetric> metrics)
-    {
-        try
-        {
-            var nowUtc = _timeProvider.GetUtcNow();
-            var today = DateOnly.FromDateTime(nowUtc.UtcDateTime);
-            if (_lastRetentionCleanupDate != today)
-            {
-                _lastRetentionCleanupDate = today;
-                CleanupExpiredTelemetryFiles(today);
-            }
-
-            var filePath = Path.Combine(_jsonlDirectory!, $"telemetry-{nowUtc:yyyyMMdd}.jsonl");
-            var sb = new StringBuilder((spans.Count + metrics.Count) * 256);
-
-            foreach (var span in spans)
-            {
-                sb.AppendLine(JsonSerializer.Serialize(new
-                {
-                    kind = "span",
-                    service = AgentTelemetry.SourceName,
-                    version = AgentTelemetry.Version,
-                    data = span,
-                }));
-            }
-
-            foreach (var metric in metrics)
-            {
-                sb.AppendLine(JsonSerializer.Serialize(new
-                {
-                    kind = "metric",
-                    service = AgentTelemetry.SourceName,
-                    version = AgentTelemetry.Version,
-                    data = metric,
-                }));
-            }
-
-            await File.AppendAllTextAsync(filePath, sb.ToString(), Encoding.UTF8).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            _diagnostic($"Local telemetry write failed ({ex.GetType().Name}).");
-        }
-    }
-
-    private void CleanupExpiredTelemetryFiles(DateOnly todayUtc)
-    {
-        if (string.IsNullOrWhiteSpace(_jsonlDirectory) || !Directory.Exists(_jsonlDirectory))
-        {
-            return;
-        }
-
-        try
-        {
-            var cutoff = todayUtc.AddDays(-RetentionDays);
-            foreach (var file in Directory.EnumerateFiles(_jsonlDirectory, "telemetry-*.jsonl"))
-            {
-                var name = Path.GetFileNameWithoutExtension(file);
-                if (name.Length == "telemetry-YYYYMMDD".Length
-                    && DateOnly.TryParseExact(name["telemetry-".Length..], "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var fileDate)
-                    && fileDate < cutoff)
-                {
-                    try { File.Delete(file); } catch { /* best-effort */ }
-                }
-            }
-        }
-        catch
-        {
-            // Best-effort retention cleanup.
-        }
+        queue.Enqueue(item);
+        while (queue.Count > MaxInMemoryRecords && queue.TryDequeue(out _)) { }
     }
 
     private sealed class OtlpDiagnostics(Action<string> diagnostic) : EventListener
@@ -444,23 +301,10 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
             }
         }
 
-        protected override void OnEventWritten(EventWrittenEventArgs eventData)
-        {
-            // Exporter event payloads may include a configured URL or response body.
+        protected override void OnEventWritten(EventWrittenEventArgs eventData) =>
             diagnostic($"OpenTelemetry exporter reported {eventData.EventName ?? eventData.EventId.ToString(CultureInfo.InvariantCulture)}.");
-        }
-    }
-
-    private static void EnqueueBounded<T>(ConcurrentQueue<T> queue, T item)
-    {
-        queue.Enqueue(item);
-        while (queue.Count > MaxInMemoryRecords && queue.TryDequeue(out _))
-        {
-        }
     }
 
     private sealed record TelemetryEnvelope(
-        RecordedTelemetrySpan? Span,
-        RecordedTelemetryMetric? Metric,
-        TaskCompletionSource? FlushSignal);
+        RecordedTelemetrySpan? Span, RecordedTelemetryMetric? Metric, TaskCompletionSource? FlushSignal);
 }
