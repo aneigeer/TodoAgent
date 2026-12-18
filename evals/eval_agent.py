@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
 """
-TodoAgent Agent & Guardrail Evaluation Driver (Real C# Execution).
+TodoAgent Agent & Guardrail Evaluation Driver (Real C# Execution + Semantic Assertions).
 
 Invokes the compiled C# TodoAgent.McpServer (--eval-agent) to execute:
-  1. REAL C# ActionPlanValidator guardrail suite against live SQLite tasks.
-  2. REAL C# TaskPlanningAgent / MeetingTranscriptPlanner / AgentLoopRunner
-     + SQLite ApplyPlanAsync + UndoService round-trip (offline Demo mode in CI,
-     or --live against any OpenAI-compatible API such as DeepSeek).
-
-Zero hardcoded latencies, zero hardcoded token counts, and zero Python reimplementation.
+  1. REAL C# ActionPlanValidator guardrail suite against live SQLite tasks (9 cases).
+  2. REAL C# TaskPlanningAgent / AgentLoopRunner + SEMANTIC ASSERTIONS + SQLite ApplyPlan + Undo
+     (offline Demo mode in CI, or --live against any OpenAI-compatible API such as DeepSeek).
 """
 
 from __future__ import annotations
@@ -21,7 +18,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-# USD per 1M tokens (approximate public list pricing for real-token cost estimation).
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "deepseek-flash": (0.14, 0.28),
     "deepseek-chat": (0.27, 1.10),
@@ -61,7 +57,7 @@ def percentile(values: list[float], p: float) -> float:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run real C# Agent guardrail and E2E evaluation.")
+    parser = argparse.ArgumentParser(description="Run real C# Agent guardrail and semantic E2E evaluation.")
     parser.add_argument(
         "--dataset",
         default=str(Path(__file__).resolve().parent / "golden_dataset.json"),
@@ -91,11 +87,14 @@ def main() -> int:
     exec_mode = payload["execution_mode"]
     active_model = payload["model"]
 
-    print(f"TodoAgent Real C# Agent Evaluation | Mode: {exec_mode} | Model: {active_model}")
+    print(
+        f"TodoAgent Real C# Agent Evaluation | Mode: {exec_mode} | Model: {active_model} "
+        f"| Prompt: {payload.get('prompt_version', 'unknown')}"
+    )
     print(f"OpenTelemetry Recorded: {payload['otel_spans_recorded']} spans, {payload['otel_metrics_recorded']} metrics")
-    print("=" * 88)
+    print("=" * 98)
     print("1) Deterministic C# ActionPlanValidator Guardrail Suite")
-    print("-" * 88)
+    print("-" * 98)
 
     g_passed = 0
     g_latencies: list[float] = []
@@ -105,13 +104,13 @@ def main() -> int:
         g_latencies.append(float(item["latency_ms"]))
         status = "PASS" if ok else "FAIL"
         print(
-            f"  [{status}] {item['name']:<48} valid={str(item['actual_valid']):<5} "
+            f"  [{status}] {item['name']:<52} valid={str(item['actual_valid']):<5} "
             f"errs={len(item['errors']):<2} {item['latency_ms']:>6.2f} ms"
         )
 
-    print("-" * 88)
-    print("2) Real C# End-to-End AgentLoopRunner + SQLite ApplyPlan + Undo")
-    print("-" * 88)
+    print("-" * 98)
+    print("2) Real C# End-to-End AgentLoopRunner + Semantic Checks + SQLite ApplyPlan + Undo")
+    print("-" * 98)
 
     e2e_passed = 0
     e2e_latencies: list[float] = []
@@ -120,27 +119,27 @@ def main() -> int:
     any_estimated = False
 
     for run in e2e_runs:
-        ok = bool(run["succeeded"]) and bool(run["apply_and_undo_ok"])
+        sem_ok = bool(run.get("semantic_ok", False))
+        ok = bool(run["succeeded"]) and sem_ok and bool(run["apply_and_undo_ok"])
         e2e_passed += int(ok)
         e2e_latencies.append(float(run["wall_ms"]))
         total_prompt_tokens += int(run["prompt_tokens"])
         total_completion_tokens += int(run["completion_tokens"])
         any_estimated = any_estimated or bool(run["tokens_are_estimated"])
         status = "PASS" if ok else "FAIL"
-        err_suffix = f" err={run['error']}" if run.get("error") else ""
+        sem_note = "sem=OK" if sem_ok else f"sem=FAIL({'; '.join(run.get('semantic_failures', []))})"
         print(
-            f"  [{status}] {run['name']:<28} actions={run['action_count']:<2} tools={run['tool_calls']:<2} "
-            f"retries={run['retries']:<2} tokens={run['prompt_tokens']}+{run['completion_tokens']:<4} "
-            f"wall={run['wall_ms']:>7.1f} ms{err_suffix}"
+            f"  [{status}] {run['name']:<26} actions={run['action_count']:<2} tools={run['tool_calls']:<2} "
+            f"retries={run['retries']:<2} {sem_note:<10} wall={run['wall_ms']:>7.1f} ms"
         )
 
-    print("=" * 88)
+    print("=" * 98)
     print(
         f"Guardrail Accuracy : {g_passed}/{len(guardrails)} ({g_passed/max(1,len(guardrails))*100:.1f}%) "
         f"| Validator p50/p95: {percentile(g_latencies, 50):.2f} / {percentile(g_latencies, 95):.2f} ms"
     )
     print(
-        f"E2E Agent Runs     : {e2e_passed}/{len(e2e_runs)} ({e2e_passed/max(1,len(e2e_runs))*100:.1f}%) "
+        f"E2E Semantic Runs  : {e2e_passed}/{len(e2e_runs)} ({e2e_passed/max(1,len(e2e_runs))*100:.1f}%) "
         f"| Wall p50/p95: {percentile(e2e_latencies, 50):.1f} / {percentile(e2e_latencies, 95):.1f} ms"
     )
     token_label = "estimated (offline demo)" if any_estimated else "exact API usage"
@@ -150,7 +149,7 @@ def main() -> int:
         in_price, out_price = MODEL_PRICING_PER_1M.get(active_model, MODEL_PRICING_PER_1M.get(args.model, (0.15, 0.60)))
         cost_usd = (total_prompt_tokens / 1_000_000.0) * in_price + (total_completion_tokens / 1_000_000.0) * out_price
         print(f"Live API Cost Est. : ${cost_usd:.6f} total (${cost_usd / max(1, len(e2e_runs)):.6f} / run, model={active_model})")
-    print("=" * 88)
+    print("=" * 98)
 
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -159,7 +158,7 @@ def main() -> int:
     if g_passed != len(guardrails):
         failures.append(f"Guardrail accuracy {g_passed}/{len(guardrails)} < 100%")
     if e2e_passed != len(e2e_runs):
-        failures.append(f"E2E agent runs {e2e_passed}/{len(e2e_runs)} < 100%")
+        failures.append(f"E2E semantic runs {e2e_passed}/{len(e2e_runs)} < 100%")
     if int(payload["otel_spans_recorded"]) <= 0:
         failures.append("Expected OpenTelemetry ActivityListener to record >= 1 real span")
 

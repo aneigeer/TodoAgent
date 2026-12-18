@@ -60,7 +60,7 @@ public sealed class LanTeamSyncTests
         await leaderRepo.UpsertTeamMemberAsync(bob);
 
         using var host = new LanTeamSyncHost(leaderRepo);
-        host.Start(port: 0, pairingCode: "654321");
+        await host.StartAsync(port: 0, pairingCode: "654321");
         Assert.False(string.IsNullOrWhiteSpace(host.CertificateFingerprint));
         var hostUrl = $"https://127.0.0.1:{host.BoundPort}";
 
@@ -189,7 +189,7 @@ public sealed class LanTeamSyncTests
         await leaderRepo.UpsertTeamMemberAsync(leader);
 
         using var host = new LanTeamSyncHost(leaderRepo, timeProvider: clock, sessionTtl: TimeSpan.FromHours(2));
-        host.Start(port: 0, pairingCode: "112233");
+        await host.StartAsync(port: 0, pairingCode: "112233");
         var hostUrl = $"https://127.0.0.1:{host.BoundPort}";
 
         using var legitimateClient = new LanTeamSyncClient(
@@ -223,7 +223,7 @@ public sealed class LanTeamSyncTests
 
         // Host restart preserves persisted session in SQLite so subordinate does NOT get logged out.
         await host.StopAsync();
-        host.Start(port: 0, pairingCode: "112233");
+        await host.StartAsync(port: 0, pairingCode: "112233");
         var restartedUrl = $"https://127.0.0.1:{host.BoundPort}";
 
         using (var restartedHttp = CreatePinnedHttpClient(host.CertificateFingerprint))
@@ -250,7 +250,7 @@ public sealed class LanTeamSyncTests
         await leaderRepo.UpsertTeamMemberAsync(TeamMember.Create("张经理", TeamRole.Leader, Now));
 
         using var host = new LanTeamSyncHost(leaderRepo);
-        host.Start(port: 0, pairingCode: "998877");
+        await host.StartAsync(port: 0, pairingCode: "998877");
         var hostUrl = $"https://127.0.0.1:{host.BoundPort}";
 
         // 8 concurrent joins with the same name and different devices: only 1 may succeed; others get 403.
@@ -290,7 +290,7 @@ public sealed class LanTeamSyncTests
         await leaderRepo.UpsertTeamMemberAsync(leader);
 
         using var host = new LanTeamSyncHost(leaderRepo, timeProvider: clock);
-        host.Start(port: 0, pairingCode: "334455");
+        await host.StartAsync(port: 0, pairingCode: "334455");
         var hostUrl = $"https://127.0.0.1:{host.BoundPort}";
 
         using var client = new LanTeamSyncClient(memberRepo, expectedCertificateFingerprint: host.CertificateFingerprint);
@@ -383,7 +383,7 @@ public sealed class LanTeamSyncTests
         var clock = new MutableTimeProvider(Now);
 
         using var host = new LanTeamSyncHost(leaderRepo, timeProvider: clock, maxPairingFailures: 3);
-        host.Start(port: 0, pairingCode: "778899");
+        await host.StartAsync(port: 0, pairingCode: "778899");
         var hostUrl = $"https://127.0.0.1:{host.BoundPort}";
 
         using var rawHttp = CreatePinnedHttpClient(host.CertificateFingerprint);
@@ -438,7 +438,7 @@ public sealed class LanTeamSyncTests
         await leaderRepo.UpsertTeamMemberAsync(leader);
 
         using var host = new LanTeamSyncHost(leaderRepo, timeProvider: clock);
-        host.Start(port: 0, pairingCode: "556677");
+        await host.StartAsync(port: 0, pairingCode: "556677");
         var hostUrl = $"https://127.0.0.1:{host.BoundPort}";
 
         using var client = new LanTeamSyncClient(memberRepo, expectedCertificateFingerprint: host.CertificateFingerprint);

@@ -14,5 +14,7 @@ public sealed class InfrastructureArchitectureTests
 
         Assert.DoesNotContain("TodoAgent.Agent", referencedNames);
         Assert.DoesNotContain("TodoAgent.Desktop", referencedNames);
+        Assert.DoesNotContain("TodoAgent.Sync", referencedNames);
+        Assert.DoesNotContain(referencedNames, n => n is not null && n.StartsWith("Microsoft.AspNetCore", StringComparison.Ordinal));
     }
 }

@@ -29,6 +29,7 @@
   <ItemGroup>
     <ProjectReference Include="..\TodoAgent.Domain\TodoAgent.Domain.csproj" />
     <ProjectReference Include="..\TodoAgent.Infrastructure\TodoAgent.Infrastructure.csproj" />
+    <ProjectReference Include="..\TodoAgent.Sync\TodoAgent.Sync.csproj" />
     <ProjectReference Include="..\TodoAgent.Agent\TodoAgent.Agent.csproj" />
   </ItemGroup>
 

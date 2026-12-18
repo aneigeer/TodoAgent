@@ -45,6 +45,8 @@ public sealed class OpenAiCompatibleEmbeddingProvider : IEmbeddingProvider
 
     public int Dimensions { get; }
 
+    public bool IsLocalFast => false;
+
     public async Task<float[]> EmbedAsync(string text, CancellationToken cancellationToken = default)
     {
         var batch = await EmbedBatchAsync([text ?? string.Empty], cancellationToken).ConfigureAwait(false);
@@ -141,7 +143,8 @@ public sealed class OpenAiCompatibleEmbeddingProvider : IEmbeddingProvider
             {
                 await DelayWithJitterAsync(attempt, cancellationToken).ConfigureAwait(false);
             }
-            catch (HttpRequestException) when (attempt < MaxTransientRetries)
+            catch (HttpRequestException ex) when (attempt < MaxTransientRetries
+                && (ex.StatusCode is null || IsTransientStatusCode(ex.StatusCode.Value)))
             {
                 await DelayWithJitterAsync(attempt, cancellationToken).ConfigureAwait(false);
             }

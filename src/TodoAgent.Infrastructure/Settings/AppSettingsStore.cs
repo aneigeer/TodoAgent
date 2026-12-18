@@ -44,7 +44,7 @@ public sealed class AppSettingsStore : IDisposable
         _backupPath = $"{settingsPath}.bak";
         _environmentReader = environmentReader ?? Environment.GetEnvironmentVariable;
         var dir = Path.GetDirectoryName(Path.GetFullPath(settingsPath)) ?? Path.GetTempPath();
-        _secretProtector = new LocalSecretProtector(dir);
+        _secretProtector = new LocalSecretProtector(dir, logger);
         _logger = logger;
     }
 

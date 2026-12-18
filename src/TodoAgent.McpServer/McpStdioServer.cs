@@ -1,6 +1,8 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using TodoAgent.Agent.Llm;
+using TodoAgent.Agent.Orchestration;
 using TodoAgent.Agent.Tools;
 using TodoAgent.Agent.Validation;
 
@@ -8,14 +10,15 @@ namespace TodoAgent.McpServer;
 
 /// <summary>
 /// Headless Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
-/// Exposes TodoAgent's compile-time read-only tools (including Hybrid RRF Search) and
-/// deterministic <see cref="ActionPlanValidator"/> guardrail to external IDE / AI Agent clients.
-/// Validates JSON-RPC 2.0 framing, applies per-request timeouts, and catches runtime faults
-/// into structured -32603 responses without crashing the stdio host.
+/// - Dispatches incoming requests concurrently (bounded semaphore + serialized stdout writer) so slow tool calls
+///   never head-of-line block <c>ping</c> or fast queries.
+/// - Tracks <c>initialize</c> handshake state, supports <c>notifications/cancelled</c> request cancellation,
+///   and exposes MCP <c>tools/*</c>, <c>resources/*</c>, and <c>prompts/*</c> capabilities.
 /// </summary>
 public sealed class McpStdioServer
 {
     public const string ProtocolVersion = "2024-11-05";
+    private const int DefaultMaxConcurrentRequests = 8;
     private static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -23,12 +26,19 @@ public sealed class McpStdioServer
     private readonly ActionPlanValidator _validator;
     private readonly TextWriter _errorLog;
     private readonly TimeSpan _requestTimeout;
+    private readonly bool _requireInitializeHandshake;
+    private readonly int _maxConcurrentRequests;
+    private readonly SemaphoreSlim _stdoutGate = new(1, 1);
+    private readonly ConcurrentDictionary<string, CancellationTokenSource> _inFlightRequests = new(StringComparer.Ordinal);
+    private volatile bool _isInitialized;
 
     public McpStdioServer(
         TodoReadTools readTools,
         ActionPlanValidator validator,
         TextWriter? errorLog = null,
-        TimeSpan? requestTimeout = null)
+        TimeSpan? requestTimeout = null,
+        bool requireInitializeHandshake = false,
+        int maxConcurrentRequests = DefaultMaxConcurrentRequests)
     {
         ArgumentNullException.ThrowIfNull(readTools);
         ArgumentNullException.ThrowIfNull(validator);
@@ -36,12 +46,17 @@ public sealed class McpStdioServer
         _validator = validator;
         _errorLog = errorLog ?? TextWriter.Null;
         _requestTimeout = requestTimeout is { } t && t > TimeSpan.Zero ? t : DefaultRequestTimeout;
+        _requireInitializeHandshake = requireInitializeHandshake;
+        _maxConcurrentRequests = Math.Clamp(maxConcurrentRequests, 1, 64);
     }
 
     public async Task RunAsync(TextReader input, TextWriter output, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(output);
+
+        using var concurrencyGate = new SemaphoreSlim(_maxConcurrentRequests, _maxConcurrentRequests);
+        var activeTasks = new ConcurrentDictionary<Task, byte>();
 
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -65,18 +80,67 @@ public sealed class McpStdioServer
                 continue;
             }
 
-            var response = await HandleLineAsync(line, cancellationToken).ConfigureAwait(false);
-            if (response is not null)
+            var trimmedLine = line.TrimStart('\uFEFF');
+            // Execute handshake/cancellation control frames inline before spawning concurrent workers
+            // so pipelined stdio requests never race ahead of 'initialize'.
+            if (IsInlineControlMessage(trimmedLine))
             {
-                await output.WriteLineAsync(response.AsMemory(), cancellationToken).ConfigureAwait(false);
-                await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+                var inlineResponse = await HandleLineAsync(trimmedLine, cancellationToken).ConfigureAwait(false);
+                if (inlineResponse is not null)
+                {
+                    await WriteResponseAsync(output, inlineResponse, cancellationToken).ConfigureAwait(false);
+                }
+
+                continue;
             }
+
+            await concurrencyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var capturedLine = trimmedLine;
+            Task? worker = null;
+            worker = Task.Run(async () =>
+            {
+                try
+                {
+                    var response = await HandleLineAsync(capturedLine, cancellationToken).ConfigureAwait(false);
+                    if (response is not null)
+                    {
+                        await WriteResponseAsync(output, response, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // Server shutting down.
+                }
+                catch (Exception ex)
+                {
+                    LogError($"Background stdio worker fault ({ex.GetType().Name}): {ex.Message}");
+                }
+                finally
+                {
+                    concurrencyGate.Release();
+                    if (worker is not null)
+                    {
+                        activeTasks.TryRemove(worker, out _);
+                    }
+                }
+            }, CancellationToken.None);
+
+            activeTasks[worker] = 0;
+        }
+
+        if (!activeTasks.IsEmpty)
+        {
+            await Task.WhenAll(activeTasks.Keys).ConfigureAwait(false);
         }
     }
 
     public async Task<string?> HandleLineAsync(string rawJsonLine, CancellationToken cancellationToken = default)
     {
+        rawJsonLine = rawJsonLine.TrimStart('\uFEFF');
         JsonNode? idNode = null;
+        string? requestKey = null;
+        CancellationTokenSource? requestCts = null;
+
         try
         {
             using var doc = JsonDocument.Parse(rawJsonLine);
@@ -89,6 +153,7 @@ public sealed class McpStdioServer
             if (root.TryGetProperty("id", out var idEl) && idEl.ValueKind != JsonValueKind.Null)
             {
                 idNode = JsonNode.Parse(idEl.GetRawText());
+                requestKey = NormalizeRequestIdKey(idEl);
             }
 
             if (!root.TryGetProperty("jsonrpc", out var rpcEl)
@@ -106,34 +171,74 @@ public sealed class McpStdioServer
             var method = methodEl.GetString() ?? string.Empty;
             var hasParams = root.TryGetProperty("params", out var paramsEl) && paramsEl.ValueKind == JsonValueKind.Object;
 
-            using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            requestCts.CancelAfter(_requestTimeout);
-
-            return method switch
+            if (string.Equals(method, "notifications/cancelled", StringComparison.Ordinal))
             {
-                "initialize" => BuildResult(idNode, new JsonObject
+                HandleCancelledNotification(hasParams ? paramsEl : default);
+                return null;
+            }
+
+            if (string.Equals(method, "notifications/initialized", StringComparison.Ordinal))
+            {
+                _isInitialized = true;
+                return null;
+            }
+
+            if (string.Equals(method, "initialize", StringComparison.Ordinal))
+            {
+                _isInitialized = true;
+                return BuildResult(idNode, new JsonObject
                 {
                     ["protocolVersion"] = ProtocolVersion,
                     ["capabilities"] = new JsonObject
                     {
                         ["tools"] = new JsonObject { ["listChanged"] = false },
+                        ["resources"] = new JsonObject { ["subscribe"] = false, ["listChanged"] = false },
+                        ["prompts"] = new JsonObject { ["listChanged"] = false },
                     },
                     ["serverInfo"] = new JsonObject
                     {
                         ["name"] = "todoagent-mcp",
-                        ["version"] = "2.1.0",
+                        ["version"] = "2.2.0",
                     },
-                }),
-                "notifications/initialized" => null,
-                "ping" => BuildResult(idNode, new JsonObject
+                });
+            }
+
+            if (string.Equals(method, "ping", StringComparison.Ordinal))
+            {
+                return BuildResult(idNode, new JsonObject
                 {
                     ["status"] = "ok",
+                    ["initialized"] = _isInitialized,
                     ["protocolVersion"] = ProtocolVersion,
-                }),
+                });
+            }
+
+            if (_requireInitializeHandshake && !_isInitialized)
+            {
+                return BuildError(idNode, -32002, "Server not initialized: call 'initialize' before invoking MCP methods.");
+            }
+
+            requestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            requestCts.CancelAfter(_requestTimeout);
+            if (requestKey is not null)
+            {
+                _inFlightRequests[requestKey] = requestCts;
+            }
+
+            return method switch
+            {
                 "tools/list" => BuildToolsList(idNode),
                 "tools/call" => hasParams
                     ? await HandleToolCallAsync(idNode, paramsEl, requestCts.Token).ConfigureAwait(false)
                     : BuildError(idNode, -32602, "Invalid params for tools/call."),
+                "resources/list" => BuildResourcesList(idNode),
+                "resources/read" => hasParams
+                    ? await HandleResourceReadAsync(idNode, paramsEl, requestCts.Token).ConfigureAwait(false)
+                    : BuildError(idNode, -32602, "Invalid params for resources/read."),
+                "prompts/list" => BuildPromptsList(idNode),
+                "prompts/get" => hasParams
+                    ? HandlePromptGet(idNode, paramsEl)
+                    : BuildError(idNode, -32602, "Invalid params for prompts/get."),
                 _ => idNode is null ? null : BuildError(idNode, -32601, $"Method not found: {method}"),
             };
         }
@@ -147,13 +252,42 @@ public sealed class McpStdioServer
         }
         catch (OperationCanceledException)
         {
-            LogError("MCP request timed out after " + _requestTimeout.TotalSeconds + "s.");
-            return BuildError(idNode, -32603, $"Internal error: request timed out after {_requestTimeout.TotalSeconds:F0}s.");
+            return BuildError(idNode, -32800, "Request cancelled or timed out.");
         }
         catch (Exception ex)
         {
             LogError($"Unhandled MCP exception ({ex.GetType().Name}): {ex.Message}");
             return BuildError(idNode, -32603, $"Internal error: {ex.Message}");
+        }
+        finally
+        {
+            if (requestKey is not null)
+            {
+                _inFlightRequests.TryRemove(requestKey, out _);
+            }
+
+            requestCts?.Dispose();
+        }
+    }
+
+    private void HandleCancelledNotification(JsonElement paramsEl)
+    {
+        if (paramsEl.ValueKind != JsonValueKind.Object || !paramsEl.TryGetProperty("requestId", out var ridEl))
+        {
+            return;
+        }
+
+        var key = NormalizeRequestIdKey(ridEl);
+        if (_inFlightRequests.TryGetValue(key, out var cts))
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Request already completed.
+            }
         }
     }
 
@@ -190,6 +324,148 @@ public sealed class McpStdioServer
         });
 
         return BuildResult(idNode, new JsonObject { ["tools"] = toolsArray });
+    }
+
+    private static string BuildResourcesList(JsonNode? idNode) =>
+        BuildResult(idNode, new JsonObject
+        {
+            ["resources"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["uri"] = "todoagent://tasks/summary",
+                    ["name"] = "Workload Summary",
+                    ["description"] = "Live JSON summary of active, overdue, due-today, and high-priority tasks.",
+                    ["mimeType"] = "application/json",
+                },
+                new JsonObject
+                {
+                    ["uri"] = "todoagent://tasks/overdue",
+                    ["name"] = "Overdue Tasks",
+                    ["description"] = "Live JSON list of currently overdue active tasks.",
+                    ["mimeType"] = "application/json",
+                },
+                new JsonObject
+                {
+                    ["uri"] = "todoagent://schemas/action-plan",
+                    ["name"] = "ActionPlan JSON Schema",
+                    ["description"] = "Versioned JSON Schema contract enforced by ActionPlanValidator.",
+                    ["mimeType"] = "application/schema+json",
+                },
+            },
+        });
+
+    private async Task<string> HandleResourceReadAsync(
+        JsonNode? idNode,
+        JsonElement paramsEl,
+        CancellationToken cancellationToken)
+    {
+        if (!paramsEl.TryGetProperty("uri", out var uriEl) || uriEl.ValueKind != JsonValueKind.String)
+        {
+            return BuildError(idNode, -32602, "Missing 'uri' in resources/read.");
+        }
+
+        var uri = uriEl.GetString() ?? string.Empty;
+        string text;
+        string mimeType = "application/json";
+
+        switch (uri)
+        {
+            case "todoagent://tasks/summary":
+            {
+                var res = await _readTools
+                    .ExecuteAsync(new LlmToolCall("res_summary", "get_workload_summary", "{}"), cancellationToken)
+                    .ConfigureAwait(false);
+                text = res.JsonPayload;
+                break;
+            }
+            case "todoagent://tasks/overdue":
+            {
+                var res = await _readTools
+                    .ExecuteAsync(new LlmToolCall("res_overdue", "list_overdue_tasks", """{"limit":25}"""), cancellationToken)
+                    .ConfigureAwait(false);
+                text = res.JsonPayload;
+                break;
+            }
+            case "todoagent://schemas/action-plan":
+            {
+                text = PromptRegistry.ActionPlanJsonSchema;
+                mimeType = "application/schema+json";
+                break;
+            }
+            default:
+                return BuildError(idNode, -32002, $"Resource not found: {uri}");
+        }
+
+        return BuildResult(idNode, new JsonObject
+        {
+            ["contents"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["uri"] = uri,
+                    ["mimeType"] = mimeType,
+                    ["text"] = text,
+                },
+            },
+        });
+    }
+
+    private static string BuildPromptsList(JsonNode? idNode) =>
+        BuildResult(idNode, new JsonObject
+        {
+            ["prompts"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["name"] = "overdue_triage",
+                    ["description"] = "Inspect overdue tasks via read-only tools and propose a safe reprioritization ActionPlan.",
+                },
+                new JsonObject
+                {
+                    ["name"] = "split_complex_task",
+                    ["description"] = "Find the highest-priority complex task lacking subtasks and propose actionable SplitSubtasks.",
+                },
+            },
+        });
+
+    private static string HandlePromptGet(JsonNode? idNode, JsonElement paramsEl)
+    {
+        if (!paramsEl.TryGetProperty("name", out var nameEl) || nameEl.ValueKind != JsonValueKind.String)
+        {
+            return BuildError(idNode, -32602, "Missing 'name' in prompts/get.");
+        }
+
+        var name = nameEl.GetString() ?? string.Empty;
+        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        var userPrompt = name switch
+        {
+            "overdue_triage" => "Inspect overdue tasks using list_overdue_tasks and propose a safe ActionPlan to reprioritize and reschedule them.",
+            "split_complex_task" => "Find the most complex active task without subtasks using search_tasks and propose actionable SplitSubtasks.",
+            _ => null,
+        };
+
+        if (userPrompt is null)
+        {
+            return BuildError(idNode, -32602, $"Prompt not found: {name}");
+        }
+
+        return BuildResult(idNode, new JsonObject
+        {
+            ["description"] = $"TodoAgent prompt ({PromptRegistry.CurrentPromptVersion})",
+            ["messages"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["role"] = "user",
+                    ["content"] = new JsonObject
+                    {
+                        ["type"] = "text",
+                        ["text"] = PromptRegistry.BuildTaskPlanningSystemPrompt(today) + "\n\nUser request: " + userPrompt,
+                    },
+                },
+            },
+        });
     }
 
     private async Task<string> HandleToolCallAsync(
@@ -232,6 +508,46 @@ public sealed class McpStdioServer
 
         return BuildToolContentResult(idNode, result.JsonPayload, isError: !result.Succeeded);
     }
+
+    private async Task WriteResponseAsync(TextWriter output, string response, CancellationToken cancellationToken)
+    {
+        await _stdoutGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await output.WriteLineAsync(response.AsMemory(), cancellationToken).ConfigureAwait(false);
+            await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _stdoutGate.Release();
+        }
+    }
+
+    private static bool IsInlineControlMessage(string rawJsonLine)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(rawJsonLine);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("method", out var methodEl)
+                || methodEl.ValueKind != JsonValueKind.String)
+            {
+                return false;
+            }
+
+            var method = methodEl.GetString();
+            return string.Equals(method, "initialize", StringComparison.Ordinal)
+                || string.Equals(method, "notifications/initialized", StringComparison.Ordinal)
+                || string.Equals(method, "notifications/cancelled", StringComparison.Ordinal);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static string NormalizeRequestIdKey(JsonElement idEl) =>
+        idEl.ValueKind == JsonValueKind.String ? "s:" + idEl.GetString() : "n:" + idEl.GetRawText();
 
     private void LogError(string message)
     {

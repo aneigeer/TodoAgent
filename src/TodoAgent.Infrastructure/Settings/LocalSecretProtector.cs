@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using Serilog;
 
 namespace TodoAgent.Infrastructure.Settings;
 
@@ -16,21 +17,35 @@ public sealed class LocalSecretProtector
     private const string AesGcmPrefix = "enc:aesgcm:v1:";
     private static readonly byte[] DpapiEntropy = Encoding.UTF8.GetBytes("TodoAgent.LocalSecrets.v1");
 
+    public const string MasterKeyPathEnvVar = "TODOAGENT_MASTER_KEY_FILE";
+
     private readonly string _keyringDirectory;
     private readonly string _keyFilePath;
     private readonly string _legacyKeyFilePath;
+    private readonly ILogger? _logger;
     private readonly object _keyLock = new();
     private byte[]? _cachedAesKey;
 
-    public LocalSecretProtector(string storageDirectory)
+    public LocalSecretProtector(string storageDirectory, ILogger? logger = null)
     {
         if (string.IsNullOrWhiteSpace(storageDirectory))
         {
             throw new ArgumentException("Storage directory cannot be empty.", nameof(storageDirectory));
         }
 
-        _keyringDirectory = Path.Combine(storageDirectory, ".keyring");
-        _keyFilePath = Path.Combine(_keyringDirectory, "secret.key");
+        _logger = logger;
+        var overrideKeyPath = Environment.GetEnvironmentVariable(MasterKeyPathEnvVar)?.Trim();
+        if (!string.IsNullOrWhiteSpace(overrideKeyPath))
+        {
+            _keyFilePath = Path.GetFullPath(overrideKeyPath);
+            _keyringDirectory = Path.GetDirectoryName(_keyFilePath) ?? storageDirectory;
+        }
+        else
+        {
+            _keyringDirectory = Path.Combine(storageDirectory, ".keyring");
+            _keyFilePath = Path.Combine(_keyringDirectory, "secret.key");
+        }
+
         _legacyKeyFilePath = Path.Combine(storageDirectory, ".secret.key");
     }
 
@@ -97,6 +112,7 @@ public sealed class LocalSecretProtector
             }
             catch (Exception ex) when (ex is CryptographicException or FormatException)
             {
+                _logger?.Warning(ex, "Failed to decrypt DPAPI-protected local secret; returning empty value.");
                 return string.Empty;
             }
         }
@@ -108,6 +124,7 @@ public sealed class LocalSecretProtector
                 var combined = Convert.FromBase64String(storedValue[AesGcmPrefix.Length..]);
                 if (combined.Length < 28)
                 {
+                    _logger?.Warning("AES-GCM protected secret payload is truncated ({Length} bytes); returning empty value.", combined.Length);
                     return string.Empty;
                 }
 
@@ -123,6 +140,7 @@ public sealed class LocalSecretProtector
             }
             catch (Exception ex) when (ex is CryptographicException or FormatException)
             {
+                _logger?.Warning(ex, "Failed to decrypt AES-256-GCM local secret; check keyring file {KeyPath}.", _keyFilePath);
                 return string.Empty;
             }
         }

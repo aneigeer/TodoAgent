@@ -10,4 +10,10 @@
     <Deterministic>true</Deterministic>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
   </PropertyGroup>
+
+  <ItemGroup Condition="'$(DisableTodoAgentAnalyzers)' != 'true' AND '$(MSBuildProjectName)' != 'TodoAgent.Analyzers' AND '$(MSBuildProjectName)' != 'TodoAgent.Tests'">
+    <ProjectReference Include="$(MSBuildThisFileDirectory)src\TodoAgent.Analyzers\TodoAgent.Analyzers.csproj"
+                      OutputItemType="Analyzer"
+                      ReferenceOutputAssembly="false" />
+  </ItemGroup>
 </Project>

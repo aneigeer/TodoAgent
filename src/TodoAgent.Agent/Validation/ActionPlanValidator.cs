@@ -157,6 +157,23 @@ public sealed class ActionPlanValidator
                 }
             }
 
+            // Preload active task titles only when the plan proposes Create actions (idempotency guard against duplicate creates).
+            var existingActiveTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (parsedCandidates.Any(c => !c.Action.RequiresTargetTask))
+            {
+                var activeTasks = await _readRepository
+                    .QueryAsync(new TodoQuery(view: TodoViewFilter.All, limit: 200), DomainRules.GetLocalToday(_timeProvider), cancellationToken)
+                    .ConfigureAwait(false);
+                foreach (var activeTask in activeTasks)
+                {
+                    if (activeTask.IsActive && !string.IsNullOrWhiteSpace(activeTask.Title))
+                    {
+                        existingActiveTitles.Add(activeTask.Title.Trim());
+                    }
+                }
+            }
+
+            var seenCreateTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var validatedActions = new List<ProposedAction>(parsedCandidates.Count);
             var plannedStateByTask = new Dictionary<Guid, PlannedTaskState>();
             foreach (var (actionIdx, rawCandidate) in parsedCandidates)
@@ -198,6 +215,22 @@ public sealed class ActionPlanValidator
 
                 if (!candidate.RequiresTargetTask)
                 {
+                    var normalizedTitle = candidate.Title?.Trim() ?? string.Empty;
+                    if (!string.IsNullOrEmpty(normalizedTitle))
+                    {
+                        if (!seenCreateTitles.Add(normalizedTitle))
+                        {
+                            errors.Add($"actions[{actionIdx}]: Duplicate Create action for title '{normalizedTitle}' within the same plan.");
+                            continue;
+                        }
+
+                        if (existingActiveTitles.Contains(normalizedTitle))
+                        {
+                            errors.Add($"actions[{actionIdx}]: Active task '{normalizedTitle}' already exists (idempotency guard prevents duplicate creation).");
+                            continue;
+                        }
+                    }
+
                     validatedActions.Add(candidate);
                     continue;
                 }

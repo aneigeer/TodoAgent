@@ -31,7 +31,9 @@ public sealed record LlmCompletionRequest(
     IReadOnlyList<LlmToolDefinition> Tools,
     double Temperature = 0.2,
     bool ResponseFormatJsonObject = false,
-    IProgress<string>? OnStreamChunk = null);
+    IProgress<string>? OnStreamChunk = null,
+    string? ResponseJsonSchema = null,
+    string? ResponseSchemaName = null);
 
 public sealed record LlmUsage(
     int PromptTokens,

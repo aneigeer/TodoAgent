@@ -10,7 +10,7 @@ namespace TodoAgent.Infrastructure.Persistence;
 /// </summary>
 internal sealed class SqliteConnectionContext : IDisposable
 {
-    public const int CurrentSchemaVersion = 4;
+    public const int CurrentSchemaVersion = 5;
 
     private readonly string _connectionString;
     private readonly bool _isInMemory;
@@ -46,29 +46,31 @@ internal sealed class SqliteConnectionContext : IDisposable
 
             if (currentVersion < 1)
             {
-                await ApplyMigrationV1Async(connection, cancellationToken).ConfigureAwait(false);
-                await SetUserVersionAsync(connection, 1, cancellationToken).ConfigureAwait(false);
+                await RunTransactionalMigrationAsync(connection, 1, ApplyMigrationV1Async, cancellationToken).ConfigureAwait(false);
                 currentVersion = 1;
             }
 
             if (currentVersion < 2)
             {
-                await ApplyMigrationV2Async(connection, cancellationToken).ConfigureAwait(false);
-                await SetUserVersionAsync(connection, 2, cancellationToken).ConfigureAwait(false);
+                await RunTransactionalMigrationAsync(connection, 2, ApplyMigrationV2Async, cancellationToken).ConfigureAwait(false);
                 currentVersion = 2;
             }
 
             if (currentVersion < 3)
             {
-                await ApplyMigrationV3Async(connection, cancellationToken).ConfigureAwait(false);
-                await SetUserVersionAsync(connection, 3, cancellationToken).ConfigureAwait(false);
+                await RunTransactionalMigrationAsync(connection, 3, ApplyMigrationV3Async, cancellationToken).ConfigureAwait(false);
                 currentVersion = 3;
             }
 
             if (currentVersion < 4)
             {
-                await ApplyMigrationV4Async(connection, cancellationToken).ConfigureAwait(false);
-                await SetUserVersionAsync(connection, 4, cancellationToken).ConfigureAwait(false);
+                await RunTransactionalMigrationAsync(connection, 4, ApplyMigrationV4Async, cancellationToken).ConfigureAwait(false);
+                currentVersion = 4;
+            }
+
+            if (currentVersion < 5)
+            {
+                await RunTransactionalMigrationAsync(connection, 5, ApplyMigrationV5Async, cancellationToken).ConfigureAwait(false);
             }
         }, cancellationToken).ConfigureAwait(false);
 
@@ -137,17 +139,42 @@ internal sealed class SqliteConnectionContext : IDisposable
         return Convert.ToInt32(result, System.Globalization.CultureInfo.InvariantCulture);
     }
 
+    private static async Task RunTransactionalMigrationAsync(
+        SqliteConnection connection,
+        int targetVersion,
+        Func<SqliteConnection, SqliteTransaction, CancellationToken, Task> migrationAction,
+        CancellationToken cancellationToken)
+    {
+        await using var transaction = BeginImmediateTransaction(connection);
+        try
+        {
+            await migrationAction(connection, transaction, cancellationToken).ConfigureAwait(false);
+            await SetUserVersionAsync(connection, transaction, targetVersion, cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+    }
+
     private static async Task SetUserVersionAsync(
         SqliteConnection connection,
+        SqliteTransaction transaction,
         int version,
         CancellationToken cancellationToken)
     {
         await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = $"PRAGMA user_version = {version};";
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task ApplyMigrationV1Async(SqliteConnection connection, CancellationToken cancellationToken)
+    private static async Task ApplyMigrationV1Async(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        CancellationToken cancellationToken)
     {
         const string schemaSql = """
             CREATE TABLE IF NOT EXISTS todo_items (
@@ -236,23 +263,28 @@ internal sealed class SqliteConnectionContext : IDisposable
 
         await using (var cmd = connection.CreateCommand())
         {
+            cmd.Transaction = transaction;
             cmd.CommandText = schemaSql;
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        await EnsureColumnExistsAsync(connection, "todo_items", "assignee_id", "TEXT NULL", cancellationToken).ConfigureAwait(false);
-        await EnsureColumnExistsAsync(connection, "todo_items", "assignee_name", "TEXT NULL", cancellationToken).ConfigureAwait(false);
-        await EnsureColumnExistsAsync(connection, "todo_items", "assigned_by_id", "TEXT NULL", cancellationToken).ConfigureAwait(false);
-        await EnsureColumnExistsAsync(connection, "todo_items", "assigned_by_name", "TEXT NULL", cancellationToken).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, transaction, "todo_items", "assignee_id", "TEXT NULL", cancellationToken).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, transaction, "todo_items", "assignee_name", "TEXT NULL", cancellationToken).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, transaction, "todo_items", "assigned_by_id", "TEXT NULL", cancellationToken).ConfigureAwait(false);
+        await EnsureColumnExistsAsync(connection, transaction, "todo_items", "assigned_by_name", "TEXT NULL", cancellationToken).ConfigureAwait(false);
 
         await using var idxCmd = connection.CreateCommand();
+        idxCmd.Transaction = transaction;
         idxCmd.CommandText = "CREATE INDEX IF NOT EXISTS idx_todo_items_assignee_id ON todo_items (assignee_id);";
         await idxCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task ApplyMigrationV2Async(SqliteConnection connection, CancellationToken cancellationToken)
+    private static async Task ApplyMigrationV2Async(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        CancellationToken cancellationToken)
     {
-        await EnsureColumnExistsAsync(connection, "team_sync_sessions", "expires_at", "TEXT NULL", cancellationToken)
+        await EnsureColumnExistsAsync(connection, transaction, "team_sync_sessions", "expires_at", "TEXT NULL", cancellationToken)
             .ConfigureAwait(false);
 
         // Enforce case-insensitive unique member names and referential name sync triggers.
@@ -276,11 +308,15 @@ internal sealed class SqliteConnectionContext : IDisposable
             """;
 
         await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = v2Sql;
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task ApplyMigrationV3Async(SqliteConnection connection, CancellationToken cancellationToken)
+    private static async Task ApplyMigrationV3Async(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        CancellationToken cancellationToken)
     {
         const string v3Sql = """
             CREATE TABLE IF NOT EXISTS todo_embeddings (
@@ -314,55 +350,124 @@ internal sealed class SqliteConnectionContext : IDisposable
             """;
 
         await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = v3Sql;
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task ApplyMigrationV4Async(SqliteConnection connection, CancellationToken cancellationToken)
+    private static async Task ApplyMigrationV4Async(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        CancellationToken cancellationToken)
     {
         // Upgrade todo_embeddings to composite primary key (task_id, model) so multiple embedding models coexist cleanly.
-        await using var transaction = BeginImmediateTransaction(connection);
-        try
+        const string v4Sql = """
+            CREATE TABLE IF NOT EXISTS todo_embeddings_v4 (
+                task_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                dimensions INTEGER NOT NULL,
+                vector_blob BLOB NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (task_id, model),
+                FOREIGN KEY (task_id) REFERENCES todo_items(id) ON DELETE CASCADE
+            );
+
+            INSERT OR REPLACE INTO todo_embeddings_v4 (task_id, model, content_hash, dimensions, vector_blob, updated_at)
+            SELECT task_id, model, content_hash, dimensions, vector_blob, updated_at
+            FROM todo_embeddings;
+
+            DROP TABLE todo_embeddings;
+            ALTER TABLE todo_embeddings_v4 RENAME TO todo_embeddings;
+
+            CREATE INDEX IF NOT EXISTS idx_todo_embeddings_model
+                ON todo_embeddings (model);
+            """;
+
+        await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = v4Sql;
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task ApplyMigrationV5Async(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        // v5: durable sync_revisions, indexed todo_tags, and CJK/token bigram FTS5 index for 2-char Chinese & mixed short-token BM25 search.
+        const string v5Sql = """
+            CREATE TABLE IF NOT EXISTS sync_revisions (
+                scope_key TEXT PRIMARY KEY NOT NULL,
+                revision INTEGER NOT NULL
+            );
+
+            INSERT OR IGNORE INTO sync_revisions (scope_key, revision) VALUES ('global', 1);
+            INSERT OR IGNORE INTO sync_revisions (scope_key, revision) VALUES ('roster', 1);
+
+            CREATE TABLE IF NOT EXISTS todo_tags (
+                task_id TEXT NOT NULL,
+                tag_lower TEXT NOT NULL,
+                PRIMARY KEY (task_id, tag_lower),
+                FOREIGN KEY (task_id) REFERENCES todo_items(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_todo_tags_tag_lower
+                ON todo_tags (tag_lower);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS todo_items_fts_bigrams USING fts5(
+                task_id UNINDEXED,
+                title_tokens,
+                notes_tokens,
+                tags_tokens,
+                tokenize='unicode61'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_agent_runs_status_updated
+                ON agent_runs (status, updated_at DESC);
+            """;
+
+        await using (var cmd = connection.CreateCommand())
         {
-            const string v4Sql = """
-                CREATE TABLE IF NOT EXISTS todo_embeddings_v4 (
-                    task_id TEXT NOT NULL,
-                    model TEXT NOT NULL,
-                    content_hash TEXT NOT NULL,
-                    dimensions INTEGER NOT NULL,
-                    vector_blob BLOB NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY (task_id, model),
-                    FOREIGN KEY (task_id) REFERENCES todo_items(id) ON DELETE CASCADE
-                );
-
-                INSERT OR REPLACE INTO todo_embeddings_v4 (task_id, model, content_hash, dimensions, vector_blob, updated_at)
-                SELECT task_id, model, content_hash, dimensions, vector_blob, updated_at
-                FROM todo_embeddings;
-
-                DROP TABLE todo_embeddings;
-                ALTER TABLE todo_embeddings_v4 RENAME TO todo_embeddings;
-
-                CREATE INDEX IF NOT EXISTS idx_todo_embeddings_model
-                    ON todo_embeddings (model);
-                """;
-
-            await using var cmd = connection.CreateCommand();
             cmd.Transaction = transaction;
-            cmd.CommandText = v4Sql;
+            cmd.CommandText = v5Sql;
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch
+
+        // Backfill todo_tags and todo_items_fts_bigrams for any existing rows upgraded from v4.
+        var existingRows = new List<(string Id, string Title, string Notes, string TagsJson)>();
+        await using (var selCmd = connection.CreateCommand())
         {
-            await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-            throw;
+            selCmd.Transaction = transaction;
+            selCmd.CommandText = "SELECT id, title, notes, tags_json FROM todo_items";
+            await using var reader = await selCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                existingRows.Add((
+                    reader.GetString(0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    reader.GetString(3)));
+            }
+        }
+
+        foreach (var row in existingRows)
+        {
+            var tags = System.Text.Json.JsonSerializer.Deserialize<List<string>>(row.TagsJson) ?? [];
+            await SqliteTodoTaskStore.SyncNormalizedTagsAndBigramsAsync(
+                connection,
+                transaction,
+                row.Id,
+                row.Title,
+                row.Notes,
+                tags,
+                cancellationToken).ConfigureAwait(false);
         }
     }
 
     private static async Task EnsureColumnExistsAsync(
         SqliteConnection connection,
+        SqliteTransaction transaction,
         string tableName,
         string columnName,
         string columnDef,
@@ -371,6 +476,7 @@ internal sealed class SqliteConnectionContext : IDisposable
         var existingColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         await using (var pragmaCmd = connection.CreateCommand())
         {
+            pragmaCmd.Transaction = transaction;
             pragmaCmd.CommandText = $"PRAGMA table_info({tableName});";
             await using var reader = await pragmaCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -385,6 +491,7 @@ internal sealed class SqliteConnectionContext : IDisposable
         }
 
         await using var alterCmd = connection.CreateCommand();
+        alterCmd.Transaction = transaction;
         alterCmd.CommandText = $"ALTER TABLE {tableName} ADD COLUMN {columnName} {columnDef};";
         await alterCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }

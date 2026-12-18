@@ -90,6 +90,11 @@ public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStor
         CancellationToken cancellationToken = default) =>
         _tasks.ListTasksByAssigneeAsync(assigneeId, cancellationToken);
 
+    internal Task<IReadOnlyList<SqliteTodoTaskStore.TaskSearchIndexHeader>> ListTaskIndexHeadersAsync(
+        bool includeArchived,
+        CancellationToken cancellationToken = default) =>
+        _tasks.ListTaskIndexHeadersAsync(includeArchived, cancellationToken);
+
     internal Task<IReadOnlyList<TodoItem>> ListSearchCandidatesAsync(
         bool includeArchived,
         int maxCount = 500,
@@ -181,6 +186,25 @@ public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStor
         CancellationToken cancellationToken = default) =>
         _team.AtomicJoinSubordinateAsync(requestedName, skills, deviceCredentialHash, sessionTokenHash, now, expiresAt, cancellationToken);
 
+    public Task<AtomicTaskUpdateResult> AtomicUpdateTaskAsync(
+        Guid actorMemberId,
+        string actorMemberName,
+        TodoItem incoming,
+        DateTimeOffset? expectedUpdatedAt,
+        DateTimeOffset serverNow,
+        CancellationToken cancellationToken = default) =>
+        _team.AtomicUpdateTaskAsync(actorMemberId, actorMemberName, incoming, expectedUpdatedAt, serverNow, cancellationToken);
+
+    public Task<long> AdvanceSyncRevisionAsync(
+        Guid? affectedAssigneeId = null,
+        CancellationToken cancellationToken = default) =>
+        _team.AdvanceSyncRevisionAsync(affectedAssigneeId, cancellationToken);
+
+    public Task<long> GetEffectiveMemberRevisionAsync(
+        Guid memberId,
+        CancellationToken cancellationToken = default) =>
+        _team.GetEffectiveMemberRevisionAsync(memberId, cancellationToken);
+
     public Task<(IReadOnlyList<UndoBatch> UndoStack, IReadOnlyList<UndoBatch> RedoStack)> LoadUndoHistoryAsync(
         CancellationToken cancellationToken = default) =>
         _transactions.LoadUndoHistoryAsync(cancellationToken);
@@ -217,6 +241,17 @@ public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStor
 
     public Task ClearPendingAgentRunsAsync(CancellationToken cancellationToken = default) =>
         _transactions.ClearPendingAgentRunsAsync(cancellationToken);
+
+    public Task MarkPendingAgentRunsAsync(
+        string finalStatus,
+        DateTimeOffset now,
+        CancellationToken cancellationToken = default) =>
+        _transactions.MarkPendingAgentRunsAsync(finalStatus, now, cancellationToken);
+
+    public Task<IReadOnlyList<PersistedAgentRun>> ListRecentRunsAsync(
+        int limit = 20,
+        CancellationToken cancellationToken = default) =>
+        _transactions.ListRecentRunsAsync(limit, cancellationToken);
 
     public void Dispose() => _context.Dispose();
 }

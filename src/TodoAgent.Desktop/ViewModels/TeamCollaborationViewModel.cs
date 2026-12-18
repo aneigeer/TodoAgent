@@ -231,10 +231,14 @@ public sealed partial class TeamCollaborationViewModel : ObservableObject, IDisp
             });
     }
 
-    public void StopEndpointsAndResetPersona()
+    public async Task StopEndpointsAndResetPersonaAsync()
     {
         _syncClient?.Disconnect();
-        _syncHost?.Stop();
+        if (_syncHost is not null)
+        {
+            await _syncHost.StopAsync().ConfigureAwait(true);
+        }
+
         UpdateSyncStatusIndicators();
         IsLeaderUnlocked = false;
         SelectedMemberFilter = null;

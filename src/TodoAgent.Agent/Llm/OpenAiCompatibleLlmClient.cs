@@ -42,6 +42,13 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
 
     public string ModelName => _options.Model;
 
+    private enum ResponseFormatMode
+    {
+        None = 0,
+        JsonObject = 1,
+        JsonSchema = 2,
+    }
+
     public async Task<LlmCompletionResponse> CompleteAsync(
         LlmCompletionRequest request,
         CancellationToken cancellationToken = default)
@@ -50,15 +57,20 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
 
         var endpoint = BuildEndpoint(_options.BaseUrl);
         var maxRetries = Math.Clamp(_options.MaxTransientRetries, 0, 5);
-        var useJsonResponseFormat = request.ResponseFormatJsonObject && request.Tools.Count == 0;
+        var formatMode = request.Tools.Count == 0
+            ? !string.IsNullOrWhiteSpace(request.ResponseJsonSchema)
+                ? ResponseFormatMode.JsonSchema
+                : request.ResponseFormatJsonObject
+                    ? ResponseFormatMode.JsonObject
+                    : ResponseFormatMode.None
+            : ResponseFormatMode.None;
         var useStreaming = request.OnStreamChunk is not null;
         var useStreamOptions = useStreaming;
-        var retriedWithoutResponseFormat = false;
         var retriedWithoutStreamOptions = false;
 
         for (var attempt = 0; ; attempt++)
         {
-            var payload = BuildPayload(request, useJsonResponseFormat, useStreaming, useStreamOptions);
+            var payload = BuildPayload(request, formatMode, useStreaming, useStreamOptions);
             using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint)
             {
                 Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json"),
@@ -109,13 +121,20 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
                 {
                     if (useStreaming && IsEventStreamResponse(response))
                     {
+                        var emittedAnyChunk = false;
                         try
                         {
-                            return await ParseSseStreamAsync(response, _options.Model, request.OnStreamChunk!, timeoutCts.Token, cancellationToken)
-                                .ConfigureAwait(false);
+                            return await ParseSseStreamAsync(
+                                response,
+                                _options.Model,
+                                request.OnStreamChunk!,
+                                () => emittedAnyChunk = true,
+                                timeoutCts.Token,
+                                cancellationToken).ConfigureAwait(false);
                         }
-                        catch (TimeoutException) when (attempt < maxRetries && !cancellationToken.IsCancellationRequested)
+                        catch (TimeoutException) when (!emittedAnyChunk && attempt < maxRetries && !cancellationToken.IsCancellationRequested)
                         {
+                            // Safe to retry ONLY before any partial text has been emitted to the UI (prevents duplicate dirty output).
                             var delay = ComputeRetryDelay(retryAfter: null, attempt);
                             await _delayAsync(delay, cancellationToken).ConfigureAwait(false);
                             continue;
@@ -178,14 +197,25 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
                     continue;
                 }
 
-                // Gracefully downgrade if a third-party OpenAI-compatible gateway rejects response_format.
-                if (useJsonResponseFormat
-                    && !retriedWithoutResponseFormat
+                // Cascade downgrade Structured Outputs on 400: json_schema -> json_object -> plain text.
+                if (formatMode == ResponseFormatMode.JsonSchema
+                    && response.StatusCode == HttpStatusCode.BadRequest
+                    && (errorBody.Contains("json_schema", StringComparison.OrdinalIgnoreCase)
+                        || errorBody.Contains("response_format", StringComparison.OrdinalIgnoreCase)
+                        || errorBody.Contains("schema", StringComparison.OrdinalIgnoreCase)))
+                {
+                    formatMode = request.ResponseFormatJsonObject
+                        ? ResponseFormatMode.JsonObject
+                        : ResponseFormatMode.None;
+                    attempt--;
+                    continue;
+                }
+
+                if (formatMode == ResponseFormatMode.JsonObject
                     && response.StatusCode == HttpStatusCode.BadRequest
                     && errorBody.Contains("response_format", StringComparison.OrdinalIgnoreCase))
                 {
-                    useJsonResponseFormat = false;
-                    retriedWithoutResponseFormat = true;
+                    formatMode = ResponseFormatMode.None;
                     attempt--;
                     continue;
                 }
@@ -258,7 +288,7 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
 
     private JsonObject BuildPayload(
         LlmCompletionRequest request,
-        bool useJsonResponseFormat,
+        ResponseFormatMode formatMode,
         bool useStreaming,
         bool useStreamOptions)
     {
@@ -351,7 +381,21 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
             root["tools"] = toolsArray;
             root["tool_choice"] = "auto";
         }
-        else if (useJsonResponseFormat)
+        else if (formatMode == ResponseFormatMode.JsonSchema && !string.IsNullOrWhiteSpace(request.ResponseJsonSchema))
+        {
+            var schemaNode = JsonNode.Parse(request.ResponseJsonSchema) ?? new JsonObject();
+            root["response_format"] = new JsonObject
+            {
+                ["type"] = "json_schema",
+                ["json_schema"] = new JsonObject
+                {
+                    ["name"] = string.IsNullOrWhiteSpace(request.ResponseSchemaName) ? "structured_output" : request.ResponseSchemaName,
+                    ["strict"] = false,
+                    ["schema"] = schemaNode,
+                },
+            };
+        }
+        else if (formatMode == ResponseFormatMode.JsonObject)
         {
             root["response_format"] = new JsonObject
             {
@@ -375,6 +419,7 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
         HttpResponseMessage response,
         string fallbackModel,
         IProgress<string> onStreamChunk,
+        Action markChunkEmitted,
         CancellationToken timeoutToken,
         CancellationToken callerToken)
     {
@@ -446,6 +491,7 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
                             if (!string.IsNullOrEmpty(chunk))
                             {
                                 contentBuilder.Append(chunk);
+                                markChunkEmitted();
                                 onStreamChunk.Report(chunk);
                             }
                         }

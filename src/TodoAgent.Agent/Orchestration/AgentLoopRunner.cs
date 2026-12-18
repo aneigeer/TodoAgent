@@ -10,6 +10,17 @@ using TodoAgent.Domain.Team;
 
 namespace TodoAgent.Agent.Orchestration;
 
+internal enum AgentLoopState
+{
+    PrepareTurn = 0,
+    InvokeLlm = 1,
+    ExecuteTools = 2,
+    ValidatePlan = 3,
+    ScheduleRepair = 4,
+    Completed = 5,
+    Failed = 6,
+}
+
 internal sealed record AgentLoopRequest(
     ILlmClient Client,
     ActionPlanValidator Validator,
@@ -35,10 +46,11 @@ internal sealed record AgentLoopRequest(
     Func<IReadOnlyList<string>, string>? RepairPromptBuilder = null);
 
 /// <summary>
-/// Production-hardened bounded LLM orchestration loop shared by planning, meeting extraction, and team delegation.
-/// Enforces global wall-clock &amp; token budgets, per-round tool call caps, parallel read-only tool execution,
-/// context window trimming, OpenTelemetry ActivitySource/Meter instrumentation, accurate token-estimation flags,
-/// and unified error capture (including JsonException, KeyNotFoundException, and DbException).
+/// Explicit finite-state-machine LLM orchestration runtime shared by planning, meeting extraction, and delegation:
+/// <c>PrepareTurn -&gt; InvokeLlm -&gt; (ExecuteTools -&gt; PrepareTurn)* -&gt; ValidatePlan -&gt; (ScheduleRepair -&gt; PrepareTurn)* -&gt; Completed | Failed</c>.
+/// Enforces pre-flight CJK/JSON-aware token budgets, protocol-atomic context trimming with single-payload truncation,
+/// Structured Outputs JSON Schema with automatic fallback, parallel read-only tool calls, and OpenTelemetry
+/// <c>gen_ai.*</c> spans &amp; metrics.
 /// </summary>
 internal static class AgentLoopRunner
 {
@@ -48,293 +60,59 @@ internal static class AgentLoopRunner
         AgentLoopRequest config,
         CancellationToken cancellationToken)
     {
-        using var rootActivity = AgentTelemetry.ActivitySource.StartActivity("agent.run");
-        rootActivity?.SetTag("agent.mode", config.Client.ModeName);
-        rootActivity?.SetTag("agent.model", config.Client.ModelName);
-
-        var totalSw = Stopwatch.StartNew();
-        var steps = new List<AgentTraceStep>();
-        var stepNumber = 1;
-        var retryCount = 0;
-        var promptTokens = 0;
-        var completionTokens = 0;
-        var anyTokensEstimated = false;
-        var activeModel = config.Client.ModelName;
+        using var rootActivity = AgentTelemetry.ActivitySource.StartActivity("gen_ai.agent.run");
+        rootActivity?.SetTag("gen_ai.system", config.Client.ModeName);
+        rootActivity?.SetTag("gen_ai.request.model", config.Client.ModelName);
+        rootActivity?.SetTag("todoagent.prompt_version", PromptRegistry.CurrentPromptVersion);
 
         var maxDuration = config.Options.MaxTotalDuration is { } d && d > TimeSpan.Zero
             ? d
             : DefaultMaxTotalDuration;
-        var maxToolCallsPerRound = Math.Max(1, config.Options.MaxToolCallsPerRound);
-        var maxTotalTokens = Math.Max(512, config.Options.MaxTotalTokens);
-        var maxContextChars = Math.Max(2_000, config.Options.MaxContextChars);
 
         using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budgetCts.CancelAfter(maxDuration);
-        var runToken = budgetCts.Token;
 
-        AgentTrace BuildTrace() => new(
-            ModeName: config.Client.ModeName,
-            ModelName: activeModel,
-            TotalDurationMs: totalSw.ElapsedMilliseconds,
-            RetryCount: retryCount,
-            EstimatedPromptTokens: promptTokens,
-            EstimatedCompletionTokens: completionTokens,
-            TokensAreEstimated: anyTokensEstimated,
-            Steps: steps);
+        var ctx = new LoopContext(config, budgetCts.Token, maxDuration);
 
         try
         {
-            var toolRounds = 0;
-            IReadOnlyList<string> lastErrors = [];
-
-            while (true)
+            while (ctx.State is not (AgentLoopState.Completed or AgentLoopState.Failed))
             {
-                runToken.ThrowIfCancellationRequested();
-
-                if (promptTokens + completionTokens > maxTotalTokens)
+                ctx.RunToken.ThrowIfCancellationRequested();
+                ctx.State = ctx.State switch
                 {
-                    totalSw.Stop();
-                    steps.Add(new AgentTraceStep(
-                        stepNumber,
-                        AgentTraceStepKind.Error,
-                        "TokenBudgetExceeded",
-                        0,
-                        $"Used={promptTokens + completionTokens}, Budget={maxTotalTokens}",
-                        "Aborted run to enforce global token budget",
-                        Succeeded: false));
-                    return AgentRunResult.Failure(
-                        $"Agent execution halted: token budget ({maxTotalTokens}) exceeded.",
-                        BuildTrace());
-                }
-
-                var trimmedCount = TrimContextWindowIfNeeded(config.Messages, maxContextChars);
-                if (trimmedCount > 0)
-                {
-                    steps.Add(new AgentTraceStep(
-                        stepNumber++,
-                        AgentTraceStepKind.Validation,
-                        "ContextWindowTrim",
-                        0,
-                        $"Budget={maxContextChars} chars",
-                        $"Trimmed {trimmedCount} older intermediate message(s)",
-                        Succeeded: true));
-                }
-
-                var allowTools = config.ReadTools is not null && toolRounds < config.Options.MaxToolRounds;
-                var tools = allowTools ? config.ReadTools!.Definitions : [];
-                var request = new LlmCompletionRequest(
-                    Messages: config.Messages,
-                    Tools: tools,
-                    Temperature: config.Temperature,
-                    ResponseFormatJsonObject: tools.Count == 0,
-                    OnStreamChunk: config.OnStreamChunk);
-
-                using var llmActivity = AgentTelemetry.ActivitySource.StartActivity("agent.llm_call");
-                var llmSw = Stopwatch.StartNew();
-                var response = await config.Client.CompleteAsync(request, runToken).ConfigureAwait(false);
-                llmSw.Stop();
-
-                AgentTelemetry.LlmRequestsTotal.Add(1, new KeyValuePair<string, object?>("model", activeModel));
-
-                activeModel = string.IsNullOrWhiteSpace(response.ModelName) ? activeModel : response.ModelName;
-                if (response.Usage is not null)
-                {
-                    promptTokens += response.Usage.PromptTokens;
-                    completionTokens += response.Usage.CompletionTokens;
-                    anyTokensEstimated |= response.Usage.IsEstimated;
-                    AgentTelemetry.LlmTokensTotal.Add(
-                        response.Usage.PromptTokens + response.Usage.CompletionTokens,
-                        new KeyValuePair<string, object?>("model", activeModel));
-                }
-                else
-                {
-                    var estPrompt = EstimateMessageTokens(config.Messages);
-                    var estCompletion = EstimateTextTokens(response.Content ?? string.Empty);
-                    promptTokens += estPrompt;
-                    completionTokens += estCompletion;
-                    anyTokensEstimated = true;
-                    AgentTelemetry.LlmTokensTotal.Add(
-                        estPrompt + estCompletion,
-                        new KeyValuePair<string, object?>("model", activeModel));
-                }
-
-                llmActivity?.SetTag("llm.duration_ms", llmSw.ElapsedMilliseconds);
-                llmActivity?.SetTag("llm.tool_calls", response.ToolCalls.Count);
-
-                if (response.HasToolCalls && allowTools && config.ReadTools is not null)
-                {
-                    toolRounds++;
-                    var acceptedCalls = response.ToolCalls.Take(maxToolCallsPerRound).ToList();
-                    var droppedCalls = response.ToolCalls.Skip(maxToolCallsPerRound).ToList();
-
-                    steps.Add(new AgentTraceStep(
-                        stepNumber++,
-                        AgentTraceStepKind.LlmCall,
-                        $"{config.ToolRoundStepPrefix}{toolRounds})",
-                        llmSw.ElapsedMilliseconds,
-                        $"Messages={config.Messages.Count}",
-                        droppedCalls.Count == 0
-                            ? $"Requested {acceptedCalls.Count} tool call(s): {string.Join(", ", acceptedCalls.Select(t => t.Name))}"
-                            : $"Requested {response.ToolCalls.Count} tool call(s), capped at {maxToolCallsPerRound}",
-                        Succeeded: true));
-
-                    config.Messages.Add(new LlmMessage(
-                        LlmRole.Assistant,
-                        response.Content,
-                        response.ToolCalls,
-                        ReasoningContent: response.ReasoningContent));
-
-                    // Execute all accepted read-only tools concurrently via Task.WhenAll.
-                    var toolTasks = acceptedCalls.Select(async toolCall =>
-                    {
-                        using var toolActivity = AgentTelemetry.ActivitySource.StartActivity($"agent.tool.{toolCall.Name}");
-                        var toolSw = Stopwatch.StartNew();
-                        var toolResult = await config.ReadTools.ExecuteAsync(toolCall, runToken).ConfigureAwait(false);
-                        toolSw.Stop();
-                        AgentTelemetry.ToolCallsTotal.Add(1, new KeyValuePair<string, object?>("tool", toolCall.Name));
-                        return (toolCall, toolResult, toolSw.ElapsedMilliseconds);
-                    }).ToArray();
-
-                    var toolOutcomes = await Task.WhenAll(toolTasks).ConfigureAwait(false);
-                    foreach (var (toolCall, toolResult, elapsedMs) in toolOutcomes)
-                    {
-                        steps.Add(new AgentTraceStep(
-                            stepNumber++,
-                            AgentTraceStepKind.ToolCall,
-                            toolCall.Name,
-                            elapsedMs,
-                            Truncate(toolCall.ArgumentsJson, 120),
-                            toolResult.OutputSummary,
-                            Succeeded: toolResult.Succeeded));
-
-                        config.Messages.Add(new LlmMessage(
-                            Role: LlmRole.Tool,
-                            Content: toolResult.JsonPayload,
-                            ToolCallId: toolCall.Id,
-                            ToolName: toolCall.Name));
-                    }
-
-                    foreach (var dropped in droppedCalls)
-                    {
-                        var errJson = JsonSerializer.Serialize(new
-                        {
-                            error = $"Exceeded per-round tool call limit ({maxToolCallsPerRound}).",
-                        });
-                        steps.Add(new AgentTraceStep(
-                            stepNumber++,
-                            AgentTraceStepKind.ToolCall,
-                            dropped.Name,
-                            0,
-                            Truncate(dropped.ArgumentsJson, 120),
-                            $"Skipped: per-round cap ({maxToolCallsPerRound}) exceeded",
-                            Succeeded: false));
-                        config.Messages.Add(new LlmMessage(
-                            Role: LlmRole.Tool,
-                            Content: errJson,
-                            ToolCallId: dropped.Id,
-                            ToolName: dropped.Name));
-                    }
-
-                    continue;
-                }
-
-                var inputSummary = string.IsNullOrEmpty(config.PlanInputSummary)
-                    ? $"Messages={config.Messages.Count}"
-                    : config.PlanInputSummary;
-
-                steps.Add(new AgentTraceStep(
-                    stepNumber++,
-                    AgentTraceStepKind.LlmCall,
-                    retryCount == 0 ? config.PlanStepName : $"LLM Repair Attempt #{retryCount}",
-                    llmSw.ElapsedMilliseconds,
-                    inputSummary,
-                    $"Received {(response.Content?.Length ?? 0)} chars",
-                    Succeeded: !string.IsNullOrWhiteSpace(response.Content)));
-
-                var valSw = Stopwatch.StartNew();
-                var validation = await config.Validator
-                    .ValidateAsync(response.Content, runToken, delegatingLeader: config.DelegatingLeader)
-                    .ConfigureAwait(false);
-                valSw.Stop();
-
-                var guardErrors = new List<string>(validation.Errors);
-                if (validation.IsValid && validation.Plan is not null && config.ExtraPlanGuard is not null)
-                {
-                    var extraErrors = config.ExtraPlanGuard(validation.Plan);
-                    if (extraErrors.Count > 0)
-                    {
-                        guardErrors.AddRange(extraErrors);
-                    }
-                }
-
-                if (validation.IsValid && validation.Plan is not null && guardErrors.Count == 0)
-                {
-                    if (config.RejectEmptyActions && validation.Plan.Actions.Count == 0)
-                    {
-                        totalSw.Stop();
-                        return AgentRunResult.Failure(
-                            config.EmptyActionsMessage ?? "No actionable items were produced.",
-                            BuildTrace());
-                    }
-
-                    steps.Add(new AgentTraceStep(
-                        stepNumber++,
-                        AgentTraceStepKind.Validation,
-                        "ActionPlanValidator",
-                        valSw.ElapsedMilliseconds,
-                        config.ValidationInputSummary,
-                        $"Passed ({validation.Plan.Actions.Count} {config.ValidationPassedNoun})",
-                        Succeeded: true));
-
-                    totalSw.Stop();
-                    AgentTelemetry.AgentRunDurationMs.Record(totalSw.ElapsedMilliseconds);
-                    return AgentRunResult.Success(validation.Plan, BuildTrace());
-                }
-
-                lastErrors = guardErrors;
-                steps.Add(new AgentTraceStep(
-                    stepNumber++,
-                    AgentTraceStepKind.Validation,
-                    "ActionPlanValidator",
-                    valSw.ElapsedMilliseconds,
-                    config.ValidationInputSummary,
-                    $"Blocked ({guardErrors.Count} error(s)): {Truncate(string.Join("; ", guardErrors), 180)}",
-                    Succeeded: false));
-
-                if (retryCount >= config.Options.MaxValidationRetries)
-                {
-                    totalSw.Stop();
-                    AgentTelemetry.AgentRunDurationMs.Record(totalSw.ElapsedMilliseconds);
-                    var failureMessage = config.IncludeRetryCountInMaxFailure
-                        ? $"{config.MaxRetriesFailurePrefix} after {retryCount} retries: {string.Join(" | ", lastErrors)}"
-                        : $"{config.MaxRetriesFailurePrefix}{string.Join(" | ", lastErrors)}";
-                    return AgentRunResult.Failure(failureMessage, BuildTrace(), lastErrors);
-                }
-
-                retryCount++;
-                AgentTelemetry.LlmRetriesTotal.Add(1, new KeyValuePair<string, object?>("model", activeModel));
-                var repairPrompt = config.RepairPromptBuilder is not null
-                    ? config.RepairPromptBuilder(guardErrors)
-                    : BuildDefaultRepairPrompt(guardErrors);
-
-                steps.Add(new AgentTraceStep(
-                    stepNumber++,
-                    AgentTraceStepKind.Retry,
-                    $"Retry #{retryCount}",
-                    DurationMs: 0,
-                    $"Feeding {guardErrors.Count} validation error(s) back to LLM",
-                    config.RetryOutputSummary,
-                    Succeeded: true));
-
-                config.Messages.Add(new LlmMessage(LlmRole.Assistant, response.Content ?? string.Empty));
-                config.Messages.Add(new LlmMessage(LlmRole.User, repairPrompt));
+                    AgentLoopState.PrepareTurn => ExecutePrepareTurn(ctx),
+                    AgentLoopState.InvokeLlm => await ExecuteInvokeLlmAsync(ctx).ConfigureAwait(false),
+                    AgentLoopState.ExecuteTools => await ExecuteToolsAsync(ctx).ConfigureAwait(false),
+                    AgentLoopState.ValidatePlan => await ExecuteValidatePlanAsync(ctx).ConfigureAwait(false),
+                    AgentLoopState.ScheduleRepair => ExecuteScheduleRepair(ctx),
+                    _ => AgentLoopState.Failed,
+                };
             }
+
+            ctx.TotalSw.Stop();
+            rootActivity?.SetTag("gen_ai.usage.input_tokens", ctx.PromptTokens);
+            rootActivity?.SetTag("gen_ai.usage.output_tokens", ctx.CompletionTokens);
+            rootActivity?.SetTag("todoagent.state_transitions", ctx.TransitionCount);
+            AgentTelemetry.AgentRunDurationMs.Record(ctx.TotalSw.ElapsedMilliseconds);
+
+            if (ctx.State == AgentLoopState.Completed && ctx.ValidatedPlan is not null)
+            {
+                return AgentRunResult.Success(ctx.ValidatedPlan, ctx.BuildTrace());
+            }
+
+            rootActivity?.SetStatus(ActivityStatusCode.Error, ctx.FailureMessage ?? "Agent run failed");
+            return AgentRunResult.Failure(
+                ctx.FailureMessage ?? "Agent execution failed.",
+                ctx.BuildTrace(),
+                ctx.LastErrors);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            totalSw.Stop();
-            steps.Add(new AgentTraceStep(
-                stepNumber,
+            ctx.TotalSw.Stop();
+            rootActivity?.SetStatus(ActivityStatusCode.Error, "Cancelled");
+            ctx.Steps.Add(new AgentTraceStep(
+                ctx.StepNumber,
                 AgentTraceStepKind.Error,
                 "Cancelled",
                 0,
@@ -342,13 +120,14 @@ internal static class AgentLoopRunner
                 "Execution stopped before applying any changes",
                 Succeeded: false));
 
-            return AgentRunResult.Failure(config.CancelledMessage, BuildTrace());
+            return AgentRunResult.Failure(config.CancelledMessage, ctx.BuildTrace());
         }
         catch (OperationCanceledException) when (budgetCts.IsCancellationRequested)
         {
-            totalSw.Stop();
-            steps.Add(new AgentTraceStep(
-                stepNumber,
+            ctx.TotalSw.Stop();
+            rootActivity?.SetStatus(ActivityStatusCode.Error, "TimeBudgetExceeded");
+            ctx.Steps.Add(new AgentTraceStep(
+                ctx.StepNumber,
                 AgentTraceStepKind.Error,
                 "TimeBudgetExceeded",
                 0,
@@ -358,13 +137,14 @@ internal static class AgentLoopRunner
 
             return AgentRunResult.Failure(
                 $"{config.FailureMessagePrefix}global execution timeout ({maxDuration.TotalSeconds:F0}s) exceeded.",
-                BuildTrace());
+                ctx.BuildTrace());
         }
         catch (Exception ex) when (ex is JsonException or KeyNotFoundException or TimeoutException or HttpRequestException or InvalidOperationException or DbException)
         {
-            totalSw.Stop();
-            steps.Add(new AgentTraceStep(
-                stepNumber,
+            ctx.TotalSw.Stop();
+            rootActivity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+            ctx.Steps.Add(new AgentTraceStep(
+                ctx.StepNumber,
                 AgentTraceStepKind.Error,
                 ex.GetType().Name,
                 0,
@@ -372,42 +152,357 @@ internal static class AgentLoopRunner
                 Truncate(ex.Message, 200),
                 Succeeded: false));
 
-            return AgentRunResult.Failure($"{config.FailureMessagePrefix}{ex.Message}", BuildTrace());
+            return AgentRunResult.Failure($"{config.FailureMessagePrefix}{ex.Message}", ctx.BuildTrace());
         }
+    }
+
+    private static AgentLoopState ExecutePrepareTurn(LoopContext ctx)
+    {
+        ctx.TransitionCount++;
+
+        var trimmedCount = TrimContextWindowIfNeeded(ctx.Config.Messages, ctx.MaxContextChars);
+        if (trimmedCount > 0)
+        {
+            ctx.Steps.Add(new AgentTraceStep(
+                ctx.StepNumber++,
+                AgentTraceStepKind.Validation,
+                "ContextWindowTrim",
+                0,
+                $"Budget={ctx.MaxContextChars} chars",
+                $"Trimmed/truncated {trimmedCount} context message(s)",
+                Succeeded: true));
+        }
+
+        // Pre-flight token budget check: estimate upcoming prompt BEFORE incurring an over-budget API call.
+        var estimatedNextPrompt = TokenEstimator.EstimateMessages(ctx.Config.Messages);
+        if (ctx.PromptTokens + ctx.CompletionTokens > ctx.MaxTotalTokens
+            || (ctx.PromptTokens + ctx.CompletionTokens > 0
+                && ctx.PromptTokens + ctx.CompletionTokens + estimatedNextPrompt > ctx.MaxTotalTokens))
+        {
+            ctx.Steps.Add(new AgentTraceStep(
+                ctx.StepNumber,
+                AgentTraceStepKind.Error,
+                "TokenBudgetExceeded",
+                0,
+                $"Used={ctx.PromptTokens + ctx.CompletionTokens}, NextEst={estimatedNextPrompt}, Budget={ctx.MaxTotalTokens}",
+                "Aborted pre-flight to enforce global token budget",
+                Succeeded: false));
+            ctx.FailureMessage = $"Agent execution halted: token budget ({ctx.MaxTotalTokens}) exceeded.";
+            return AgentLoopState.Failed;
+        }
+
+        return AgentLoopState.InvokeLlm;
+    }
+
+    private static async Task<AgentLoopState> ExecuteInvokeLlmAsync(LoopContext ctx)
+    {
+        ctx.TransitionCount++;
+
+        var allowTools = ctx.Config.ReadTools is not null && ctx.ToolRounds < ctx.Config.Options.MaxToolRounds;
+        var tools = allowTools ? ctx.Config.ReadTools!.Definitions : [];
+        var request = new LlmCompletionRequest(
+            Messages: ctx.Config.Messages,
+            Tools: tools,
+            Temperature: ctx.Config.Temperature,
+            ResponseFormatJsonObject: tools.Count == 0,
+            OnStreamChunk: ctx.Config.OnStreamChunk,
+            ResponseJsonSchema: tools.Count == 0 ? PromptRegistry.ActionPlanJsonSchema : null,
+            ResponseSchemaName: tools.Count == 0 ? PromptRegistry.ActionPlanSchemaName : null);
+
+        using var llmActivity = AgentTelemetry.ActivitySource.StartActivity("gen_ai.chat.completion");
+        llmActivity?.SetTag("gen_ai.system", ctx.Config.Client.ModeName);
+        llmActivity?.SetTag("gen_ai.request.model", ctx.ActiveModel);
+        llmActivity?.SetTag("gen_ai.request.temperature", ctx.Config.Temperature);
+
+        var llmSw = Stopwatch.StartNew();
+        var response = await ctx.Config.Client.CompleteAsync(request, ctx.RunToken).ConfigureAwait(false);
+        llmSw.Stop();
+
+        AgentTelemetry.LlmRequestsTotal.Add(1, new KeyValuePair<string, object?>("gen_ai.request.model", ctx.ActiveModel));
+
+        ctx.ActiveModel = string.IsNullOrWhiteSpace(response.ModelName) ? ctx.ActiveModel : response.ModelName;
+        if (response.Usage is not null)
+        {
+            ctx.PromptTokens += response.Usage.PromptTokens;
+            ctx.CompletionTokens += response.Usage.CompletionTokens;
+            ctx.AnyTokensEstimated |= response.Usage.IsEstimated;
+            llmActivity?.SetTag("gen_ai.usage.input_tokens", response.Usage.PromptTokens);
+            llmActivity?.SetTag("gen_ai.usage.output_tokens", response.Usage.CompletionTokens);
+            AgentTelemetry.LlmTokensTotal.Add(
+                response.Usage.PromptTokens + response.Usage.CompletionTokens,
+                new KeyValuePair<string, object?>("gen_ai.request.model", ctx.ActiveModel));
+        }
+        else
+        {
+            var estPrompt = TokenEstimator.EstimateMessages(ctx.Config.Messages);
+            var estCompletion = TokenEstimator.EstimateText(response.Content);
+            ctx.PromptTokens += estPrompt;
+            ctx.CompletionTokens += estCompletion;
+            ctx.AnyTokensEstimated = true;
+            llmActivity?.SetTag("gen_ai.usage.input_tokens", estPrompt);
+            llmActivity?.SetTag("gen_ai.usage.output_tokens", estCompletion);
+            AgentTelemetry.LlmTokensTotal.Add(
+                estPrompt + estCompletion,
+                new KeyValuePair<string, object?>("gen_ai.request.model", ctx.ActiveModel));
+        }
+
+        llmActivity?.SetTag("gen_ai.response.finish_reasons", response.FinishReason ?? "stop");
+        llmActivity?.SetTag("llm.duration_ms", llmSw.ElapsedMilliseconds);
+        llmActivity?.SetTag("llm.tool_calls", response.ToolCalls.Count);
+
+        ctx.LastResponse = response;
+        ctx.LastLlmElapsedMs = llmSw.ElapsedMilliseconds;
+        ctx.LastAllowTools = allowTools;
+
+        return response.HasToolCalls && allowTools && ctx.Config.ReadTools is not null
+            ? AgentLoopState.ExecuteTools
+            : AgentLoopState.ValidatePlan;
+    }
+
+    private static async Task<AgentLoopState> ExecuteToolsAsync(LoopContext ctx)
+    {
+        ctx.TransitionCount++;
+        var response = ctx.LastResponse!;
+        var readTools = ctx.Config.ReadTools!;
+
+        ctx.ToolRounds++;
+        var acceptedCalls = response.ToolCalls.Take(ctx.MaxToolCallsPerRound).ToList();
+        var droppedCalls = response.ToolCalls.Skip(ctx.MaxToolCallsPerRound).ToList();
+
+        ctx.Steps.Add(new AgentTraceStep(
+            ctx.StepNumber++,
+            AgentTraceStepKind.LlmCall,
+            $"{ctx.Config.ToolRoundStepPrefix}{ctx.ToolRounds})",
+            ctx.LastLlmElapsedMs,
+            $"Messages={ctx.Config.Messages.Count}",
+            droppedCalls.Count == 0
+                ? $"Requested {acceptedCalls.Count} tool call(s): {string.Join(", ", acceptedCalls.Select(t => t.Name))}"
+                : $"Requested {response.ToolCalls.Count} tool call(s), capped at {ctx.MaxToolCallsPerRound}",
+            Succeeded: true));
+
+        ctx.Config.Messages.Add(new LlmMessage(
+            LlmRole.Assistant,
+            response.Content,
+            response.ToolCalls,
+            ReasoningContent: response.ReasoningContent));
+
+        var toolTasks = acceptedCalls.Select(async toolCall =>
+        {
+            using var toolActivity = AgentTelemetry.ActivitySource.StartActivity($"gen_ai.tool.{toolCall.Name}");
+            toolActivity?.SetTag("gen_ai.tool.name", toolCall.Name);
+            var toolSw = Stopwatch.StartNew();
+            var toolResult = await readTools.ExecuteAsync(toolCall, ctx.RunToken).ConfigureAwait(false);
+            toolSw.Stop();
+            if (!toolResult.Succeeded)
+            {
+                toolActivity?.SetStatus(ActivityStatusCode.Error, toolResult.OutputSummary);
+            }
+
+            AgentTelemetry.ToolCallsTotal.Add(1, new KeyValuePair<string, object?>("gen_ai.tool.name", toolCall.Name));
+            return (toolCall, toolResult, toolSw.ElapsedMilliseconds);
+        }).ToArray();
+
+        var toolOutcomes = await Task.WhenAll(toolTasks).ConfigureAwait(false);
+        foreach (var (toolCall, toolResult, elapsedMs) in toolOutcomes)
+        {
+            ctx.Steps.Add(new AgentTraceStep(
+                ctx.StepNumber++,
+                AgentTraceStepKind.ToolCall,
+                toolCall.Name,
+                elapsedMs,
+                Truncate(toolCall.ArgumentsJson, 120),
+                toolResult.OutputSummary,
+                Succeeded: toolResult.Succeeded));
+
+            ctx.Config.Messages.Add(new LlmMessage(
+                Role: LlmRole.Tool,
+                Content: toolResult.JsonPayload,
+                ToolCallId: toolCall.Id,
+                ToolName: toolCall.Name));
+        }
+
+        foreach (var dropped in droppedCalls)
+        {
+            var errJson = JsonSerializer.Serialize(new
+            {
+                error = $"Exceeded per-round tool call limit ({ctx.MaxToolCallsPerRound}).",
+            });
+            ctx.Steps.Add(new AgentTraceStep(
+                ctx.StepNumber++,
+                AgentTraceStepKind.ToolCall,
+                dropped.Name,
+                0,
+                Truncate(dropped.ArgumentsJson, 120),
+                $"Skipped: per-round cap ({ctx.MaxToolCallsPerRound}) exceeded",
+                Succeeded: false));
+            ctx.Config.Messages.Add(new LlmMessage(
+                Role: LlmRole.Tool,
+                Content: errJson,
+                ToolCallId: dropped.Id,
+                ToolName: dropped.Name));
+        }
+
+        return AgentLoopState.PrepareTurn;
+    }
+
+    private static async Task<AgentLoopState> ExecuteValidatePlanAsync(LoopContext ctx)
+    {
+        ctx.TransitionCount++;
+        var response = ctx.LastResponse!;
+
+        var inputSummary = string.IsNullOrEmpty(ctx.Config.PlanInputSummary)
+            ? $"Messages={ctx.Config.Messages.Count}"
+            : ctx.Config.PlanInputSummary;
+
+        ctx.Steps.Add(new AgentTraceStep(
+            ctx.StepNumber++,
+            AgentTraceStepKind.LlmCall,
+            ctx.RetryCount == 0 ? ctx.Config.PlanStepName : $"LLM Repair Attempt #{ctx.RetryCount}",
+            ctx.LastLlmElapsedMs,
+            inputSummary,
+            $"Received {(response.Content?.Length ?? 0)} chars",
+            Succeeded: !string.IsNullOrWhiteSpace(response.Content)));
+
+        var valSw = Stopwatch.StartNew();
+        var validation = await ctx.Config.Validator
+            .ValidateAsync(response.Content, ctx.RunToken, delegatingLeader: ctx.Config.DelegatingLeader)
+            .ConfigureAwait(false);
+        valSw.Stop();
+
+        var guardErrors = new List<string>(validation.Errors);
+        if (validation.IsValid && validation.Plan is not null && ctx.Config.ExtraPlanGuard is not null)
+        {
+            var extraErrors = ctx.Config.ExtraPlanGuard(validation.Plan);
+            if (extraErrors.Count > 0)
+            {
+                guardErrors.AddRange(extraErrors);
+            }
+        }
+
+        if (validation.IsValid && validation.Plan is not null && guardErrors.Count == 0)
+        {
+            if (ctx.Config.RejectEmptyActions && validation.Plan.Actions.Count == 0)
+            {
+                ctx.FailureMessage = ctx.Config.EmptyActionsMessage ?? "No actionable items were produced.";
+                return AgentLoopState.Failed;
+            }
+
+            ctx.Steps.Add(new AgentTraceStep(
+                ctx.StepNumber++,
+                AgentTraceStepKind.Validation,
+                "ActionPlanValidator",
+                valSw.ElapsedMilliseconds,
+                ctx.Config.ValidationInputSummary,
+                $"Passed ({validation.Plan.Actions.Count} {ctx.Config.ValidationPassedNoun})",
+                Succeeded: true));
+
+            ctx.ValidatedPlan = validation.Plan;
+            return AgentLoopState.Completed;
+        }
+
+        ctx.LastErrors = guardErrors;
+        ctx.Steps.Add(new AgentTraceStep(
+            ctx.StepNumber++,
+            AgentTraceStepKind.Validation,
+            "ActionPlanValidator",
+            valSw.ElapsedMilliseconds,
+            ctx.Config.ValidationInputSummary,
+            $"Blocked ({guardErrors.Count} error(s)): {Truncate(string.Join("; ", guardErrors), 180)}",
+            Succeeded: false));
+
+        if (ctx.RetryCount >= ctx.Config.Options.MaxValidationRetries)
+        {
+            ctx.FailureMessage = ctx.Config.IncludeRetryCountInMaxFailure
+                ? $"{ctx.Config.MaxRetriesFailurePrefix} after {ctx.RetryCount} retries: {string.Join(" | ", ctx.LastErrors)}"
+                : $"{ctx.Config.MaxRetriesFailurePrefix}{string.Join(" | ", ctx.LastErrors)}";
+            return AgentLoopState.Failed;
+        }
+
+        return AgentLoopState.ScheduleRepair;
+    }
+
+    private static AgentLoopState ExecuteScheduleRepair(LoopContext ctx)
+    {
+        ctx.TransitionCount++;
+        ctx.RetryCount++;
+        AgentTelemetry.LlmRetriesTotal.Add(1, new KeyValuePair<string, object?>("gen_ai.request.model", ctx.ActiveModel));
+
+        var repairPrompt = ctx.Config.RepairPromptBuilder is not null
+            ? ctx.Config.RepairPromptBuilder(ctx.LastErrors)
+            : PromptRegistry.BuildDefaultRepairPrompt(ctx.LastErrors);
+
+        ctx.Steps.Add(new AgentTraceStep(
+            ctx.StepNumber++,
+            AgentTraceStepKind.Retry,
+            $"Retry #{ctx.RetryCount}",
+            DurationMs: 0,
+            $"Feeding {ctx.LastErrors.Count} validation error(s) back to LLM",
+            ctx.Config.RetryOutputSummary,
+            Succeeded: true));
+
+        ctx.Config.Messages.Add(new LlmMessage(LlmRole.Assistant, ctx.LastResponse?.Content ?? string.Empty));
+        ctx.Config.Messages.Add(new LlmMessage(LlmRole.User, repairPrompt));
+        return AgentLoopState.PrepareTurn;
     }
 
     internal static int TrimContextWindowIfNeeded(List<LlmMessage> messages, int maxContextChars)
     {
         var totalChars = messages.Sum(MeasureMessageChars);
-        if (totalChars <= maxContextChars || messages.Count <= 3)
+        if (totalChars <= maxContextChars)
         {
             return 0;
         }
 
-        // Partition messages[2..] into protocol-atomic groups so Assistant(tool_calls) and its paired
-        // Tool(tool_call_id) responses are NEVER split apart (which causes HTTP 400 on OpenAI/DeepSeek/Qwen).
-        var groups = BuildAtomicGroups(messages, startIndex: 2);
-        if (groups.Count <= 1)
+        var modifiedOrRemoved = 0;
+
+        // 1. Evict oldest protocol-atomic groups from messages[2..] without splitting Assistant(tool_calls) from Tool responses.
+        if (messages.Count > 3)
         {
-            return 0;
+            var groups = BuildAtomicGroups(messages, startIndex: 2);
+            var removedMessages = 0;
+            var groupIndex = 0;
+            while (totalChars > maxContextChars && groupIndex < groups.Count - 1)
+            {
+                var group = groups[groupIndex++];
+                totalChars -= group.CharCount;
+                removedMessages += group.Length;
+            }
+
+            if (removedMessages > 0)
+            {
+                messages.RemoveRange(2, removedMessages);
+                modifiedOrRemoved += removedMessages;
+            }
         }
 
-        var removed = 0;
-        var groupIndex = 0;
-        // Always keep messages[0] (System), messages[1] (initial User), and the most recent atomic group.
-        while (totalChars > maxContextChars && groupIndex < groups.Count - 1)
+        // 2. Single-payload guard: if a remaining oversized Tool response or User transcript still exceeds maxContextChars,
+        // truncate its body cleanly instead of sending an over-limit payload that triggers HTTP 400.
+        if (totalChars > maxContextChars)
         {
-            var group = groups[groupIndex++];
-            totalChars -= group.CharCount;
-            removed += group.Length;
+            const string suffix = "\n...[truncated to fit context window]";
+            for (var i = messages.Count - 1; i >= 1 && totalChars > maxContextChars; i--)
+            {
+                var msg = messages[i];
+                if (msg.Role is not (LlmRole.Tool or LlmRole.User) || string.IsNullOrEmpty(msg.Content))
+                {
+                    continue;
+                }
+
+                var excess = totalChars - maxContextChars;
+                var minKeep = Math.Min(512, msg.Content.Length);
+                var targetLen = Math.Max(minKeep, msg.Content.Length - excess - suffix.Length);
+                if (targetLen < msg.Content.Length)
+                {
+                    var oldLen = msg.Content.Length;
+                    var truncated = msg.Content[..targetLen] + suffix;
+                    messages[i] = msg with { Content = truncated };
+                    totalChars -= oldLen - truncated.Length;
+                    modifiedOrRemoved++;
+                }
+            }
         }
 
-        if (removed > 0)
-        {
-            messages.RemoveRange(2, removed);
-        }
-
-        return removed;
+        return modifiedOrRemoved;
     }
 
     internal static int MeasureMessageChars(LlmMessage message)
@@ -468,20 +563,54 @@ internal static class AgentLoopRunner
         return groups;
     }
 
-    private static string BuildDefaultRepairPrompt(IReadOnlyList<string> errors) =>
-        "Your previous JSON ActionPlan failed strict validation:\n- "
-        + string.Join("\n- ", errors)
-        + "\nFix all issues and return ONLY a valid JSON object matching the ActionPlan schema.";
-
-    private static int EstimateMessageTokens(List<LlmMessage> messages)
-    {
-        var chars = messages.Sum(MeasureMessageChars);
-        return Math.Max(1, (int)Math.Ceiling(chars / 3.5));
-    }
-
-    private static int EstimateTextTokens(string text) =>
-        Math.Max(1, (int)Math.Ceiling(text.Length / 3.5));
-
     private static string Truncate(string value, int maxLen) =>
         value.Length <= maxLen ? value : value[..maxLen] + "...";
+
+    private sealed class LoopContext
+    {
+        public LoopContext(AgentLoopRequest config, CancellationToken runToken, TimeSpan maxDuration)
+        {
+            Config = config;
+            RunToken = runToken;
+            MaxDuration = maxDuration;
+            ActiveModel = config.Client.ModelName;
+            MaxToolCallsPerRound = Math.Max(1, config.Options.MaxToolCallsPerRound);
+            MaxTotalTokens = Math.Max(512, config.Options.MaxTotalTokens);
+            MaxContextChars = Math.Max(2_000, config.Options.MaxContextChars);
+        }
+
+        public AgentLoopRequest Config { get; }
+        public CancellationToken RunToken { get; }
+        public TimeSpan MaxDuration { get; }
+        public int MaxToolCallsPerRound { get; }
+        public int MaxTotalTokens { get; }
+        public int MaxContextChars { get; }
+        public Stopwatch TotalSw { get; } = Stopwatch.StartNew();
+        public List<AgentTraceStep> Steps { get; } = [];
+        public AgentLoopState State { get; set; } = AgentLoopState.PrepareTurn;
+        public int StepNumber { get; set; } = 1;
+        public int ToolRounds { get; set; }
+        public int RetryCount { get; set; }
+        public int TransitionCount { get; set; }
+        public int PromptTokens { get; set; }
+        public int CompletionTokens { get; set; }
+        public bool AnyTokensEstimated { get; set; }
+        public string ActiveModel { get; set; }
+        public LlmCompletionResponse? LastResponse { get; set; }
+        public long LastLlmElapsedMs { get; set; }
+        public bool LastAllowTools { get; set; }
+        public AgentActionPlan? ValidatedPlan { get; set; }
+        public string? FailureMessage { get; set; }
+        public IReadOnlyList<string> LastErrors { get; set; } = [];
+
+        public AgentTrace BuildTrace() => new(
+            ModeName: Config.Client.ModeName,
+            ModelName: ActiveModel,
+            TotalDurationMs: TotalSw.ElapsedMilliseconds,
+            RetryCount: RetryCount,
+            EstimatedPromptTokens: PromptTokens,
+            EstimatedCompletionTokens: CompletionTokens,
+            TokensAreEstimated: AnyTokensEstimated,
+            Steps: Steps);
+    }
 }

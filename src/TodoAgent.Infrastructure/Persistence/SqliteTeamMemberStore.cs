@@ -3,7 +3,9 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
+using TodoAgent.Domain.Models;
 using TodoAgent.Domain.Team;
+using TodoAgent.Domain.Validation;
 using TodoAgent.Infrastructure.Sync;
 
 namespace TodoAgent.Infrastructure.Persistence;
@@ -406,6 +408,203 @@ internal sealed class SqliteTeamMemberStore
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
             ? ReadSession(reader)
             : null;
+    }
+
+    public async Task<AtomicTaskUpdateResult> AtomicUpdateTaskAsync(
+        Guid actorMemberId,
+        string actorMemberName,
+        TodoItem incoming,
+        DateTimeOffset? expectedUpdatedAt,
+        DateTimeOffset serverNow,
+        CancellationToken cancellationToken = default)
+    {
+        return await _context.ExecuteAsync(async connection =>
+        {
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
+            try
+            {
+                var existing = await SqliteTodoTaskStore
+                    .GetByIdInternalAsync(connection, transaction, incoming.Id, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (existing is null)
+                {
+                    if (!TodoItem.CanTransition(TodoStatus.Pending, incoming.Status))
+                    {
+                        throw new DomainException(
+                            "INVALID_STATUS_TRANSITION",
+                            $"Cannot create task directly in status {incoming.Status}.");
+                    }
+
+                    var personalTask = TodoItem.Rehydrate(
+                        incoming.Id,
+                        incoming.Title,
+                        incoming.Notes,
+                        incoming.Status,
+                        incoming.Priority,
+                        incoming.DueDate,
+                        incoming.Tags,
+                        incoming.SubTasks,
+                        serverNow,
+                        serverNow,
+                        incoming.Status == TodoStatus.Completed ? serverNow : null,
+                        actorMemberId,
+                        actorMemberName,
+                        assignedById: null,
+                        assignedByName: null);
+
+                    await SqliteTodoTaskStore
+                        .UpsertItemInternalAsync(connection, transaction, personalTask, cancellationToken)
+                        .ConfigureAwait(false);
+                    await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    return new AtomicTaskUpdateResult(AtomicTaskUpdateOutcome.Succeeded, personalTask);
+                }
+
+                if (existing.AssigneeId != actorMemberId)
+                {
+                    await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                    return new AtomicTaskUpdateResult(
+                        AtomicTaskUpdateOutcome.Forbidden,
+                        null,
+                        ErrorMessage: "只能更新指派给自己的任务。");
+                }
+
+                if (expectedUpdatedAt is { } exp && existing.UpdatedAt != exp.ToUniversalTime())
+                {
+                    await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                    return new AtomicTaskUpdateResult(
+                        AtomicTaskUpdateOutcome.Conflict,
+                        null,
+                        ServerUpdatedAt: existing.UpdatedAt,
+                        ErrorMessage: $"任务「{existing.Title}」已在服务端被更新，请先同步最新快照后再提交修改。");
+                }
+
+                if (!existing.CanTransitionTo(incoming.Status))
+                {
+                    throw new DomainException(
+                        "INVALID_STATUS_TRANSITION",
+                        $"Cannot transition task from {existing.Status} to {incoming.Status}.");
+                }
+
+                var effectiveUpdatedAt = serverNow > existing.UpdatedAt
+                    ? serverNow
+                    : existing.UpdatedAt.AddTicks(1);
+
+                var completedAt = incoming.Status switch
+                {
+                    TodoStatus.Completed => existing.Status == TodoStatus.Completed
+                        ? (existing.CompletedAt ?? serverNow)
+                        : serverNow,
+                    TodoStatus.Pending or TodoStatus.InProgress => null,
+                    _ => existing.CompletedAt,
+                };
+
+                var sanitized = TodoItem.Rehydrate(
+                    existing.Id,
+                    existing.IsDelegated ? existing.Title : incoming.Title,
+                    incoming.Notes,
+                    incoming.Status,
+                    existing.IsDelegated ? existing.Priority : incoming.Priority,
+                    existing.IsDelegated ? existing.DueDate : incoming.DueDate,
+                    incoming.Tags,
+                    incoming.SubTasks,
+                    existing.CreatedAt,
+                    effectiveUpdatedAt,
+                    completedAt,
+                    existing.AssigneeId,
+                    existing.AssigneeName,
+                    existing.AssignedById,
+                    existing.AssignedByName);
+
+                await SqliteTodoTaskStore
+                    .UpsertItemInternalAsync(connection, transaction, sanitized, cancellationToken)
+                    .ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return new AtomicTaskUpdateResult(AtomicTaskUpdateOutcome.Succeeded, sanitized);
+            }
+            catch
+            {
+                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<long> AdvanceSyncRevisionAsync(
+        Guid? affectedAssigneeId = null,
+        CancellationToken cancellationToken = default)
+    {
+        return await _context.ExecuteAsync(async connection =>
+        {
+            await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
+            try
+            {
+                long nextRev;
+                await using (var selCmd = connection.CreateCommand())
+                {
+                    selCmd.Transaction = transaction;
+                    selCmd.CommandText = "SELECT revision FROM sync_revisions WHERE scope_key = 'global'";
+                    var val = await selCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                    var current = val is null || val == DBNull.Value ? 1L : Convert.ToInt64(val, CultureInfo.InvariantCulture);
+                    nextRev = current + 1;
+                }
+
+                await UpsertRevisionAsync(connection, transaction, "global", nextRev, cancellationToken).ConfigureAwait(false);
+                if (affectedAssigneeId is { } aid && aid != Guid.Empty)
+                {
+                    await UpsertRevisionAsync(connection, transaction, $"member:{aid:D}", nextRev, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await UpsertRevisionAsync(connection, transaction, "roster", nextRev, cancellationToken).ConfigureAwait(false);
+                }
+
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return nextRev;
+            }
+            catch
+            {
+                await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                throw;
+            }
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<long> GetEffectiveMemberRevisionAsync(
+        Guid memberId,
+        CancellationToken cancellationToken = default)
+    {
+        return await _context.ExecuteAsync(async connection =>
+        {
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                SELECT COALESCE(MAX(revision), 1)
+                FROM sync_revisions
+                WHERE scope_key IN ('roster', @memberKey)
+                """;
+            cmd.Parameters.AddWithValue("@memberKey", $"member:{memberId:D}");
+            var val = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            return val is null || val == DBNull.Value ? 1L : Convert.ToInt64(val, CultureInfo.InvariantCulture);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task UpsertRevisionAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string scopeKey,
+        long revision,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            INSERT INTO sync_revisions (scope_key, revision)
+            VALUES (@key, @rev)
+            ON CONFLICT(scope_key) DO UPDATE SET revision = MAX(sync_revisions.revision, excluded.revision)
+            """;
+        cmd.Parameters.AddWithValue("@key", scopeKey);
+        cmd.Parameters.AddWithValue("@rev", revision);
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task UpsertSessionInternalAsync(

@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>TodoAgent.Sync</AssemblyName>
+    <RootNamespace>TodoAgent.Infrastructure.Sync</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\TodoAgent.Domain\TodoAgent.Domain.csproj" />
+    <ProjectReference Include="..\TodoAgent.Infrastructure\TodoAgent.Infrastructure.csproj" />
+    <InternalsVisibleTo Include="TodoAgent.Tests" />
+  </ItemGroup>
+
+</Project>

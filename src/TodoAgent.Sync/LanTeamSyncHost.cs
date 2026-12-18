@@ -177,9 +177,6 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
             _certificatePath is not null);
     }
 
-    public void Start(int port, string pairingCode) =>
-        Task.Run(() => StartAsync(port, pairingCode)).GetAwaiter().GetResult();
-
     public async Task StopAsync(CancellationToken cancellationToken = default)
     {
         if (_disposed)
@@ -232,10 +229,43 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
         _logger?.Information("LAN Team Sync Host stopped cleanly.");
     }
 
-    public void Stop() =>
-        Task.Run(() => StopAsync()).GetAwaiter().GetResult();
+    public async Task<long> NotifyLocalDataChangedAsync(
+        Guid? affectedAssigneeId = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (_sessionStore is not null)
+        {
+            var persisted = await _sessionStore
+                .AdvanceSyncRevisionAsync(affectedAssigneeId, cancellationToken)
+                .ConfigureAwait(false);
+            Interlocked.Exchange(ref _globalRevision, persisted);
+            if (affectedAssigneeId is { } aid && aid != Guid.Empty)
+            {
+                _memberRevisions.AddOrUpdate(aid, persisted, (_, prev) => Math.Max(prev, persisted));
+            }
+            else
+            {
+                Interlocked.Exchange(ref _rosterRevision, persisted);
+            }
+
+            return persisted;
+        }
+
+        return AdvanceInMemoryRevision(affectedAssigneeId);
+    }
 
     public long NotifyLocalDataChanged(Guid? affectedAssigneeId = null)
+    {
+        var next = AdvanceInMemoryRevision(affectedAssigneeId);
+        if (_sessionStore is not null)
+        {
+            _ = PersistRevisionBestEffortAsync(affectedAssigneeId);
+        }
+
+        return next;
+    }
+
+    private long AdvanceInMemoryRevision(Guid? affectedAssigneeId)
     {
         var next = Interlocked.Increment(ref _globalRevision);
         if (affectedAssigneeId is { } aid && aid != Guid.Empty)
@@ -249,6 +279,21 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
         }
 
         return next;
+    }
+
+    private async Task PersistRevisionBestEffortAsync(Guid? affectedAssigneeId)
+    {
+        try
+        {
+            if (_sessionStore is not null)
+            {
+                await _sessionStore.AdvanceSyncRevisionAsync(affectedAssigneeId).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.Warning(ex, "Failed to persist sync revision update");
+        }
     }
 
     public async Task RevokeMemberDeviceBindingAsync(Guid memberId, CancellationToken cancellationToken = default)
@@ -287,8 +332,38 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
             return;
         }
 
-        Stop();
         _disposed = true;
+        var app = Interlocked.Exchange(ref _app, null);
+        var cert = Interlocked.Exchange(ref _tlsCertificate, null);
+        IsRunning = false;
+        CertificateFingerprint = string.Empty;
+
+        if (app is not null)
+        {
+            // Non-blocking shutdown fallback for synchronous IDisposable containers (prefer DisposeAsync).
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    await app.StopAsync(cts.Token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best-effort non-blocking teardown.
+                }
+                finally
+                {
+                    await app.DisposeAsync().ConfigureAwait(false);
+                    cert?.Dispose();
+                }
+            });
+        }
+        else
+        {
+            cert?.Dispose();
+        }
+
         _lifecycleGate.Dispose();
     }
 
@@ -449,9 +524,11 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
             return;
         }
 
-        var memberRev = GetEffectiveMemberRevision(authenticatedMember.Id);
+        var memberRev = await GetEffectiveMemberRevisionAsync(authenticatedMember.Id, context.RequestAborted)
+            .ConfigureAwait(false);
         if (context.Request.Query.TryGetValue("since", out var sinceValues)
             && long.TryParse(sinceValues.FirstOrDefault(), out var sinceRev)
+            && sinceRev > 0
             && sinceRev == memberRev)
         {
             var unchanged = new SyncSnapshotResponse(memberRev, Unchanged: true, [], []);
@@ -535,105 +612,140 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
             return;
         }
 
-        var existing = await _repository.GetByIdAsync(incoming.Id, context.RequestAborted).ConfigureAwait(false);
         var serverNow = _timeProvider.GetUtcNow();
-
+        TodoItem updatedItem;
         try
         {
-            if (existing is null)
+            if (_sessionStore is not null)
             {
-                if (!TodoItem.CanTransition(TodoStatus.Pending, incoming.Status))
-                {
-                    throw new DomainException(
-                        "INVALID_STATUS_TRANSITION",
-                        $"Cannot create task directly in status {incoming.Status}.");
-                }
-
-                // Server-authoritative timestamp: never trust client wall-clock time.
-                var personalTask = TodoItem.Rehydrate(
-                    incoming.Id,
-                    incoming.Title,
-                    incoming.Notes,
-                    incoming.Status,
-                    incoming.Priority,
-                    incoming.DueDate,
-                    incoming.Tags,
-                    incoming.SubTasks,
-                    serverNow,
-                    serverNow,
-                    incoming.Status == TodoStatus.Completed ? serverNow : null,
+                // Single BEGIN IMMEDIATE SQLite transaction: eliminates HTTP 409 TOCTOU lost updates.
+                var updateResult = await _sessionStore.AtomicUpdateTaskAsync(
                     authenticatedMember.Id,
                     authenticatedMember.Name,
-                    assignedById: null,
-                    assignedByName: null);
+                    incoming,
+                    updateReq.ExpectedUpdatedAt,
+                    serverNow,
+                    context.RequestAborted).ConfigureAwait(false);
 
-                await _repository.UpsertSnapshotAsync(personalTask, context.RequestAborted).ConfigureAwait(false);
-                incoming = personalTask;
-            }
-            else
-            {
-                if (existing.AssigneeId != authenticatedMember.Id)
+                if (updateResult.Outcome == AtomicTaskUpdateOutcome.Forbidden)
                 {
-                    await WriteJsonAsync(context, StatusCodes.Status403Forbidden, new { error = "只能更新指派给自己的任务。" })
-                        .ConfigureAwait(false);
+                    await WriteJsonAsync(
+                        context,
+                        StatusCodes.Status403Forbidden,
+                        new { error = updateResult.ErrorMessage ?? "只能更新指派给自己的任务。" }).ConfigureAwait(false);
                     return;
                 }
 
-                // Optimistic concurrency guard: reject stale writes with HTTP 409 Conflict to prevent Lost Updates.
-                if (updateReq.ExpectedUpdatedAt is { } expectedUpdatedAt
-                    && existing.UpdatedAt != expectedUpdatedAt.ToUniversalTime())
+                if (updateResult.Outcome == AtomicTaskUpdateOutcome.Conflict)
                 {
                     await WriteJsonAsync(
                         context,
                         StatusCodes.Status409Conflict,
                         new
                         {
-                            error = $"任务「{existing.Title}」已在服务端被更新，请先同步最新快照后再提交修改。",
-                            serverUpdatedAt = existing.UpdatedAt,
+                            error = updateResult.ErrorMessage ?? "任务已在服务端被更新，请先同步最新快照后再提交修改。",
+                            serverUpdatedAt = updateResult.ServerUpdatedAt,
                         }).ConfigureAwait(false);
                     return;
                 }
 
-                if (!existing.CanTransitionTo(incoming.Status))
+                updatedItem = updateResult.Task!;
+            }
+            else
+            {
+                var existing = await _repository.GetByIdAsync(incoming.Id, context.RequestAborted).ConfigureAwait(false);
+                if (existing is null)
                 {
-                    throw new DomainException(
-                        "INVALID_STATUS_TRANSITION",
-                        $"Cannot transition task from {existing.Status} to {incoming.Status}.");
+                    if (!TodoItem.CanTransition(TodoStatus.Pending, incoming.Status))
+                    {
+                        throw new DomainException(
+                            "INVALID_STATUS_TRANSITION",
+                            $"Cannot create task directly in status {incoming.Status}.");
+                    }
+
+                    var personalTask = TodoItem.Rehydrate(
+                        incoming.Id,
+                        incoming.Title,
+                        incoming.Notes,
+                        incoming.Status,
+                        incoming.Priority,
+                        incoming.DueDate,
+                        incoming.Tags,
+                        incoming.SubTasks,
+                        serverNow,
+                        serverNow,
+                        incoming.Status == TodoStatus.Completed ? serverNow : null,
+                        authenticatedMember.Id,
+                        authenticatedMember.Name,
+                        assignedById: null,
+                        assignedByName: null);
+
+                    await _repository.UpsertSnapshotAsync(personalTask, context.RequestAborted).ConfigureAwait(false);
+                    updatedItem = personalTask;
                 }
-
-                // Server-authoritative strictly monotonic timestamp (immune to client clock skew).
-                var effectiveUpdatedAt = serverNow > existing.UpdatedAt
-                    ? serverNow
-                    : existing.UpdatedAt.AddTicks(1);
-
-                var completedAt = incoming.Status switch
+                else
                 {
-                    TodoStatus.Completed => existing.Status == TodoStatus.Completed
-                        ? (existing.CompletedAt ?? serverNow)
-                        : serverNow,
-                    TodoStatus.Pending or TodoStatus.InProgress => null,
-                    _ => existing.CompletedAt,
-                };
+                    if (existing.AssigneeId != authenticatedMember.Id)
+                    {
+                        await WriteJsonAsync(context, StatusCodes.Status403Forbidden, new { error = "只能更新指派给自己的任务。" })
+                            .ConfigureAwait(false);
+                        return;
+                    }
 
-                var sanitized = TodoItem.Rehydrate(
-                    existing.Id,
-                    existing.IsDelegated ? existing.Title : incoming.Title,
-                    incoming.Notes,
-                    incoming.Status,
-                    existing.IsDelegated ? existing.Priority : incoming.Priority,
-                    existing.IsDelegated ? existing.DueDate : incoming.DueDate,
-                    incoming.Tags,
-                    incoming.SubTasks,
-                    existing.CreatedAt,
-                    effectiveUpdatedAt,
-                    completedAt,
-                    existing.AssigneeId,
-                    existing.AssigneeName,
-                    existing.AssignedById,
-                    existing.AssignedByName);
+                    if (updateReq.ExpectedUpdatedAt is { } expectedUpdatedAt
+                        && existing.UpdatedAt != expectedUpdatedAt.ToUniversalTime())
+                    {
+                        await WriteJsonAsync(
+                            context,
+                            StatusCodes.Status409Conflict,
+                            new
+                            {
+                                error = $"任务「{existing.Title}」已在服务端被更新，请先同步最新快照后再提交修改。",
+                                serverUpdatedAt = existing.UpdatedAt,
+                            }).ConfigureAwait(false);
+                        return;
+                    }
 
-                await _repository.UpsertSnapshotAsync(sanitized, context.RequestAborted).ConfigureAwait(false);
-                incoming = sanitized;
+                    if (!existing.CanTransitionTo(incoming.Status))
+                    {
+                        throw new DomainException(
+                            "INVALID_STATUS_TRANSITION",
+                            $"Cannot transition task from {existing.Status} to {incoming.Status}.");
+                    }
+
+                    var effectiveUpdatedAt = serverNow > existing.UpdatedAt
+                        ? serverNow
+                        : existing.UpdatedAt.AddTicks(1);
+
+                    var completedAt = incoming.Status switch
+                    {
+                        TodoStatus.Completed => existing.Status == TodoStatus.Completed
+                            ? (existing.CompletedAt ?? serverNow)
+                            : serverNow,
+                        TodoStatus.Pending or TodoStatus.InProgress => null,
+                        _ => existing.CompletedAt,
+                    };
+
+                    var sanitized = TodoItem.Rehydrate(
+                        existing.Id,
+                        existing.IsDelegated ? existing.Title : incoming.Title,
+                        incoming.Notes,
+                        incoming.Status,
+                        existing.IsDelegated ? existing.Priority : incoming.Priority,
+                        existing.IsDelegated ? existing.DueDate : incoming.DueDate,
+                        incoming.Tags,
+                        incoming.SubTasks,
+                        existing.CreatedAt,
+                        effectiveUpdatedAt,
+                        completedAt,
+                        existing.AssigneeId,
+                        existing.AssigneeName,
+                        existing.AssignedById,
+                        existing.AssignedByName);
+
+                    await _repository.UpsertSnapshotAsync(sanitized, context.RequestAborted).ConfigureAwait(false);
+                    updatedItem = sanitized;
+                }
             }
         }
         catch (DomainException ex)
@@ -642,8 +754,8 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
             return;
         }
 
-        var nextRev = NotifyLocalDataChanged(authenticatedMember.Id);
-        var updatedCopy = incoming;
+        var nextRev = await NotifyLocalDataChangedAsync(authenticatedMember.Id, context.RequestAborted).ConfigureAwait(false);
+        var updatedCopy = updatedItem;
         context.Response.OnCompleted(() =>
         {
             try
@@ -671,8 +783,15 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
             new SyncTaskUpdateResponse(true, nextRev, "已同步到领导端", updatedCopy.UpdatedAt)).ConfigureAwait(false);
     }
 
-    private long GetEffectiveMemberRevision(Guid memberId)
+    private async Task<long> GetEffectiveMemberRevisionAsync(Guid memberId, CancellationToken cancellationToken)
     {
+        if (_sessionStore is not null)
+        {
+            return await _sessionStore
+                .GetEffectiveMemberRevisionAsync(memberId, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         var rosterRev = Interlocked.Read(ref _rosterRevision);
         return _memberRevisions.TryGetValue(memberId, out var memberRev)
             ? Math.Max(rosterRev, memberRev)

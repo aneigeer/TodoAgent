@@ -38,6 +38,8 @@ public sealed class ConfigurableEmbeddingProvider : IEmbeddingProvider, IDisposa
 
     public int Dimensions => ResolveActiveProvider().Dimensions;
 
+    public bool IsLocalFast => ResolveActiveProvider().IsLocalFast;
+
     public Task<float[]> EmbedAsync(string text, CancellationToken cancellationToken = default) =>
         ResolveActiveProvider().EmbedAsync(text, cancellationToken);
 

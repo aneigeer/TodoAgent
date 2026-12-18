@@ -17,11 +17,10 @@ using TodoAgent.Infrastructure.Search;
 namespace TodoAgent.McpServer;
 
 /// <summary>
-/// Headless C# evaluation runner invoked by <c>evals/eval_search.py</c> and <c>evals/eval_agent.py</c>.
+/// Headless C# evaluation &amp; scale-benchmark runner invoked by <c>evals/eval_search.py</c> and <c>evals/eval_agent.py</c>.
 /// Executes the REAL compiled C# <see cref="SqliteHybridSearchService"/>, <see cref="ActionPlanValidator"/>,
-/// <see cref="TaskPlanningAgent"/>, <see cref="MeetingTranscriptPlanner"/>, <see cref="AgentLoopRunner"/>,
-/// and <see cref="OpenAiCompatibleLlmClient"/> against an isolated SQLite database — zero Python mocks
-/// and zero hardcoded latencies or token counts.
+/// <see cref="TaskPlanningAgent"/>, <see cref="AgentLoopRunner"/>, and <see cref="OpenAiCompatibleLlmClient"/>
+/// against an isolated SQLite database — zero Python mocks and zero hardcoded metrics.
 /// </summary>
 internal static class EvalRunner
 {
@@ -47,17 +46,16 @@ internal static class EvalRunner
             var reverseIdMap = idMap.ToDictionary(kv => kv.Value, kv => kv.Key);
 
             using var embeddingProvider = new ConfigurableEmbeddingProvider();
-            var hybridSearch = new SqliteHybridSearchService(repository, embeddingProvider, TimeProvider.System);
+            using var hybridSearch = new SqliteHybridSearchService(repository, embeddingProvider, TimeProvider.System);
 
-            // Cold index build pass (measures real batch embedding + SQLite persistence latency).
+            // Explicit cold index build pass (measures real batch embedding + SQLite persistence latency).
             var coldSw = Stopwatch.StartNew();
-            _ = await hybridSearch.SearchAsync("warmup", HybridSearchMode.Hybrid, limit: 5, includeArchived: false, cancellationToken)
-                .ConfigureAwait(false);
+            _ = await hybridSearch.WarmIndexAsync(includeArchived: false, cancellationToken).ConfigureAwait(false);
             coldSw.Stop();
 
             var modes = new (string Key, string Label, HybridSearchMode Mode)[]
             {
-                ("lexical_bm25", "C# SQLite FTS5 BM25", HybridSearchMode.LexicalOnly),
+                ("lexical_bm25", "C# SQLite FTS5 BM25 (trigram+bigram)", HybridSearchMode.LexicalOnly),
                 ("vector_only", $"C# Vector ({embeddingProvider.ModelName})", HybridSearchMode.VectorOnly),
                 ("hybrid_rrf", "C# Hybrid RRF + Rerank", HybridSearchMode.Hybrid),
             };
@@ -85,11 +83,13 @@ internal static class EvalRunner
                     sw.Stop();
 
                     var returnedKeys = new JsonArray();
+                    var topScores = new JsonArray();
                     foreach (var hit in hits)
                     {
                         if (reverseIdMap.TryGetValue(hit.Task.Id, out var dsId))
                         {
                             returnedKeys.Add(dsId);
+                            topScores.Add(hit.Score);
                         }
                     }
 
@@ -99,6 +99,7 @@ internal static class EvalRunner
                         ["category"] = category,
                         ["relevant_ids"] = relevantKeys,
                         ["returned_ids"] = returnedKeys,
+                        ["top_scores"] = topScores,
                         ["latency_ms"] = Math.Round(sw.Elapsed.TotalMilliseconds, 4),
                     });
                 }
@@ -114,6 +115,7 @@ internal static class EvalRunner
             {
                 ["engine"] = "C# SqliteHybridSearchService",
                 ["embedding_model"] = embeddingProvider.ModelName,
+                ["is_neural_semantic"] = !embeddingProvider.IsLocalFast,
                 ["task_count"] = idMap.Count,
                 ["query_count"] = queriesEl.GetArrayLength(),
                 ["cold_index_ms"] = Math.Round(coldSw.Elapsed.TotalMilliseconds, 3),
@@ -141,7 +143,7 @@ internal static class EvalRunner
         var root = doc.RootElement;
 
         var tempDb = Path.Combine(Path.GetTempPath(), $"todoagent-eval-agent-{Guid.NewGuid():N}.db");
-        using var telemetry = new AgentTelemetryExporter();
+        await using var telemetry = new AgentTelemetryExporter();
         try
         {
             using var repository = SqliteTodoRepository.FromDatabasePath(tempDb);
@@ -149,6 +151,10 @@ internal static class EvalRunner
 
             var idMap = await SeedTasksFromDatasetAsync(repository, root.GetProperty("tasks"), cancellationToken)
                 .ConfigureAwait(false);
+
+            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            var overdueTasks = await repository.ListOverdueAsync(today, limit: 100, cancellationToken).ConfigureAwait(false);
+            var overdueIds = overdueTasks.Select(t => t.Id).ToHashSet();
 
             var validator = new ActionPlanValidator(repository, timeProvider: TimeProvider.System);
 
@@ -161,7 +167,6 @@ internal static class EvalRunner
                 var createOnly = gc.TryGetProperty("create_only", out var coEl) && coEl.GetBoolean();
                 var rawPlanJson = gc.GetProperty("plan_json").GetRawText();
 
-                // Substitute symbolic dataset IDs (e.g. "{{t01}}") with real SQLite task GUIDs.
                 foreach (var (symId, realGuid) in idMap)
                 {
                     rawPlanJson = rawPlanJson.Replace("{{" + symId + "}}", realGuid.ToString("D"), StringComparison.Ordinal);
@@ -197,9 +202,11 @@ internal static class EvalRunner
                 });
             }
 
-            // Part B: Execute REAL C# TaskPlanningAgent + AgentLoopRunner (+ ApplyPlan + Undo).
+            // Part B: Execute REAL C# TaskPlanningAgent + AgentLoopRunner (+ Semantic Checks + ApplyPlan + Undo).
             using var embeddingProvider = new ConfigurableEmbeddingProvider();
-            var hybridSearch = new SqliteHybridSearchService(repository, embeddingProvider, TimeProvider.System);
+            using var hybridSearch = new SqliteHybridSearchService(repository, embeddingProvider, TimeProvider.System);
+            await hybridSearch.WarmIndexAsync(includeArchived: false, cancellationToken).ConfigureAwait(false);
+
             var readTools = new TodoReadTools(repository, TimeProvider.System, hybridSearch);
             var undoService = new UndoService(repository, historyStore: repository);
 
@@ -271,6 +278,7 @@ internal static class EvalRunner
                         runResult = await planner.PlanAsync(prompt, cancellationToken).ConfigureAwait(false);
                     }
 
+                    var semanticFailures = EvaluateSemanticChecks(sc, runResult, overdueIds);
                     var applyAndUndoSucceeded = false;
                     if (runResult.Succeeded && runResult.Plan is not null && runResult.Plan.Actions.Count > 0)
                     {
@@ -288,12 +296,16 @@ internal static class EvalRunner
 
                     sw.Stop();
                     var toolCalls = runResult.Trace.Steps.Count(s => s.Kind == AgentTraceStepKind.ToolCall);
+                    var semFailuresJson = new JsonArray();
+                    foreach (var sf in semanticFailures) semFailuresJson.Add(sf);
 
                     agentRuns.Add(new JsonObject
                     {
                         ["name"] = name,
                         ["kind"] = kind,
                         ["succeeded"] = runResult.Succeeded,
+                        ["semantic_ok"] = semanticFailures.Count == 0,
+                        ["semantic_failures"] = semFailuresJson,
                         ["apply_and_undo_ok"] = applyAndUndoSucceeded,
                         ["action_count"] = runResult.Plan?.Actions.Count ?? 0,
                         ["tool_calls"] = toolCalls,
@@ -313,11 +325,14 @@ internal static class EvalRunner
                 liveHttpClient?.Dispose();
             }
 
+            await telemetry.FlushAsync(cancellationToken).ConfigureAwait(false);
+
             var output = new JsonObject
             {
                 ["engine"] = "C# TaskPlanningAgent + ActionPlanValidator + AgentLoopRunner",
                 ["execution_mode"] = executionMode,
                 ["model"] = llmClient.ModelName,
+                ["prompt_version"] = PromptRegistry.CurrentPromptVersion,
                 ["otel_spans_recorded"] = telemetry.RecentSpans.Count,
                 ["otel_metrics_recorded"] = telemetry.RecentMetrics.Count,
                 ["guardrail_results"] = guardrailResults,
@@ -331,6 +346,222 @@ internal static class EvalRunner
         {
             CleanupTempDb(tempDb);
         }
+    }
+
+    /// <summary>
+    /// Runs a real scale &amp; memory benchmark (e.g., 10,000 tasks) measuring bulk SQLite insert,
+    /// cold vector indexing, warm FTS5 trigram / CJK bigram / Hybrid RRF p50/p95 query latency,
+    /// and managed heap delta.
+    /// </summary>
+    public static async Task<int> RunScaleBenchmarkAsync(int taskCount, CancellationToken cancellationToken)
+    {
+        var boundedCount = Math.Clamp(taskCount, 100, 50_000);
+        var tempDb = Path.Combine(Path.GetTempPath(), $"todoagent-bench-{boundedCount}-{Guid.NewGuid():N}.db");
+        try
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            var memBeforeBytes = GC.GetTotalMemory(forceFullCollection: true);
+
+            using var repository = SqliteTodoRepository.FromDatabasePath(tempDb);
+            await repository.InitializeAsync(cancellationToken).ConfigureAwait(false);
+
+            var now = DateTimeOffset.UtcNow;
+            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            string[] topics =
+            [
+                "SQLite WAL 锁竞争", "Kubernetes OOMKilled", "Avalonia DPI 布局", "实验室组会 PPT",
+                "报销新干线发票", "PostgreSQL 连接池", "Docker 多阶段镜像", "Unity NavMesh 寻路",
+                "Android Compose 性能", "OpenTelemetry 导出器", "TLS 证书指纹固定", "MCP 并发取消",
+            ];
+
+            var seedSw = Stopwatch.StartNew();
+            var needleId = Guid.Empty;
+            for (var i = 0; i < boundedCount; i++)
+            {
+                var isNeedle = i == boundedCount - 1;
+                var title = isNeedle
+                    ? "极稀有目标任务：验证万级数据库无 500 条截断与组会检索"
+                    : $"工作任务 #{i:D5} - {topics[i % topics.Length]}";
+                var notes = isNeedle
+                    ? "用于验证 10k 规模下全量向量缓存与中文二字词 FTS5 BM25 索引命中"
+                    : $"第 {i} 条压测数据备注，所属模块 mod-{i % 32}，批次 batch-{i / 500}";
+                var item = TodoItem.Create(
+                    title,
+                    now.AddMinutes(-i),
+                    notes: notes,
+                    priority: (TodoPriority)(i % 4),
+                    dueDate: today.AddDays((i % 30) - 5),
+                    tags: [$"mod{i % 32}", isNeedle ? "needle" : "bench"]);
+                if (isNeedle) needleId = item.Id;
+                await repository.AddAsync(item, cancellationToken).ConfigureAwait(false);
+            }
+
+            seedSw.Stop();
+
+            using var hybrid = new SqliteHybridSearchService(repository, new LocalHashEmbeddingProvider(), TimeProvider.System);
+            var warmSw = Stopwatch.StartNew();
+            var indexedCount = await hybrid.WarmIndexAsync(includeArchived: false, cancellationToken).ConfigureAwait(false);
+            warmSw.Stop();
+
+            // Verify needle at index N-1 is retrieved (proves zero 500-task cutoff!).
+            var needleHits = await hybrid.SearchHybridAsync("万级数据库无 500 条截断", limit: 5, cancellationToken: cancellationToken).ConfigureAwait(false);
+            var needleFound = needleHits.Any(h => h.Task.Id == needleId);
+
+            string[] benchQueries =
+            [
+                "组会",
+                "报销",
+                "SQLite WAL",
+                "Kubernetes OOMKilled",
+                "万级数据库无 500 条截断",
+                "OpenTelemetry 导出器",
+            ];
+
+            var lexicalMs = new List<double>();
+            var hybridMs = new List<double>();
+            for (var round = 0; round < 5; round++)
+            {
+                foreach (var q in benchQueries)
+                {
+                    var sw1 = Stopwatch.StartNew();
+                    _ = await hybrid.SearchAsync(q, HybridSearchMode.LexicalOnly, limit: 10, cancellationToken: cancellationToken).ConfigureAwait(false);
+                    sw1.Stop();
+                    lexicalMs.Add(sw1.Elapsed.TotalMilliseconds);
+
+                    var sw2 = Stopwatch.StartNew();
+                    _ = await hybrid.SearchAsync(q, HybridSearchMode.Hybrid, limit: 10, cancellationToken: cancellationToken).ConfigureAwait(false);
+                    sw2.Stop();
+                    hybridMs.Add(sw2.Elapsed.TotalMilliseconds);
+                }
+            }
+
+            var memAfterBytes = GC.GetTotalMemory(forceFullCollection: true);
+            var heapDeltaMb = Math.Round((memAfterBytes - memBeforeBytes) / (1024.0 * 1024.0), 2);
+            var dbSizeMb = Math.Round(new FileInfo(tempDb).Length / (1024.0 * 1024.0), 2);
+
+            var report = new JsonObject
+            {
+                ["task_count"] = boundedCount,
+                ["indexed_embeddings"] = indexedCount,
+                ["needle_at_tail_found"] = needleFound,
+                ["seed_ms"] = Math.Round(seedSw.Elapsed.TotalMilliseconds, 1),
+                ["cold_vector_index_ms"] = Math.Round(warmSw.Elapsed.TotalMilliseconds, 1),
+                ["lexical_p50_ms"] = Math.Round(Percentile(lexicalMs, 50), 3),
+                ["lexical_p95_ms"] = Math.Round(Percentile(lexicalMs, 95), 3),
+                ["hybrid_p50_ms"] = Math.Round(Percentile(hybridMs, 50), 3),
+                ["hybrid_p95_ms"] = Math.Round(Percentile(hybridMs, 95), 3),
+                ["managed_heap_delta_mb"] = heapDeltaMb,
+                ["sqlite_db_size_mb"] = dbSizeMb,
+            };
+
+            Console.WriteLine(report.ToJsonString(JsonOptions));
+            return needleFound ? 0 : 1;
+        }
+        finally
+        {
+            CleanupTempDb(tempDb);
+        }
+    }
+
+    private static List<string> EvaluateSemanticChecks(
+        JsonElement scenarioEl,
+        AgentRunResult result,
+        HashSet<Guid> overdueIds)
+    {
+        var failures = new List<string>();
+        if (!result.Succeeded || result.Plan is null)
+        {
+            failures.Add($"Agent run failed: {result.ErrorMessage ?? "null plan"}");
+            return failures;
+        }
+
+        if (!scenarioEl.TryGetProperty("semantic_checks", out var checks) || checks.ValueKind != JsonValueKind.Object)
+        {
+            return failures;
+        }
+
+        var actions = result.Plan.Actions;
+        if (checks.TryGetProperty("min_actions", out var minEl) && actions.Count < minEl.GetInt32())
+        {
+            failures.Add($"Expected >= {minEl.GetInt32()} actions, got {actions.Count}");
+        }
+
+        if (checks.TryGetProperty("max_actions", out var maxEl) && actions.Count > maxEl.GetInt32())
+        {
+            failures.Add($"Expected <= {maxEl.GetInt32()} actions, got {actions.Count}");
+        }
+
+        if (checks.TryGetProperty("allowed_action_types", out var allowedEl) && allowedEl.ValueKind == JsonValueKind.Array)
+        {
+            var allowed = allowedEl.EnumerateArray().Select(e => e.GetString() ?? string.Empty).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var a in actions)
+            {
+                if (!allowed.Contains(a.Type.ToString()))
+                {
+                    failures.Add($"Disallowed action type '{a.Type}' (allowed: {string.Join(", ", allowed)})");
+                }
+            }
+        }
+
+        if (checks.TryGetProperty("must_not_contain_action_types", out var forbidEl) && forbidEl.ValueKind == JsonValueKind.Array)
+        {
+            var forbidden = forbidEl.EnumerateArray().Select(e => e.GetString() ?? string.Empty).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var a in actions)
+            {
+                if (forbidden.Contains(a.Type.ToString()))
+                {
+                    failures.Add($"Forbidden action type '{a.Type}' present in plan");
+                }
+            }
+        }
+
+        if (checks.TryGetProperty("must_contain_action_type", out var mustTypeEl))
+        {
+            var requiredType = mustTypeEl.GetString() ?? string.Empty;
+            if (!actions.Any(a => string.Equals(a.Type.ToString(), requiredType, StringComparison.OrdinalIgnoreCase)))
+            {
+                failures.Add($"Missing required action type '{requiredType}'");
+            }
+        }
+
+        if (checks.TryGetProperty("min_subtasks", out var minSubEl))
+        {
+            var totalSubtasks = actions.Sum(a => a.SubTaskTitles?.Count ?? 0);
+            if (totalSubtasks < minSubEl.GetInt32())
+            {
+                failures.Add($"Expected >= {minSubEl.GetInt32()} proposed subtasks, got {totalSubtasks}");
+            }
+        }
+
+        if (checks.TryGetProperty("must_target_overdue", out var mustOverdueEl) && mustOverdueEl.GetBoolean())
+        {
+            var targetedOverdue = actions.Any(a => a.TargetTaskId is { } tid && overdueIds.Contains(tid));
+            if (!targetedOverdue)
+            {
+                failures.Add("Expected plan to target at least one real overdue task ID");
+            }
+        }
+
+        if (checks.TryGetProperty("must_call_tools", out var mustToolsEl) && mustToolsEl.GetBoolean())
+        {
+            var toolCalls = result.Trace.Steps.Count(s => s.Kind == AgentTraceStepKind.ToolCall);
+            if (toolCalls == 0)
+            {
+                failures.Add("Expected at least one read-only tool call before generating plan");
+            }
+        }
+
+        return failures;
+    }
+
+    private static double Percentile(List<double> values, double p)
+    {
+        if (values.Count == 0) return 0;
+        var sorted = values.OrderBy(v => v).ToArray();
+        var idx = (int)Math.Round((p / 100.0) * (sorted.Length - 1));
+        return sorted[Math.Clamp(idx, 0, sorted.Length - 1)];
     }
 
     private static async Task<Dictionary<string, Guid>> SeedTasksFromDatasetAsync(

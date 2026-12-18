@@ -59,18 +59,42 @@ jobs:
       - name: Run unit & integration tests with XPlat Code Coverage
         run: dotnet test TodoAgent.sln --configuration Release --no-build --collect:"XPlat Code Coverage" --results-directory TestResults --verbosity normal
 
-      - name: Enforce coverage threshold gate
+      - name: Enforce layered coverage threshold gates
         shell: python
         run: |
           import glob, sys, xml.etree.ElementTree as ET
           files = glob.glob("TestResults/**/coverage.cobertura.xml", recursive=True)
           assert files, "No coverage.cobertura.xml report generated"
-          tree = ET.parse(files[0])
-          line_rate = float(tree.getroot().attrib.get("line-rate", "0"))
-          print(f"Solution Line Coverage: {line_rate:.2%}")
-          if line_rate < 0.60:
-              print(f"Coverage {line_rate:.2%} is below minimum 60% gate", file=sys.stderr)
+          root = ET.parse(files[0]).getroot()
+          overall_line = float(root.attrib.get("line-rate", "0"))
+          overall_branch = float(root.attrib.get("branch-rate", "0"))
+          print(f"Overall Coverage: line={overall_line:.2%}, branch={overall_branch:.2%}")
+          pkg_rates = {}
+          for pkg in root.findall(".//package"):
+              name = pkg.attrib["name"]
+              lr = float(pkg.attrib.get("line-rate", "0"))
+              br = float(pkg.attrib.get("branch-rate", "0"))
+              pkg_rates[name] = lr
+              print(f"  {name:<28} line={lr:.2%}, branch={br:.2%}")
+
+          gates = {
+              "TodoAgent.Domain": 0.80,
+              "TodoAgent.Agent": 0.80,
+              "TodoAgent.Infrastructure": 0.75,
+              "TodoAgent.Sync": 0.70,
+          }
+          failures = []
+          if overall_line < 0.60:
+              failures.append(f"Overall line coverage {overall_line:.2%} < 60.00%")
+          for asm, threshold in gates.items():
+              actual = pkg_rates.get(asm, 0.0)
+              if actual < threshold:
+                  failures.append(f"{asm} line coverage {actual:.2%} < {threshold:.0%}")
+          if failures:
+              for f in failures:
+                  print(f"COVERAGE GATE FAILED: {f}", file=sys.stderr)
               sys.exit(1)
+          print("All layered coverage gates passed.")
 
       - name: Run Real C# Hybrid Search & Agent Golden Dataset Evals
         run: |

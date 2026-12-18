@@ -33,20 +33,27 @@ internal static class Program
                 .ConfigureAwait(false);
         }
 
+        var benchCountStr = GetOptionValue(args, "--benchmark-scale");
+        if (!string.IsNullOrWhiteSpace(benchCountStr)
+            && int.TryParse(benchCountStr, out var benchCount))
+        {
+            return await EvalRunner.RunScaleBenchmarkAsync(benchCount, cts.Token).ConfigureAwait(false);
+        }
+
         var dbPath = ResolveDatabasePath(args);
         var logsDir = Path.Combine(
             Path.GetDirectoryName(Path.GetFullPath(dbPath)) ?? Path.GetTempPath(),
             "logs");
 
-        using var telemetry = new AgentTelemetryExporter(logsDir);
+        await using var telemetry = new AgentTelemetryExporter(logsDir);
         using var embeddingProvider = new ConfigurableEmbeddingProvider();
         using var repository = SqliteTodoRepository.FromDatabasePath(dbPath);
         await repository.InitializeAsync(cts.Token).ConfigureAwait(false);
 
-        var hybridSearch = new SqliteHybridSearchService(repository, embeddingProvider, TimeProvider.System);
+        using var hybridSearch = new SqliteHybridSearchService(repository, embeddingProvider, TimeProvider.System);
         var readTools = new TodoReadTools(repository, TimeProvider.System, hybridSearch);
         var validator = new ActionPlanValidator(repository, timeProvider: TimeProvider.System);
-        var server = new McpStdioServer(readTools, validator, Console.Error);
+        var server = new McpStdioServer(readTools, validator, Console.Error, requireInitializeHandshake: true);
 
         await server.RunAsync(Console.In, Console.Out, cts.Token).ConfigureAwait(false);
         return 0;

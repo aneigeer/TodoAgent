@@ -11,6 +11,7 @@ public sealed class UndoService : IUndoService, IDisposable
 {
     private readonly ITodoRepository _repository;
     private readonly IUndoHistoryStore? _historyStore;
+    private readonly Action<Exception>? _onPersistenceError;
     private readonly int _maxCapacity;
     private readonly LinkedList<UndoBatch> _history = new();
     private readonly LinkedList<UndoBatch> _redoHistory = new();
@@ -20,15 +21,19 @@ public sealed class UndoService : IUndoService, IDisposable
     public UndoService(
         ITodoRepository repository,
         int maxCapacity = 30,
-        IUndoHistoryStore? historyStore = null)
+        IUndoHistoryStore? historyStore = null,
+        Action<Exception>? onPersistenceError = null)
     {
         ArgumentNullException.ThrowIfNull(repository);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxCapacity, 1);
 
         _repository = repository;
         _historyStore = historyStore ?? repository as IUndoHistoryStore;
+        _onPersistenceError = onPersistenceError;
         _maxCapacity = maxCapacity;
     }
+
+    public event EventHandler<Exception>? PersistenceFailed;
 
     public bool CanUndo
     {
@@ -325,9 +330,10 @@ public sealed class UndoService : IUndoService, IDisposable
             {
                 await PersistSnapshotAsync(CancellationToken.None).ConfigureAwait(false);
             }
-            catch
+            catch (Exception ex)
             {
-                // Best-effort background persistence; ignore transient store errors.
+                _onPersistenceError?.Invoke(ex);
+                PersistenceFailed?.Invoke(this, ex);
             }
         });
     }

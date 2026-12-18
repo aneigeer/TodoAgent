@@ -12,6 +12,12 @@ public interface IEmbeddingProvider
 
     int Dimensions { get; }
 
+    /// <summary>
+    /// True for zero-network local providers; false for remote HTTP embedding APIs whose indexing
+    /// should run asynchronously off the search hot path.
+    /// </summary>
+    bool IsLocalFast => true;
+
     Task<float[]> EmbedAsync(string text, CancellationToken cancellationToken = default);
 
     async Task<IReadOnlyList<float[]>> EmbedBatchAsync(

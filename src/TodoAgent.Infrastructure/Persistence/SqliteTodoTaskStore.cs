@@ -150,11 +150,11 @@ internal sealed class SqliteTodoTaskStore
 
             if (!string.IsNullOrWhiteSpace(query.Tag))
             {
-                whereClauses.Add("LOWER(' ' || t.tags_text || ' ') LIKE LOWER(@tagPattern) ESCAPE '\\'");
-                cmd.Parameters.AddWithValue("@tagPattern", $"% {EscapeLikePattern(query.Tag)} %");
+                whereClauses.Add("EXISTS (SELECT 1 FROM todo_tags tt WHERE tt.task_id = t.id AND tt.tag_lower = LOWER(@tagExact))");
+                cmd.Parameters.AddWithValue("@tagExact", query.Tag.Trim());
             }
 
-            AppendSearchClause(cmd, whereClauses, query.SearchText);
+            _ = AppendSearchClause(cmd, whereClauses, query.SearchText, joinMode: SearchJoinMode.Subquery);
 
             var whereSql = whereClauses.Count == 0 ? string.Empty : $"WHERE {string.Join(" AND ", whereClauses)}";
             cmd.CommandText = $"""
@@ -211,6 +211,46 @@ internal sealed class SqliteTodoTaskStore
         }, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<IReadOnlyList<TaskSearchIndexHeader>> ListTaskIndexHeadersAsync(
+        bool includeArchived,
+        CancellationToken cancellationToken = default)
+    {
+        return await _context.ExecuteAsync(async connection =>
+        {
+            var results = new List<TaskSearchIndexHeader>();
+            await using var cmd = connection.CreateCommand();
+            var whereSql = includeArchived ? string.Empty : "WHERE status != 3";
+            cmd.CommandText = $"""
+                SELECT id, title, notes, tags_text, status, priority, updated_at
+                FROM todo_items
+                {whereSql}
+                """;
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                results.Add(new TaskSearchIndexHeader(
+                    Id: Guid.Parse(reader.GetString(0)),
+                    Title: reader.GetString(1),
+                    Notes: reader.GetString(2),
+                    TagsText: reader.GetString(3),
+                    Status: (TodoStatus)reader.GetInt32(4),
+                    Priority: (TodoPriority)reader.GetInt32(5),
+                    UpdatedAt: DateTimeOffset.Parse(reader.GetString(6), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)));
+            }
+
+            return (IReadOnlyList<TaskSearchIndexHeader>)results;
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal sealed record TaskSearchIndexHeader(
+        Guid Id,
+        string Title,
+        string Notes,
+        string TagsText,
+        TodoStatus Status,
+        TodoPriority Priority,
+        DateTimeOffset UpdatedAt);
+
     public async Task<IReadOnlyList<TodoItem>> ListSearchCandidatesAsync(
         bool includeArchived,
         int maxCount = 500,
@@ -255,12 +295,12 @@ internal sealed class SqliteTodoTaskStore
                 whereClauses.Add("t.status != 3");
             }
 
-            var usedFts = AppendSearchClause(cmd, whereClauses, normalized, joinFtsTable: true);
+            var searchMode = AppendSearchClause(cmd, whereClauses, normalized, joinMode: SearchJoinMode.DirectJoin);
             var whereSql = whereClauses.Count == 0 ? string.Empty : $"WHERE {string.Join(" AND ", whereClauses)}";
 
-            if (usedFts)
+            if (searchMode == SearchExecutionMode.TrigramFts)
             {
-                // Rank FTS5 hits using native BM25 with higher weight on title (10.0) and tags (4.0) than notes (2.0).
+                // Rank FTS5 trigram hits using native BM25 with higher weight on title (10.0) and tags (4.0) than notes (2.0).
                 cmd.CommandText = $"""
                     SELECT {SelectAliasedItemColumns}
                     FROM todo_items t
@@ -268,6 +308,22 @@ internal sealed class SqliteTodoTaskStore
                     {whereSql}
                     ORDER BY
                         bm25(todo_items_fts, 10.0, 2.0, 4.0) ASC,
+                        CASE WHEN t.status IN (0, 1) THEN 0 ELSE 1 END ASC,
+                        t.priority DESC,
+                        t.updated_at DESC
+                    LIMIT @limit
+                    """;
+            }
+            else if (searchMode == SearchExecutionMode.BigramFts)
+            {
+                // Rank CJK 2-char & mixed short-token hits via indexed bigram FTS5 + native BM25 (no full-table LIKE scan).
+                cmd.CommandText = $"""
+                    SELECT {SelectAliasedItemColumns}
+                    FROM todo_items t
+                    INNER JOIN todo_items_fts_bigrams ON todo_items_fts_bigrams.task_id = t.id
+                    {whereSql}
+                    ORDER BY
+                        bm25(todo_items_fts_bigrams, 0.0, 10.0, 2.0, 4.0) ASC,
                         CASE WHEN t.status IN (0, 1) THEN 0 ELSE 1 END ASC,
                         t.priority DESC,
                         t.updated_at DESC
@@ -580,10 +636,12 @@ internal sealed class SqliteTodoTaskStore
         Guid id,
         CancellationToken cancellationToken)
     {
+        var idStr = id.ToString("D");
+        await DeleteBigramsInternalAsync(connection, transaction, idStr, cancellationToken).ConfigureAwait(false);
         await using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = "DELETE FROM todo_items WHERE id = @id";
-        cmd.Parameters.AddWithValue("@id", id.ToString("D"));
+        cmd.Parameters.AddWithValue("@id", idStr);
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -634,6 +692,14 @@ internal sealed class SqliteTodoTaskStore
 
         BindItemParameters(cmd, item);
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        await SyncNormalizedTagsAndBigramsAsync(
+            connection,
+            transaction,
+            item.Id.ToString("D"),
+            item.Title,
+            item.Notes,
+            item.Tags,
+            cancellationToken).ConfigureAwait(false);
     }
 
     internal static async Task<int> UpdateItemAsync(
@@ -665,8 +731,155 @@ internal sealed class SqliteTodoTaskStore
             """;
 
         BindItemParameters(cmd, item);
-        return await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        var affected = await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        if (affected > 0)
+        {
+            await SyncNormalizedTagsAndBigramsAsync(
+                connection,
+                transaction,
+                item.Id.ToString("D"),
+                item.Title,
+                item.Notes,
+                item.Tags,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        return affected;
     }
+
+    internal static async Task SyncNormalizedTagsAndBigramsAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string taskId,
+        string title,
+        string notes,
+        IReadOnlyList<string> tags,
+        CancellationToken cancellationToken)
+    {
+        await using (var delTags = connection.CreateCommand())
+        {
+            delTags.Transaction = transaction;
+            delTags.CommandText = "DELETE FROM todo_tags WHERE task_id = @task_id";
+            delTags.Parameters.AddWithValue("@task_id", taskId);
+            await delTags.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        var seenTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rawTag in tags)
+        {
+            var normalized = rawTag?.Trim().ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(normalized) || !seenTags.Add(normalized))
+            {
+                continue;
+            }
+
+            await using var insTag = connection.CreateCommand();
+            insTag.Transaction = transaction;
+            insTag.CommandText = "INSERT OR IGNORE INTO todo_tags (task_id, tag_lower) VALUES (@task_id, @tag)";
+            insTag.Parameters.AddWithValue("@task_id", taskId);
+            insTag.Parameters.AddWithValue("@tag", normalized);
+            await insTag.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await DeleteBigramsInternalAsync(connection, transaction, taskId, cancellationToken).ConfigureAwait(false);
+
+        await using var insFts = connection.CreateCommand();
+        insFts.Transaction = transaction;
+        insFts.CommandText = """
+            INSERT INTO todo_items_fts_bigrams (task_id, title_tokens, notes_tokens, tags_tokens)
+            VALUES (@task_id, @title_tokens, @notes_tokens, @tags_tokens)
+            """;
+        insFts.Parameters.AddWithValue("@task_id", taskId);
+        insFts.Parameters.AddWithValue("@title_tokens", TokenizeForBigramFts(title));
+        insFts.Parameters.AddWithValue("@notes_tokens", TokenizeForBigramFts(notes));
+        insFts.Parameters.AddWithValue("@tags_tokens", TokenizeForBigramFts(string.Join(' ', tags)));
+        await insFts.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task DeleteBigramsInternalAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string taskId,
+        CancellationToken cancellationToken)
+    {
+        await using var delFts = connection.CreateCommand();
+        delFts.Transaction = transaction;
+        delFts.CommandText = "DELETE FROM todo_items_fts_bigrams WHERE task_id = @task_id";
+        delFts.Parameters.AddWithValue("@task_id", taskId);
+        await delFts.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static string TokenizeForBigramFts(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return string.Empty;
+        }
+
+        var tokens = new List<string>();
+        var currentLatin = new StringBuilder();
+        var currentCjk = new List<char>();
+
+        void FlushLatin()
+        {
+            if (currentLatin.Length > 0)
+            {
+                tokens.Add(currentLatin.ToString());
+                currentLatin.Clear();
+            }
+        }
+
+        void FlushCjk()
+        {
+            if (currentCjk.Count == 0)
+            {
+                return;
+            }
+
+            if (currentCjk.Count == 1)
+            {
+                tokens.Add(currentCjk[0].ToString());
+            }
+            else
+            {
+                for (var i = 0; i < currentCjk.Count - 1; i++)
+                {
+                    tokens.Add(new string([currentCjk[i], currentCjk[i + 1]]));
+                }
+            }
+
+            currentCjk.Clear();
+        }
+
+        foreach (var ch in text.ToLowerInvariant())
+        {
+            if (IsCjkChar(ch))
+            {
+                FlushLatin();
+                currentCjk.Add(ch);
+            }
+            else if (char.IsLetterOrDigit(ch))
+            {
+                FlushCjk();
+                currentLatin.Append(ch);
+            }
+            else
+            {
+                FlushLatin();
+                FlushCjk();
+            }
+        }
+
+        FlushLatin();
+        FlushCjk();
+        return string.Join(' ', tokens);
+    }
+
+    private static bool IsCjkChar(char ch) =>
+        (ch >= '\u4E00' && ch <= '\u9FFF')
+        || (ch >= '\u3400' && ch <= '\u4DBF')
+        || (ch >= '\u3040' && ch <= '\u30FF')
+        || (ch >= '\uAC00' && ch <= '\uD7AF');
 
     internal static async Task ReplaceSubTasksAsync(
         SqliteConnection connection,
@@ -727,15 +940,28 @@ internal sealed class SqliteTodoTaskStore
         cmd.Parameters.AddWithValue("@assigned_by_name", item.AssignedByName ?? (object)DBNull.Value);
     }
 
-    private static bool AppendSearchClause(
+    private enum SearchJoinMode
+    {
+        Subquery = 0,
+        DirectJoin = 1,
+    }
+
+    private enum SearchExecutionMode
+    {
+        NoneOrLike = 0,
+        TrigramFts = 1,
+        BigramFts = 2,
+    }
+
+    private static SearchExecutionMode AppendSearchClause(
         SqliteCommand cmd,
         List<string> whereClauses,
         string? searchText,
-        bool joinFtsTable = false)
+        SearchJoinMode joinMode = SearchJoinMode.Subquery)
     {
         if (string.IsNullOrWhiteSpace(searchText))
         {
-            return false;
+            return SearchExecutionMode.NoneOrLike;
         }
 
         var tokens = searchText
@@ -743,7 +969,7 @@ internal sealed class SqliteTodoTaskStore
 
         if (tokens.Length == 0)
         {
-            return false;
+            return SearchExecutionMode.NoneOrLike;
         }
 
         var canUseFtsTrigram = tokens.All(token => token.Length >= 3);
@@ -762,11 +988,37 @@ internal sealed class SqliteTodoTaskStore
                 ftsBuilder.Append('"');
             }
 
-            whereClauses.Add(joinFtsTable
+            whereClauses.Add(joinMode == SearchJoinMode.DirectJoin
                 ? "todo_items_fts MATCH @ftsQuery"
                 : "t.rowid IN (SELECT rowid FROM todo_items_fts WHERE todo_items_fts MATCH @ftsQuery)");
             cmd.Parameters.AddWithValue("@ftsQuery", ftsBuilder.ToString());
-            return true;
+            return SearchExecutionMode.TrigramFts;
+        }
+
+        // For 2-char Chinese words (e.g. "组会", "周报") and mixed short tokens (e.g. "AI 测试"),
+        // use the indexed bigram FTS5 table + BM25 instead of degenerating into a full-table LIKE scan.
+        var bigramTokens = TokenizeForBigramFts(searchText)
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (bigramTokens.Length > 0)
+        {
+            var bigramBuilder = new StringBuilder();
+            for (var i = 0; i < bigramTokens.Length; i++)
+            {
+                if (i > 0)
+                {
+                    bigramBuilder.Append(' ');
+                }
+
+                bigramBuilder.Append('"');
+                bigramBuilder.Append(bigramTokens[i].Replace("\"", "\"\"", StringComparison.Ordinal));
+                bigramBuilder.Append('"');
+            }
+
+            whereClauses.Add(joinMode == SearchJoinMode.DirectJoin
+                ? "todo_items_fts_bigrams MATCH @ftsBigramQuery"
+                : "t.id IN (SELECT task_id FROM todo_items_fts_bigrams WHERE todo_items_fts_bigrams MATCH @ftsBigramQuery)");
+            cmd.Parameters.AddWithValue("@ftsBigramQuery", bigramBuilder.ToString());
+            return SearchExecutionMode.BigramFts;
         }
 
         for (var i = 0; i < tokens.Length; i++)
@@ -779,7 +1031,7 @@ internal sealed class SqliteTodoTaskStore
             cmd.Parameters.AddWithValue(paramName, $"%{EscapeLikePattern(tokens[i])}%");
         }
 
-        return false;
+        return SearchExecutionMode.NoneOrLike;
     }
 
     private static string EscapeLikePattern(string value) => value

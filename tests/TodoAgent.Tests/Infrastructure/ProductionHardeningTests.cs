@@ -79,12 +79,14 @@ public sealed class ProductionHardeningTests
             await repo.AddAsync(task);
 
             // Populate two different embedding models for the exact same task_id.
-            var hashService = new SqliteHybridSearchService(repo, new LocalHashEmbeddingProvider());
+            using var hashService = new SqliteHybridSearchService(repo, new LocalHashEmbeddingProvider());
+            await hashService.WarmIndexAsync();
             var hashHits = await hashService.SearchHybridAsync("composite embedding");
             Assert.Contains(hashHits, h => h.Task.Id == task.Id);
 
             var secondModel = new ConstantEmbeddingProvider("custom-model-v2", [1f, 0f, 0f, 0f]);
-            var secondService = new SqliteHybridSearchService(repo, secondModel);
+            using var secondService = new SqliteHybridSearchService(repo, secondModel);
+            await secondService.WarmIndexAsync();
             var secondHits = await secondService.SearchHybridAsync("composite embedding");
             Assert.Contains(secondHits, h => h.Task.Id == task.Id);
 
@@ -95,7 +97,7 @@ public sealed class ProductionHardeningTests
             Assert.True(secondCache.ContainsKey(task.Id));
 
             // Failing remote embedding provider degrades gracefully to BM25 results instead of throwing.
-            var failingService = new SqliteHybridSearchService(repo, new ThrowingEmbeddingProvider());
+            using var failingService = new SqliteHybridSearchService(repo, new ThrowingEmbeddingProvider());
             var degradedHits = await failingService.SearchHybridAsync("composite embedding");
             Assert.Contains(degradedHits, h => h.Task.Id == task.Id);
             Assert.All(degradedHits, h => Assert.Equal("lexical-bm25", h.MatchReason));
@@ -107,13 +109,13 @@ public sealed class ProductionHardeningTests
     }
 
     [Fact]
-    public void AgentTelemetryExporter_RecordsRealNonNullActivitiesAndMetricsToJsonl()
+    public async Task AgentTelemetryExporter_RecordsRealNonNullActivitiesAndMetricsToJsonl()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), $"todoagent-otel-{Guid.NewGuid():N}");
         try
         {
             string jsonlPath;
-            using (var exporter = new AgentTelemetryExporter(jsonlDirectory: tempDir))
+            await using (var exporter = new AgentTelemetryExporter(jsonlDirectory: tempDir))
             {
                 using (var activity = AgentTelemetry.ActivitySource.StartActivity("agent.test.span"))
                 {
@@ -122,6 +124,7 @@ public sealed class ProductionHardeningTests
                 }
 
                 AgentTelemetry.LlmRequestsTotal.Add(1, new KeyValuePair<string, object?>("model", "unit-test"));
+                await exporter.FlushAsync();
 
                 Assert.Contains(exporter.RecentSpans, s => s.Name == "agent.test.span");
                 Assert.Contains(exporter.RecentMetrics, m => m.InstrumentName == "todoagent.llm.requests");

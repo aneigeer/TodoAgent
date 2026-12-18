@@ -106,7 +106,7 @@ public sealed class TaskPlanningAgent
         var today = DomainRules.GetLocalToday(_timeProvider);
         var messages = new List<LlmMessage>
         {
-            new(LlmRole.System, BuildSystemPrompt(today)),
+            new(LlmRole.System, PromptRegistry.BuildTaskPlanningSystemPrompt(today)),
             new(LlmRole.User, userPrompt.Trim()),
         };
 
@@ -120,38 +120,5 @@ public sealed class TaskPlanningAgent
                 ReadTools: _readTools,
                 OnStreamChunk: onStreamChunk),
             cancellationToken);
-    }
-
-    private static string BuildSystemPrompt(DateOnly today)
-    {
-        var todayIso = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-        return $$"""
-            You are TodoAgent, a careful local-first task planning assistant.
-            Today's local date is {{todayIso}}.
-
-            Rules:
-            1. Always inspect current tasks first using the provided read-only tools (`get_workload_summary`, `list_overdue_tasks`, `search_tasks`) before proposing modifications to existing tasks.
-            2. Never invent or guess a `targetTaskId`. Every `targetTaskId` MUST come verbatim from a tool result.
-            3. You cannot mutate the database directly. Return ONLY a strict JSON object representing an ActionPlan for human approval:
-            {
-              "summary": "Concise human-readable plan summary",
-              "actions": [
-                {
-                  "type": "Create | Update | Complete | Archive | SplitSubtasks",
-                  "targetTaskId": "GUID (required except for Create; omit for Create)",
-                  "title": "Optional string (required for Create)",
-                  "notes": "Optional string",
-                  "priority": "Low | Medium | High | Urgent",
-                  "dueDate": "YYYY-MM-DD",
-                  "clearDueDate": false,
-                  "tags": ["optional", "tags"],
-                  "subTaskTitles": ["Required for SplitSubtasks"],
-                  "rationale": "Brief reason shown on the Diff review card"
-                }
-              ]
-            }
-            4. Keep changes safe and minimal: at most 10 actions per plan and at most 5 Archive actions.
-            5. Respond in the same language as the user's request. Output raw JSON only with no extra commentary.
-            """;
     }
 }

@@ -1,3 +1,4 @@
+using TodoAgent.Domain.Models;
 using TodoAgent.Domain.Team;
 
 namespace TodoAgent.Infrastructure.Sync;
@@ -21,9 +22,23 @@ public sealed record AtomicJoinResult(
     TeamMember? Member,
     string LeaderName);
 
+public enum AtomicTaskUpdateOutcome
+{
+    Succeeded = 0,
+    Forbidden = 1,
+    Conflict = 2,
+}
+
+public sealed record AtomicTaskUpdateResult(
+    AtomicTaskUpdateOutcome Outcome,
+    TodoItem? Task,
+    DateTimeOffset? ServerUpdatedAt = null,
+    string? ErrorMessage = null);
+
 /// <summary>
-/// Persists device-credential bindings, TTL-bounded session tokens, and atomic join transactions
-/// for LAN sync subordinates so identity binding and sessions survive Leader host restarts without TOCTOU races.
+/// Persists device-credential bindings, TTL-bounded session tokens, atomic join/update transactions,
+/// and durable monotonic sync revisions for LAN sync so identity binding, optimistic concurrency,
+/// and revisions survive Leader host restarts without TOCTOU races.
 /// </summary>
 public interface ITeamSyncSessionStore
 {
@@ -54,5 +69,26 @@ public interface ITeamSyncSessionStore
         string sessionTokenHash,
         DateTimeOffset now,
         DateTimeOffset expiresAt,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Atomically reads the current task, validates assignee ownership, checks <paramref name="expectedUpdatedAt"/>,
+    /// validates status transitions, and writes the server-timestamped update inside one BEGIN IMMEDIATE transaction.
+    /// Eliminates TOCTOU lost updates under concurrent writes.
+    /// </summary>
+    Task<AtomicTaskUpdateResult> AtomicUpdateTaskAsync(
+        Guid actorMemberId,
+        string actorMemberName,
+        TodoItem incoming,
+        DateTimeOffset? expectedUpdatedAt,
+        DateTimeOffset serverNow,
+        CancellationToken cancellationToken = default);
+
+    Task<long> AdvanceSyncRevisionAsync(
+        Guid? affectedAssigneeId = null,
+        CancellationToken cancellationToken = default);
+
+    Task<long> GetEffectiveMemberRevisionAsync(
+        Guid memberId,
         CancellationToken cancellationToken = default);
 }

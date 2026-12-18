@@ -22,7 +22,7 @@ public sealed class EnterpriseModeViewModelTests
             await leader.InitializeAsync();
             await leader.UpsertTeamMemberAsync(TeamMember.Create("组长", TeamRole.Leader, FixedUtc));
             using var remote = new LanTeamSyncHost(leader);
-            remote.Start(0, "123456");
+            await remote.StartAsync(0, "123456");
             using var repo = new SqliteTodoRepository("Data Source=:memory:");
             using var undo = new UndoService(repo);
             var settings = new AppSettingsStore(Path.Combine(directory.FullName, "settings.json"));
@@ -52,7 +52,7 @@ public sealed class EnterpriseModeViewModelTests
             Assert.Equal("私人纪要", vm.EditNotes);
             Assert.Empty(await leader.ListAllTasksAsync());
 
-            host.Start(0, "654321");
+            await host.StartAsync(0, "654321");
             await vm.ToggleEnterpriseModeCommand.ExecuteAsync(null);
             Assert.False(host.IsRunning);
             Assert.False(client.IsConnected);
