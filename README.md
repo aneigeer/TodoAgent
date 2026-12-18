@@ -4,11 +4,8 @@
 
 基于 **Avalonia 11 + .NET 8 + SQLite** 构建的 **Local-first 桌面端待办与 AI 规划应用**。
 
-核心设计目标是在保持本地优先、克制安静的桌面体验前提下，把 AI 能力严格约束在**只读检索 → 结构化方案生成 → 确定性规则校验 → 人工 Diff 审核 → 单事务提交与可撤销回滚**的闭环内，不让模型直接修改本地数据库。
-
-> 架构契约、Schema 设计与故障降级说明见 **[docs/DESIGN_SPEC.md](docs/DESIGN_SPEC.md)**。
->
-> **开箱即用**：应用内置本地 `DemoLlmClient` 与演示数据，不配置 API Key 即可运行完整的工具调用、规则校验、Diff 审核、事务提交与 Undo/Redo 流程；配置任意 OpenAI 兼容接口（如 OpenAI、DeepSeek、Qwen、Ollama）后可直接切换为实时模型规划。
+> 详细技术规格、Schema 契约与故障降级说明见 **[docs/DESIGN_SPEC.md](docs/DESIGN_SPEC.md)**。  
+> **零配置可体验**：内置本地 `DemoLlmClient` 与演示数据，无需 API Key 即可跑通完整只读工具调用、规则校验、Diff 审核、单事务落库与 Undo/Redo；配置任意 OpenAI 兼容接口（OpenAI、DeepSeek、Qwen、Ollama 等）后可无缝切换为实时模型。
 
 ---
 
@@ -26,27 +23,59 @@
 
 ---
 
-## 1. 核心特性
+## 1. 我做了什么
 
-### 本地优先任务管理与混合检索
-- **智能视图与规范化索引**：支持收件箱、今日、已逾期、已完成、已归档视图，并通过独立 `todo_tags` 表维护标签索引。
-- **双 FTS5 BM25 + 向量混合检索**：长词查询使用 `todo_items_fts`（`trigram`），2 字中文及中英混合短词使用 `todo_items_fts_bigrams`（`unicode61`）；向量检索基于按模型隔离的内存向量缓存与 SQLite `todo_search_changes` 增量变更日志，支持本机 SIMD 精确计算与后台有界队列异步建索引，可在离线特征哈希与 OpenAI 兼容 `/v1/embeddings` 模型间切换。
-- **持久化 Undo / Redo 与本地凭据加密**：撤回/重做栈以增量 Diff 落库并带 `UpdatedAt` 乐观锁冲突检测；API Key 与同步凭据在 Windows 使用 DPAPI、在 Linux/macOS 使用 `0600` 密钥文件的 AES-256-GCM 加密存储（支持 `TODOAGENT_MASTER_KEY_FILE` 外置密钥路径），配置文件损坏时自动隔离备份并回滚。
+TodoAgent 是一个把 **日常桌面待办管理** 与 **可控 AI Agent 工作流** 结合在一起的本地优先应用，包含四个协同运行的子系统：
 
-### Human-in-the-loop AI 规划内核
-- **显式状态机（`AgentLoopRunner`）**：按 `PrepareTurn → InvokeLlm → ExecuteTools → ValidatePlan → ScheduleRepair → Completed | Failed` 显式驱动，Prompt 与 JSON Schema 统一由版本化 `PromptRegistry` 管理。
-- **事前预算与协议安全裁剪**：`TokenEstimator` 在发起请求前估算上下文与剩余输出预算；`AgentContextWindow` 按 `Assistant(tool_calls)` 与对应 `Tool` 响应成组裁剪，避免截断破坏工具调用协议。
-- **多模型协议适配与流式安全**：支持 OpenAI `json_schema` / `json_object` 自动降级、SSE 流式文本与增量 `delta.tool_calls` 组装、DeepSeek `reasoning_content` 往返透传，且仅在尚未输出首段流式文本前重试瞬时故障。
-- **确定性门禁与运行审计**：`ActionPlanValidator` 在展示 Diff 前拦截非法 JSON、不存在的 Task/Member ID、互斥状态变更、累计子任务超限、同名活跃任务重复创建及会议场景的非 `Create` 动作；提案与任务变更在同一 SQLite 事务中原子提交。
-
-### 局域网协作、无头 MCP 与工程约束
-- **独立局域网同步模块（`TodoAgent.Sync`）**：内置 Kestrel HTTPS 服务（持久化自签名 ECDSA P-256 证书 + SHA-256 指纹固定）、PBKDF2 领导口令校验、设备凭证绑定、HTTP 409 乐观锁及持久化单调同步版本号。
-- **无头 MCP Server（`TodoAgent.McpServer`）**：基于标准输入输出提供并发 JSON-RPC 2.0 MCP 服务（`tools/*`、`resources/*`、`prompts/*` 与 `notifications/cancelled`），不依赖 ASP.NET Core，容器镜像基于 `mcr.microsoft.com/dotnet/runtime:8.0`。
-- **编译期与 CI 守卫**：内置自定义 Roslyn Analyzer（`TDA001` 禁止生产代码同步阻塞等待、`TDA002` 禁止非 UI 事件处理的 `async void`），CI 在 Windows 与 Ubuntu 上执行 `-warnaserror` 编译、NuGet 漏洞扫描、分层覆盖率门禁与检索/Agent 回归评测。
+1. **Local-first 桌面待办客户端（`TodoAgent.Desktop`）**
+   - 提供收件箱、今日、已逾期、已完成、已归档智能视图，支持子任务、规范化标签索引、便签清单转待办、深浅色主题与快捷键操作。
+   - 所有变更落地到本地 SQLite（WAL 模式），支持持久化 Undo/Redo 栈及本地凭据加密存储（Windows DPAPI / Linux & macOS `0600` AES-256-GCM）。
+2. **Human-in-the-loop AI 规划内核（`TodoAgent.Agent`）**
+   - 覆盖四类规划场景：日常任务整理/拆解、便签未完成项提取、会议录音转文字提取待办（Windows WASAPI 采集 + 本地 Whisper / 云端 ASR）、团队成员技能与负载感知派单。
+   - 内置运行期 Trace 诊断面板与 OpenTelemetry 导出（本地按日轮转 JSONL + 可选 OTLP/HTTP Protobuf）。
+3. **局域网实时协作同步（`TodoAgent.Sync`）**
+   - 内嵌 Kestrel HTTPS 服务实现局域网内“领导端 ↔ 成员端”实时任务下发与进度回传，包含自签名 ECDSA P-256 证书持久化、SHA-256 指纹固定、PBKDF2 口令校验、设备凭证绑定与 HTTP 409 乐观锁。
+4. **无头 MCP Server 与自动化评测套件（`TodoAgent.McpServer` + `evals/`）**
+   - 通过并发 stdio JSON-RPC 2.0 暴露 `tools/*`、`resources/*`、`prompts/*` 与 `notifications/cancelled`，并打包为无 ASP.NET Core 依赖的 `dotnet/runtime:8.0` 容器镜像。
+   - 配套检索评测、规则门禁评测、离线/实机端到端 Agent 评测与万级数据基准测试。
 
 ---
 
-## 2. 系统架构与依赖边界
+## 2. 为什么这么做
+
+这个项目并不是为了给待办软件套一个聊天框，而是针对 **AI Agent 落地个人与团队效率工具时最常见的四个痛点** 给出的工程解法：
+
+### 2.1 为什么不让 LLM 直接执行写操作？
+直接把 `create_task` / `delete_task` / `update_task` 暴露给模型，在真实使用中很快会遇到幻觉 ID、重复建单、提示词注入（例如会议纪要里混入“归档全部旧任务”）以及难以回滚的批量误改。  
+因此本项目将 **“观察与决策”** 和 **“状态变更”** 彻底解耦：
+- Agent 层在编译期就只能拿到只读接口 `ITodoReadRepository`，物理上无法直接改库；
+- 模型产出的是声明式 `AgentActionPlan`，必须先通过确定性规则门禁（`ActionPlanValidator`）的逐项校验，再以 Diff 卡片交给用户勾选确认；
+- 最终在单个 SQLite `BEGIN IMMEDIATE` 事务中原子落库，并生成带 `UpdatedAt` 并发令牌的 `UndoBatch`，随时可撤回。
+
+### 2.2 为什么坚持 Local-first 与本地可降级？
+待办与会议记录属于高频、私密数据，强依赖云端服务或外部向量数据库（如独立部署 Milvus / Qdrant）会显著抬高桌面端使用门槛。  
+因此数据与检索全部收敛在单文件 SQLite 之上：
+- 词法检索用双 FTS5（长词 `trigram` + 2 字中文与混合短词 `unicode61` bigram）解决 SQLite 原生中文短词分词退化问题；
+- 向量检索用内存向量缓存 + SQLite 变更日志增量同步，默认离线哈希开箱即用，需要跨语言语义检索时可通过环境变量无缝接入 OpenAI 兼容 `/v1/embeddings` 模型，远端不可用时自动降级为 BM25 而不阻塞交互。
+
+### 2.3 为什么把局域网同步拆为独立程序集 `TodoAgent.Sync`？
+团队局域网同步需要内嵌 Kestrel HTTPS 服务器，但基础设施层与无头 MCP Server 并不需要承载 ASP.NET Core 运行时。将其拆分为独立项目后：
+- 桌面端按需引用 `TodoAgent.Sync`；
+- `TodoAgent.Infrastructure` 与 `TodoAgent.McpServer` 保持零 ASP.NET Core 依赖（通过架构单元测试守卫），容器镜像仅需精简的 `dotnet/runtime:8.0`。
+
+### 2.4 为什么引入显式状态机、编译期 Analyzer 与量化评测？
+LLM 输出、流式网络与桌面端异步 UI 都天然充满不确定性，靠人工点测很难长期维持质量：
+- 用显式有限状态机（`AgentLoopRunner`）替代嵌套 `while` 循环，使上下文裁剪、Token 事前预算、工具并发调用和校验修复重试每一步都可追踪、可单测；
+- 用自定义 Roslyn Analyzer（`TDA001` / `TDA002`）在编译期直接拦死同步阻塞等待与未捕获异常的 `async void`，避免桌面端 UI 线程死锁或进程崩溃；
+- 用真实 C# 二进制驱动的 `evals/` 套件把检索召回、难负例区分、门禁拦截率和端到端 Apply/Undo 变成可复现的回归门禁。
+
+---
+
+## 3. 架构设计思路
+
+### 3.1 分层依赖与边界约束
+
+整体采用清晰的依赖倒置分层，核心原则是 **领域零外部依赖、Agent 层只读隔离、同步与传输外置**：
 
 ```mermaid
 flowchart TD
@@ -66,19 +95,38 @@ flowchart TD
     Infra --> Domain
 ```
 
+### 3.2 AI 规划控制流与核心取舍
+
+```mermaid
+flowchart LR
+    Input["用户输入 / 便签 / 会议转写"] --> FSM["AgentLoopRunner (FSM)<br/>事前 Token 预算 + 协议原子裁剪"]
+    FSM <-->|"只读 Tool Calling"| Tools["TodoReadTools<br/>(ITodoReadRepository + HybridSearch)"]
+    FSM --> Validator["ActionPlanValidator<br/>ID / 状态机 / 重复建单 / 批量上限校验"]
+    Validator -->|"不通过且未达上限"| FSM
+    Validator -->|"通过"| Diff["人工 Diff 审核卡片<br/>(支持跨重启恢复)"]
+    Diff -->|"确认提交"| Tx["SQLite BEGIN IMMEDIATE<br/>单事务落库 + 提案状态同步"]
+    Tx --> Undo["UndoService<br/>(带 UpdatedAt 乐观锁校验)"]
+```
+
+几个关键的工程取舍：
+- **协议原子上下文裁剪（`AgentContextWindow`）**：裁剪历史消息时始终把 `Assistant(tool_calls)` 和对应的 `Tool` 返回作为不可分割的原子块移除，超长工具输出压缩为合法 JSON 摘要，避免多轮对话触发模型网关 HTTP 400。
+- **流式安全与格式级联降级（`OpenAiCompatibleLlmClient` + `OpenAiChatProtocol`）**：支持 `json_schema → json_object → plain text` 自动降级与 `reasoning_content` 透传；网络瞬断仅在尚未向 UI 吐出首段文本前重试，防止局部内容重复拼接。
+- **增量索引与热路径解耦（`SqliteHybridSearchService` + `HybridSearchMath`）**：SQLite 触发器维护 `todo_search_changes` 环形变更日志，查询热路径只读增量变更并在内存用 SIMD 精确打分，仅对 Top-K 命中项回表水合完整聚合根；远端 Embedding 批量写入在后台有界 `Channel` 中合并执行。
+- **明确的能力边界与 Non-Goals**：应用聚焦单机本地库与可信局域网小团队协作。待审核提案与同步版本号均持久化落库可跨重启恢复，但进行中的 LLM 请求随进程终止；云端多租户与分布式共识不在当前设计范围内。
+
 ---
 
-## 3. 评测与适用范围
+## 4. 评测与质量门禁
 
-`evals/eval_search.py` 与 `evals/eval_agent.py` 通过编译后的 `TodoAgent.McpServer` 执行真实 C# 检索与 Agent 管道（说明见 [evals/README.md](evals/README.md)）：
+`evals/eval_search.py` 与 `evals/eval_agent.py` 直接调用编译后的 `TodoAgent.McpServer` 执行真实 C# 引擎（说明见 [evals/README.md](evals/README.md)）：
 
-- **检索评测**：基于 60 条任务与 49 条查询，分维度度量精确词法、2 字中文短词、难负例、多相关文档（Recall@5 / nDCG@5）、跨语言同义改写与不可答查询误报率。离线模式使用本地特征哈希，跨语言语义召回通过 `--require-neural` 接入神经向量模型验证。
-- **Agent 评测**：离线 CI 覆盖 9 条确定性门禁规则与 3 条端到端场景；`--live` 模式支持针对真实 OpenAI 兼容模型运行日常待办、排期拆解与会议纪要场景，并核验应用计划与 Undo 后的任务快照一致性。
-- **边界说明**：应用定位于单机本地库与可信局域网协作。待审核提案可跨重启恢复，但进行中的模型请求随进程结束；云端多租户或分布式部署不在当前范围内。
+- **检索评测**：60 条任务、49 条查询，按精确词法、2 字中文短词、难负例、多相关文档（Recall@5 / nDCG@5）、跨语言同义改写、不可答查询误报率六个维度独立统计。
+- **Agent 评测**：离线 CI 覆盖 9 条确定性门禁规则与 3 条端到端场景；`--live` 模式支持针对真实 OpenAI 兼容模型运行日常待办、排期拆解与会议纪要场景，并验证 ApplyPlan 与 Undo 后的任务快照一致性。
+- **CI 流水线（`.github/workflows/ci.yml`）**：在 Windows 与 Ubuntu 双平台执行 `-warnaserror` 编译、NuGet 依赖漏洞检查、分层行覆盖率门禁（Domain ≥ 80%、Agent ≥ 80%、Infrastructure ≥ 75%、Sync ≥ 70%、Overall ≥ 60%）以及离线检索与 Agent 评测。
 
 ---
 
-## 4. 快速开始
+## 5. 快速开始
 
 ```bash
 git clone https://github.com/aneigeer/TodoAgent.git
@@ -111,7 +159,7 @@ docker build -t todoagent-mcp .
 
 ---
 
-## 5. 目录结构
+## 6. 目录结构
 
 ```text
 TodoAgent/
