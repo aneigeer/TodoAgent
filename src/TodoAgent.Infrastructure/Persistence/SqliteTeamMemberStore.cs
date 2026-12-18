@@ -429,6 +429,19 @@ internal sealed class SqliteTeamMemberStore
 
                 if (existing is null)
                 {
+                    await using var quotaCommand = connection.CreateCommand();
+                    quotaCommand.Transaction = transaction;
+                    quotaCommand.CommandText = """
+                        SELECT COUNT(*) FROM (SELECT id FROM todo_items
+                        WHERE assignee_id = @member AND assigned_by_id IS NULL LIMIT @quota)
+                        """;
+                    quotaCommand.Parameters.AddWithValue("@member", actorMemberId.ToString("D"));
+                    quotaCommand.Parameters.AddWithValue("@quota", TeamSyncLimits.MaxMemberCreatedTasks);
+                    if ((long)(await quotaCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! >= TeamSyncLimits.MaxMemberCreatedTasks)
+                    {
+                        return new AtomicTaskUpdateResult(AtomicTaskUpdateOutcome.QuotaExceeded, null);
+                    }
+
                     if (!TodoItem.CanTransition(TodoStatus.Pending, incoming.Status))
                     {
                         throw new DomainException(
@@ -569,6 +582,14 @@ internal sealed class SqliteTeamMemberStore
             }
         }, cancellationToken).ConfigureAwait(false);
     }
+
+    public Task<long> GetGlobalRevisionAsync(CancellationToken cancellationToken = default) =>
+        _context.ExecuteAsync(async connection =>
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = "SELECT COALESCE(MAX(revision), 1) FROM sync_revisions WHERE scope_key = 'global'";
+            return (long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+        }, cancellationToken);
 
     public async Task<long> GetEffectiveMemberRevisionAsync(
         Guid memberId,

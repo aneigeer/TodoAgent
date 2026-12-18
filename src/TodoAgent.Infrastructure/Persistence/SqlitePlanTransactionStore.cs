@@ -56,6 +56,8 @@ internal sealed class SqlitePlanTransactionStore
 
             try
             {
+                await MarkPlanAppliedInTransactionAsync(connection, transaction, plan.PlanId, now, cancellationToken)
+                    .ConfigureAwait(false);
                 var preChangeSnapshots = new Dictionary<Guid, TodoItem>();
                 var workingItems = new Dictionary<Guid, TodoItem>();
                 var createdTaskIds = new List<Guid>();
@@ -77,6 +79,11 @@ internal sealed class SqlitePlanTransactionStore
                             assigneeName: action.AssigneeNameSnapshot,
                             assignedById: action.AssignedById,
                             assignedByName: action.AssignedByNameSnapshot);
+
+                        if (await SqliteTodoTaskStore.HasActiveTitleAsync(connection, transaction, created.Title, cancellationToken).ConfigureAwait(false))
+                        {
+                            throw new DomainException("DUPLICATE_TASK_TITLE", $"Active task '{created.Title}' already exists.");
+                        }
 
                         await SqliteTodoTaskStore.InsertItemAsync(connection, transaction, created, cancellationToken).ConfigureAwait(false);
                         await SqliteTodoTaskStore.ReplaceSubTasksAsync(connection, transaction, created, cancellationToken).ConfigureAwait(false);
@@ -115,6 +122,15 @@ internal sealed class SqlitePlanTransactionStore
                     switch (action.Type)
                     {
                         case ProposedActionType.Update:
+                            if (!targetItem.IsActive)
+                            {
+                                throw new DomainException("TASK_ALREADY_CLOSED", $"Task '{targetItem.Title}' is already {targetItem.Status}.");
+                            }
+                            if ((action.ClearDueDate && action.DueDate is not null) || (action.ClearAssignee && action.AssigneeId is not null))
+                            {
+                                throw new DomainException("CONFLICTING_UPDATE", "An update cannot set and clear the same field.");
+                            }
+
                             targetItem.UpdateDetails(
                                 now: now,
                                 title: action.Title,
@@ -309,6 +325,30 @@ internal sealed class SqlitePlanTransactionStore
         }, cancellationToken).ConfigureAwait(false);
     }
 
+    private static async Task MarkPlanAppliedInTransactionAsync(
+        SqliteConnection connection, SqliteTransaction transaction, Guid planId, DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.Parameters.AddWithValue("@run_id", planId.ToString("D"));
+        command.CommandText = "SELECT status FROM agent_runs WHERE run_id = @run_id";
+        if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not string status)
+        {
+            // Programmatic callers can apply plans without persisting a review session.
+            return;
+        }
+
+        if (status != "pending")
+        {
+            throw new DomainException("PLAN_ALREADY_RESOLVED", "This saved proposal was already resolved.");
+        }
+
+        command.Parameters.AddWithValue("@updated_at", now.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+        command.CommandText = "UPDATE agent_runs SET status = 'applied', updated_at = @updated_at WHERE run_id = @run_id";
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task SavePendingAgentRunAsync(
         Guid runId,
         string planJson,
@@ -348,6 +388,7 @@ internal sealed class SqlitePlanTransactionStore
                             plan_json = excluded.plan_json,
                             trace_json = excluded.trace_json,
                             updated_at = excluded.updated_at
+                        WHERE agent_runs.status = 'pending'
                         """;
                     insCmd.Parameters.AddWithValue("@run_id", runId.ToString("D"));
                     insCmd.Parameters.AddWithValue("@plan_json", planJson);

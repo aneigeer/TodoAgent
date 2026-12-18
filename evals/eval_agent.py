@@ -18,15 +18,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
-    "deepseek-flash": (0.14, 0.28),
-    "deepseek-chat": (0.27, 1.10),
-    "deepseek-v4-pro": (0.55, 2.19),
-    "gpt-4o-mini": (0.15, 0.60),
-    "gpt-4o": (2.50, 10.00),
-}
-
-
 def resolve_dotnet() -> str:
     env_dotnet = os.environ.get("DOTNET_BIN")
     if env_dotnet and Path(env_dotnet).exists():
@@ -67,7 +58,11 @@ def main() -> int:
     parser.add_argument("--base-url", default="https://api.deepseek.com/v1", help="OpenAI-compatible base URL for --live.")
     parser.add_argument("--model", default="deepseek-flash", help="Model name for --live or cost table lookup.")
     parser.add_argument("--json-out", default=None, help="Optional path to write full JSON report.")
+    parser.add_argument("--input-price-per-million", type=float, help="Optional input cost per million tokens.")
+    parser.add_argument("--output-price-per-million", type=float, help="Optional output cost per million tokens.")
     args = parser.parse_args()
+    if (args.input_price_per_million is None) != (args.output_price_per_million is None):
+        parser.error("Provide both prices to estimate cost.")
 
     repo_root = Path(__file__).resolve().parent.parent
     dotnet = resolve_dotnet()
@@ -145,8 +140,8 @@ def main() -> int:
     token_label = "estimated (offline demo)" if any_estimated else "exact API usage"
     print(f"Tokens (in / out)  : {total_prompt_tokens} / {total_completion_tokens} [{token_label}]")
 
-    if exec_mode == "live-api":
-        in_price, out_price = MODEL_PRICING_PER_1M.get(active_model, MODEL_PRICING_PER_1M.get(args.model, (0.15, 0.60)))
+    if exec_mode == "live-api" and args.input_price_per_million is not None:
+        in_price, out_price = args.input_price_per_million, args.output_price_per_million
         cost_usd = (total_prompt_tokens / 1_000_000.0) * in_price + (total_completion_tokens / 1_000_000.0) * out_price
         print(f"Live API Cost Est. : ${cost_usd:.6f} total (${cost_usd / max(1, len(e2e_runs)):.6f} / run, model={active_model})")
     print("=" * 98)

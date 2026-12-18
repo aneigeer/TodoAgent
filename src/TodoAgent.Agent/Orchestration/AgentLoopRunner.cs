@@ -139,7 +139,7 @@ internal static class AgentLoopRunner
                 $"{config.FailureMessagePrefix}global execution timeout ({maxDuration.TotalSeconds:F0}s) exceeded.",
                 ctx.BuildTrace());
         }
-        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or TimeoutException or HttpRequestException or InvalidOperationException or DbException)
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or TimeoutException or HttpRequestException or InvalidOperationException or DbException or IOException)
         {
             ctx.TotalSw.Stop();
             rootActivity?.SetStatus(ActivityStatusCode.Error, ex.Message);
@@ -173,11 +173,19 @@ internal static class AgentLoopRunner
                 Succeeded: true));
         }
 
+        if (ctx.Config.Messages.Sum(MeasureMessageChars) > ctx.MaxContextChars)
+        {
+            ctx.FailureMessage = "Agent context is too large to fit without dropping required conversation state.";
+            ctx.Steps.Add(new AgentTraceStep(ctx.StepNumber++, AgentTraceStepKind.Error, "ContextWindowExceeded",
+                0, $"Limit={ctx.MaxContextChars} chars", ctx.FailureMessage, Succeeded: false));
+            return AgentLoopState.Failed;
+        }
+
         // Pre-flight token budget check: estimate upcoming prompt BEFORE incurring an over-budget API call.
-        var estimatedNextPrompt = TokenEstimator.EstimateMessages(ctx.Config.Messages);
-        if (ctx.PromptTokens + ctx.CompletionTokens > ctx.MaxTotalTokens
-            || (ctx.PromptTokens + ctx.CompletionTokens > 0
-                && ctx.PromptTokens + ctx.CompletionTokens + estimatedNextPrompt > ctx.MaxTotalTokens))
+        var tools = GetAvailableTools(ctx);
+        var estimatedNextPrompt = EstimatePrompt(ctx.Config.Messages, tools);
+        ctx.RemainingOutputTokens = ctx.MaxTotalTokens - ctx.PromptTokens - ctx.CompletionTokens - estimatedNextPrompt;
+        if (ctx.RemainingOutputTokens <= 0)
         {
             ctx.Steps.Add(new AgentTraceStep(
                 ctx.StepNumber,
@@ -198,8 +206,8 @@ internal static class AgentLoopRunner
     {
         ctx.TransitionCount++;
 
-        var allowTools = ctx.Config.ReadTools is not null && ctx.ToolRounds < ctx.Config.Options.MaxToolRounds;
-        var tools = allowTools ? ctx.Config.ReadTools!.Definitions : [];
+        var tools = GetAvailableTools(ctx);
+        var allowTools = tools.Count > 0;
         var request = new LlmCompletionRequest(
             Messages: ctx.Config.Messages,
             Tools: tools,
@@ -207,7 +215,8 @@ internal static class AgentLoopRunner
             ResponseFormatJsonObject: tools.Count == 0,
             OnStreamChunk: ctx.Config.OnStreamChunk,
             ResponseJsonSchema: tools.Count == 0 ? PromptRegistry.ActionPlanJsonSchema : null,
-            ResponseSchemaName: tools.Count == 0 ? PromptRegistry.ActionPlanSchemaName : null);
+            ResponseSchemaName: tools.Count == 0 ? PromptRegistry.ActionPlanSchemaName : null,
+            MaxOutputTokens: ctx.RemainingOutputTokens);
 
         using var llmActivity = AgentTelemetry.ActivitySource.StartActivity("gen_ai.chat.completion");
         llmActivity?.SetTag("gen_ai.system", ctx.Config.Client.ModeName);
@@ -234,8 +243,10 @@ internal static class AgentLoopRunner
         }
         else
         {
-            var estPrompt = TokenEstimator.EstimateMessages(ctx.Config.Messages);
-            var estCompletion = TokenEstimator.EstimateText(response.Content);
+            var estPrompt = EstimatePrompt(ctx.Config.Messages, tools);
+            var estCompletion = TokenEstimator.EstimateText(response.Content)
+                + TokenEstimator.EstimateText(response.ReasoningContent)
+                + response.ToolCalls.Sum(call => TokenEstimator.EstimateText(call.Name) + TokenEstimator.EstimateText(call.ArgumentsJson));
             ctx.PromptTokens += estPrompt;
             ctx.CompletionTokens += estCompletion;
             ctx.AnyTokensEstimated = true;
@@ -440,7 +451,8 @@ internal static class AgentLoopRunner
             ctx.Config.RetryOutputSummary,
             Succeeded: true));
 
-        ctx.Config.Messages.Add(new LlmMessage(LlmRole.Assistant, ctx.LastResponse?.Content ?? string.Empty));
+        ctx.Config.Messages.Add(new LlmMessage(LlmRole.Assistant, ctx.LastResponse?.Content ?? string.Empty,
+            ReasoningContent: ctx.LastResponse?.ReasoningContent));
         ctx.Config.Messages.Add(new LlmMessage(LlmRole.User, repairPrompt));
         return AgentLoopState.PrepareTurn;
     }
@@ -489,12 +501,23 @@ internal static class AgentLoopRunner
                 }
 
                 var excess = totalChars - maxContextChars;
-                var minKeep = Math.Min(512, msg.Content.Length);
+                var minKeep = msg.Role == LlmRole.Tool ? 0 : Math.Min(512, msg.Content.Length);
                 var targetLen = Math.Max(minKeep, msg.Content.Length - excess - suffix.Length);
                 if (targetLen < msg.Content.Length)
                 {
                     var oldLen = msg.Content.Length;
-                    var truncated = msg.Content[..targetLen] + suffix;
+                    if (targetLen > 0 && char.IsHighSurrogate(msg.Content[targetLen - 1]))
+                    {
+                        targetLen--;
+                    }
+
+                    var truncated = msg.Role == LlmRole.Tool
+                        ? TruncateToolOutput(msg.Content, oldLen - excess)
+                        : msg.Content[..targetLen] + suffix;
+                    if (truncated.Length >= oldLen)
+                    {
+                        continue;
+                    }
                     messages[i] = msg with { Content = truncated };
                     totalChars -= oldLen - truncated.Length;
                     modifiedOrRemoved++;
@@ -504,6 +527,48 @@ internal static class AgentLoopRunner
 
         return modifiedOrRemoved;
     }
+
+    private static string TruncateToolOutput(string content, int available)
+    {
+        // JSON escaping can expand the preview. Fit the serialized payload to the actual budget.
+        var result = """{"truncated":true}""";
+        var low = 0;
+        var high = Math.Min(content.Length, available);
+        while (low <= high)
+        {
+            var mid = low + (high - low) / 2;
+            var length = mid > 0 && char.IsHighSurrogate(content[mid - 1]) ? mid - 1 : mid;
+            var preview = content[..length] + " [truncated to fit context window]";
+            var candidate = JsonSerializer.Serialize(new { truncated = true, preview }, TruncatedToolJsonOptions);
+            if (candidate.Length <= available)
+            {
+                result = candidate;
+                low = mid + 1;
+            }
+            else
+            {
+                high = mid - 1;
+            }
+        }
+
+        return result;
+    }
+
+    private static readonly JsonSerializerOptions TruncatedToolJsonOptions = new()
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
+    private static IReadOnlyList<LlmToolDefinition> GetAvailableTools(LoopContext ctx) =>
+        ctx.Config.ReadTools is { } readTools && ctx.ToolRounds < ctx.Config.Options.MaxToolRounds
+            ? readTools.Definitions
+            : [];
+
+    private static int EstimatePrompt(IReadOnlyList<LlmMessage> messages, IReadOnlyList<LlmToolDefinition> tools) =>
+        TokenEstimator.EstimateMessages(messages) + (tools.Count == 0
+            ? TokenEstimator.EstimateText(PromptRegistry.ActionPlanJsonSchema)
+            : tools.Sum(tool => TokenEstimator.EstimateText(tool.Name)
+                + TokenEstimator.EstimateText(tool.Description) + TokenEstimator.EstimateText(tool.ParametersSchemaJson)));
 
     internal static int MeasureMessageChars(LlmMessage message)
     {
@@ -584,6 +649,7 @@ internal static class AgentLoopRunner
         public TimeSpan MaxDuration { get; }
         public int MaxToolCallsPerRound { get; }
         public int MaxTotalTokens { get; }
+        public int RemainingOutputTokens { get; set; }
         public int MaxContextChars { get; }
         public Stopwatch TotalSw { get; } = Stopwatch.StartNew();
         public List<AgentTraceStep> Steps { get; } = [];

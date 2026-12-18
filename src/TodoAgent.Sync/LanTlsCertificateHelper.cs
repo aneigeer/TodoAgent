@@ -1,4 +1,6 @@
 using System.Net;
+using System.Text;
+using TodoAgent.Infrastructure.Settings;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
@@ -16,20 +18,46 @@ internal static class LanTlsCertificateHelper
         string? pfxPath = null)
     {
         var storageFlags = OperatingSystem.IsWindows()
-            ? X509KeyStorageFlags.Exportable | X509KeyStorageFlags.UserKeySet
-            : X509KeyStorageFlags.Exportable;
+            ? X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable
+            : X509KeyStorageFlags.EphemeralKeySet | X509KeyStorageFlags.Exportable;
+        var protector = string.IsNullOrWhiteSpace(pfxPath) ? null
+            : new LocalSecretProtector(Path.GetDirectoryName(Path.GetFullPath(pfxPath))!);
 
         if (!string.IsNullOrWhiteSpace(pfxPath) && File.Exists(pfxPath))
         {
             try
             {
-                var existingBytes = File.ReadAllBytes(pfxPath);
-                var existingCert = new X509Certificate2(existingBytes, (string?)null, storageFlags);
+                var stored = File.ReadAllBytes(pfxPath);
+                var storedText = Encoding.UTF8.GetString(stored);
+                var encrypted = LocalSecretProtector.IsProtectedValue(storedText);
+                var existingBytes = encrypted
+                    ? Convert.FromBase64String(protector!.Unprotect(storedText))
+                    : stored;
+                if (encrypted && existingBytes.Length == 0)
+                {
+                    throw new InvalidOperationException("无法解密本机同步证书，请使用创建证书的系统账户启动。");
+                }
+
+                using var importedCert = new X509Certificate2(existingBytes, (string?)null, storageFlags);
+                CryptographicOperations.ZeroMemory(existingBytes);
+                var existingCert = new X509Certificate2(importedCert);
                 if (existingCert.HasPrivateKey
                     && existingCert.NotBefore.ToUniversalTime() <= now.UtcDateTime.AddMinutes(5)
                     && existingCert.NotAfter.ToUniversalTime() > now.UtcDateTime.AddDays(7))
                 {
-                    return (existingCert, ComputeSha256Fingerprint(existingCert));
+                    try
+                    {
+                        if (!encrypted)
+                        {
+                            PersistProtectedPfx(pfxPath, importedCert, protector!);
+                        }
+                        return (existingCert, ComputeSha256Fingerprint(existingCert));
+                    }
+                    catch
+                    {
+                        existingCert.Dispose();
+                        throw;
+                    }
                 }
 
                 existingCert.Dispose();
@@ -64,27 +92,39 @@ internal static class LanTlsCertificateHelper
         sanBuilder.AddIpAddress(IPAddress.Loopback);
         sanBuilder.AddIpAddress(IPAddress.IPv6Loopback);
 
-        foreach (var ip in LanNetworkHelper.GetBindableIpAddresses())
-        {
-            if (!IPAddress.IsLoopback(ip))
-            {
-                sanBuilder.AddIpAddress(ip);
-            }
-        }
-
+        // LAN clients authenticate by the certificate pin, which remains valid when DHCP changes the address.
         request.CertificateExtensions.Add(sanBuilder.Build());
 
         using var ephemeral = request.CreateSelfSigned(now.AddMinutes(-5), now.AddYears(2));
-        var pfxBytes = ephemeral.Export(X509ContentType.Pfx);
-
-        if (!string.IsNullOrWhiteSpace(pfxPath))
+        if (protector is not null)
         {
-            PersistPfxSecurely(pfxPath, pfxBytes);
+            PersistProtectedPfx(pfxPath!, ephemeral, protector);
         }
 
-        var cert = new X509Certificate2(pfxBytes, (string?)null, storageFlags);
-        var fingerprint = ComputeSha256Fingerprint(cert);
-        return (cert, fingerprint);
+        var bundle = ephemeral.Export(X509ContentType.Pfx);
+        try
+        {
+            var cert = new X509Certificate2(bundle, (string?)null, storageFlags);
+            return (cert, ComputeSha256Fingerprint(cert));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(bundle);
+        }
+    }
+
+    private static void PersistProtectedPfx(string path, X509Certificate2 certificate, LocalSecretProtector protector)
+    {
+        var bytes = certificate.Export(X509ContentType.Pfx);
+        try
+        {
+            var protectedValue = protector.Protect(Convert.ToBase64String(bytes));
+            PersistPfxSecurely(path, Encoding.UTF8.GetBytes(protectedValue));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(bytes);
+        }
     }
 
     public static string ComputeSha256Fingerprint(X509Certificate certificate)

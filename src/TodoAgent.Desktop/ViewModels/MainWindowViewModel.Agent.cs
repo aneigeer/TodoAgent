@@ -78,15 +78,12 @@ public sealed partial class MainWindowViewModel
                 .ApplyPlanAsync(effectivePlan, selectedIds, _timeProvider.GetUtcNow())
                 .ConfigureAwait(true);
 
-            Team.NotifyHostDataChanged();
-
             if (!result.UndoBatch.IsEmpty)
             {
                 _undoService.Push(result.UndoBatch);
             }
 
             Assistant.ClearPendingProposal();
-            await MarkPersistedPendingPlanAsync("applied").ConfigureAwait(true);
             await ReloadTasksAsync(null, keepDraft, CancellationToken.None).ConfigureAwait(true);
 
             var msg = keepDraft

@@ -10,7 +10,7 @@ namespace TodoAgent.Infrastructure.Persistence;
 /// </summary>
 internal sealed class SqliteConnectionContext : IDisposable
 {
-    public const int CurrentSchemaVersion = 5;
+    public const int CurrentSchemaVersion = 8;
 
     private readonly string _connectionString;
     private readonly bool _isInMemory;
@@ -71,6 +71,21 @@ internal sealed class SqliteConnectionContext : IDisposable
             if (currentVersion < 5)
             {
                 await RunTransactionalMigrationAsync(connection, 5, ApplyMigrationV5Async, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (currentVersion < 6)
+            {
+                await RunTransactionalMigrationAsync(connection, 6, ApplyMigrationV6Async, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (currentVersion < 7)
+            {
+                await RunTransactionalMigrationAsync(connection, 7, ApplyMigrationV7Async, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (currentVersion < 8)
+            {
+                await RunTransactionalMigrationAsync(connection, 8, ApplyMigrationV8Async, cancellationToken).ConfigureAwait(false);
             }
         }, cancellationToken).ConfigureAwait(false);
 
@@ -463,6 +478,86 @@ internal sealed class SqliteConnectionContext : IDisposable
                 tags,
                 cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    private static async Task ApplyMigrationV6Async(
+        SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)
+    {
+        connection.CreateFunction<string, string>("todoagent_title_key", SqliteTodoTaskStore.NormalizeTitleKey, isDeterministic: true);
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            ALTER TABLE todo_items ADD COLUMN title_key TEXT;
+            UPDATE todo_items SET title_key = todoagent_title_key(title);
+            CREATE INDEX idx_todo_items_active_title_key ON todo_items(title_key) WHERE status IN (0, 1);
+            CREATE TRIGGER todo_items_invalidate_title_key AFTER UPDATE OF title ON todo_items
+            WHEN old.title <> new.title AND old.title_key IS new.title_key
+            BEGIN
+                UPDATE todo_items SET title_key = NULL WHERE id = new.id;
+            END;
+            """;
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task ApplyMigrationV7Async(
+        SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            CREATE TABLE todo_search_changes (revision INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL);
+            CREATE TRIGGER todo_search_items_insert AFTER INSERT ON todo_items BEGIN
+                INSERT INTO todo_search_changes(task_id) VALUES (new.id);
+                DELETE FROM todo_search_changes WHERE revision <= last_insert_rowid() - 4096;
+            END;
+            CREATE TRIGGER todo_search_items_delete AFTER DELETE ON todo_items BEGIN
+                INSERT INTO todo_search_changes(task_id) VALUES (old.id);
+                DELETE FROM todo_search_changes WHERE revision <= last_insert_rowid() - 4096;
+            END;
+            CREATE TRIGGER todo_search_items_update AFTER UPDATE OF title, notes, tags_text, status ON todo_items
+            WHEN old.title <> new.title OR old.notes <> new.notes OR old.tags_text <> new.tags_text OR old.status <> new.status
+            BEGIN
+                INSERT INTO todo_search_changes(task_id) VALUES (new.id);
+                DELETE FROM todo_search_changes WHERE revision <= last_insert_rowid() - 4096;
+            END;
+            """;
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task ApplyMigrationV8Async(
+        SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)
+    {
+        const string advance = """
+            INSERT INTO sync_revisions(scope_key, revision) VALUES('global', 2)
+            ON CONFLICT(scope_key) DO UPDATE SET revision = revision + 1;
+            """;
+        const string writeRoster = """
+            INSERT INTO sync_revisions(scope_key, revision)
+            SELECT 'roster', revision FROM sync_revisions WHERE scope_key = 'global'
+            ON CONFLICT(scope_key) DO UPDATE SET revision = excluded.revision;
+            """;
+        static string WriteTaskScope(string row) => $"""
+            INSERT INTO sync_revisions(scope_key, revision)
+            SELECT 'member:' || {row}.assignee_id, revision FROM sync_revisions
+            WHERE scope_key = 'global' AND {row}.assignee_id IS NOT NULL
+            ON CONFLICT(scope_key) DO UPDATE SET revision = excluded.revision;
+            """;
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = $"""
+            CREATE TRIGGER todo_sync_task_insert AFTER INSERT ON todo_items WHEN new.assignee_id IS NOT NULL
+            BEGIN {advance} {WriteTaskScope("new")} END;
+            CREATE TRIGGER todo_sync_task_delete AFTER DELETE ON todo_items WHEN old.assignee_id IS NOT NULL
+            BEGIN {advance} {WriteTaskScope("old")} END;
+            CREATE TRIGGER todo_sync_task_update AFTER UPDATE ON todo_items
+            WHEN old.assignee_id IS NOT NULL OR new.assignee_id IS NOT NULL
+            BEGIN {advance} {WriteTaskScope("old")} {WriteTaskScope("new")} END;
+            CREATE TRIGGER todo_sync_member_insert AFTER INSERT ON team_members BEGIN {advance} {writeRoster} END;
+            CREATE TRIGGER todo_sync_member_update AFTER UPDATE ON team_members BEGIN {advance} {writeRoster} END;
+            CREATE TRIGGER todo_sync_member_delete AFTER DELETE ON team_members BEGIN {advance} {writeRoster} END;
+            {advance} {writeRoster}
+            """;
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task EnsureColumnExistsAsync(

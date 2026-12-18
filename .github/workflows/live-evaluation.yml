@@ -1,0 +1,56 @@
+name: Live Agent and Retrieval Evaluation
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_neural_search:
+        description: Run the retrieval suite against the configured neural embedding provider
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - run: dotnet build src/TodoAgent.McpServer --configuration Release -warnaserror
+      - name: Run real-world Agent scenarios
+        env:
+          TODOAGENT_API_KEY: ${{ secrets.TODOAGENT_DEEPSEEK_EVAL_KEY }}
+        run: |
+          python evals/eval_agent.py --live --model deepseek-flash --dataset evals/real_world_agent_scenarios.json --json-out agent-eval.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: live-agent-eval
+          path: agent-eval.json
+
+  neural-search:
+    if: inputs.run_neural_search
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - run: dotnet build src/TodoAgent.McpServer --configuration Release -warnaserror
+      - name: Require neural embeddings for retrieval gates
+        env:
+          TODOAGENT_EMBEDDING_MODEL: ${{ vars.TODOAGENT_EVAL_EMBEDDING_MODEL }}
+          TODOAGENT_EMBEDDING_BASE_URL: ${{ vars.TODOAGENT_EVAL_EMBEDDING_BASE_URL }}
+          TODOAGENT_EMBEDDING_API_KEY: ${{ secrets.TODOAGENT_EVAL_EMBEDDING_API_KEY }}
+        run: |
+          python evals/eval_search.py --require-neural --json-out search-eval.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: neural-search-eval
+          path: search-eval.json

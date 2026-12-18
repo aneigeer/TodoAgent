@@ -157,22 +157,6 @@ public sealed class ActionPlanValidator
                 }
             }
 
-            // Preload active task titles only when the plan proposes Create actions (idempotency guard against duplicate creates).
-            var existingActiveTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (parsedCandidates.Any(c => !c.Action.RequiresTargetTask))
-            {
-                var activeTasks = await _readRepository
-                    .QueryAsync(new TodoQuery(view: TodoViewFilter.All, limit: 200), DomainRules.GetLocalToday(_timeProvider), cancellationToken)
-                    .ConfigureAwait(false);
-                foreach (var activeTask in activeTasks)
-                {
-                    if (activeTask.IsActive && !string.IsNullOrWhiteSpace(activeTask.Title))
-                    {
-                        existingActiveTitles.Add(activeTask.Title.Trim());
-                    }
-                }
-            }
-
             var seenCreateTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var validatedActions = new List<ProposedAction>(parsedCandidates.Count);
             var plannedStateByTask = new Dictionary<Guid, PlannedTaskState>();
@@ -224,7 +208,7 @@ public sealed class ActionPlanValidator
                             continue;
                         }
 
-                        if (existingActiveTitles.Contains(normalizedTitle))
+                        if (await _readRepository.HasActiveTitleAsync(normalizedTitle, cancellationToken).ConfigureAwait(false))
                         {
                             errors.Add($"actions[{actionIdx}]: Active task '{normalizedTitle}' already exists (idempotency guard prevents duplicate creation).");
                             continue;
@@ -290,9 +274,9 @@ public sealed class ActionPlanValidator
                 }
                 else if (candidate.Type == ProposedActionType.Update)
                 {
-                    if (taskState.CompletedInPlan)
+                    if (taskState.EffectiveStatus is TodoStatus.Completed or TodoStatus.Archived)
                     {
-                        errors.Add($"actions[{actionIdx}]: Task '{existing.Title}' is already scheduled to be Completed earlier in this plan; cannot also Update it.");
+                        errors.Add($"actions[{actionIdx}]: Task '{existing.Title}' is already {taskState.EffectiveStatus}; cannot Update it.");
                         continue;
                     }
                 }
@@ -431,6 +415,16 @@ public sealed class ActionPlanValidator
                     errors.Add($"actions[{index}]: {ex.Message}");
                 }
             }
+        }
+
+        if (clearDueDate && dueDate is not null)
+        {
+            errors.Add($"actions[{index}]: 'dueDate' and 'clearDueDate' are mutually exclusive.");
+        }
+
+        if (clearAssignee && (assigneeId is not null || !string.IsNullOrWhiteSpace(assigneeName)))
+        {
+            errors.Add($"actions[{index}]: An assignee and 'clearAssignee' are mutually exclusive.");
         }
 
         IReadOnlyList<string>? tags = null;

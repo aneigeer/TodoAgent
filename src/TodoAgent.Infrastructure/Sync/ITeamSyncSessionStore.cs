@@ -27,6 +27,7 @@ public enum AtomicTaskUpdateOutcome
     Succeeded = 0,
     Forbidden = 1,
     Conflict = 2,
+    QuotaExceeded = 3,
 }
 
 public sealed record AtomicTaskUpdateResult(
@@ -87,6 +88,8 @@ public interface ITeamSyncSessionStore
     Task<long> AdvanceSyncRevisionAsync(
         Guid? affectedAssigneeId = null,
         CancellationToken cancellationToken = default);
+
+    Task<long> GetGlobalRevisionAsync(CancellationToken cancellationToken = default);
 
     Task<long> GetEffectiveMemberRevisionAsync(
         Guid memberId,

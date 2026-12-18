@@ -160,7 +160,11 @@ public sealed class ProductionHardeningTests
 
         try
         {
-            using var repo = SqliteTodoRepository.FromDatabasePath(dbPath);
+            using var repo = new SqliteTodoRepository(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+            {
+                DataSource = dbPath,
+                Pooling = false,
+            }.ToString());
             await repo.InitializeAsync();
             await repo.UpsertTeamMemberAsync(TeamMember.Create("Leader", TeamRole.Leader, DateTimeOffset.UtcNow));
 
@@ -169,7 +173,7 @@ public sealed class ProductionHardeningTests
             {
                 await host1.StartAsync(0, "123456");
                 firstFingerprint = host1.CertificateFingerprint;
-                Assert.True(File.Exists(certPath));
+                Assert.True(TodoAgent.Infrastructure.Settings.LocalSecretProtector.IsProtectedValue(await File.ReadAllTextAsync(certPath)));
                 Assert.Equal(64, firstFingerprint.Length);
                 await host1.StopAsync();
             }
@@ -364,6 +368,9 @@ public sealed class ProductionHardeningTests
             throw new InvalidOperationException("Simulated database crash");
         public Task<IReadOnlyList<TodoItem>> QueryAsync(TodoQuery query, DateOnly today, CancellationToken cancellationToken = default) =>
             throw new InvalidOperationException("Simulated database crash");
+        public Task<bool> HasActiveTitleAsync(string title, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
+
         public Task<IReadOnlyList<TodoItem>> SearchAsync(string searchText, int limit = 50, bool includeArchived = false, CancellationToken cancellationToken = default) =>
             throw new InvalidOperationException("Simulated database crash");
         public Task<IReadOnlyList<TodoItem>> ListOverdueAsync(DateOnly today, int limit = 50, CancellationToken cancellationToken = default) =>

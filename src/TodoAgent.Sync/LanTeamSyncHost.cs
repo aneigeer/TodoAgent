@@ -52,7 +52,9 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
 
     private readonly ConcurrentDictionary<Guid, TeamSyncSessionRecord> _fallbackSessionsByMember = new();
-    private readonly ConcurrentDictionary<string, PairingAttemptState> _pairingAttemptsByIp = new(StringComparer.Ordinal);
+    private readonly object _pairingLock = new();
+    private readonly Dictionary<string, PairingAttemptState> _pairingAttemptsByIp = new(StringComparer.Ordinal);
+    private readonly Queue<DateTimeOffset> _recentPairingFailures = new();
     private readonly ConcurrentDictionary<Guid, long> _memberRevisions = new();
 
     private WebApplication? _app;
@@ -119,7 +121,18 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
             }
 
             _pairingCode = pairingCode.Trim();
-            _pairingAttemptsByIp.Clear();
+            lock (_pairingLock)
+            {
+                _pairingAttemptsByIp.Clear();
+                _recentPairingFailures.Clear();
+                _lastIpEvictionUtc = DateTimeOffset.MinValue;
+            }
+
+            if (_sessionStore is not null)
+            {
+                var revision = await _sessionStore.GetGlobalRevisionAsync(cancellationToken).ConfigureAwait(false);
+                Interlocked.Exchange(ref _globalRevision, revision);
+            }
 
             var (cert, fingerprint) = LanTlsCertificateHelper.LoadOrCreateServerCertificate(
                 _timeProvider.GetUtcNow(),
@@ -238,31 +251,20 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
             var persisted = await _sessionStore
                 .AdvanceSyncRevisionAsync(affectedAssigneeId, cancellationToken)
                 .ConfigureAwait(false);
-            Interlocked.Exchange(ref _globalRevision, persisted);
+            AdvanceMax(ref _globalRevision, persisted);
             if (affectedAssigneeId is { } aid && aid != Guid.Empty)
             {
                 _memberRevisions.AddOrUpdate(aid, persisted, (_, prev) => Math.Max(prev, persisted));
             }
             else
             {
-                Interlocked.Exchange(ref _rosterRevision, persisted);
+                AdvanceMax(ref _rosterRevision, persisted);
             }
 
             return persisted;
         }
 
         return AdvanceInMemoryRevision(affectedAssigneeId);
-    }
-
-    public long NotifyLocalDataChanged(Guid? affectedAssigneeId = null)
-    {
-        var next = AdvanceInMemoryRevision(affectedAssigneeId);
-        if (_sessionStore is not null)
-        {
-            _ = PersistRevisionBestEffortAsync(affectedAssigneeId);
-        }
-
-        return next;
     }
 
     private long AdvanceInMemoryRevision(Guid? affectedAssigneeId)
@@ -275,25 +277,10 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
         else
         {
             // Roster-wide or unassigned broadcast: advance global roster baseline for all members.
-            Interlocked.Exchange(ref _rosterRevision, next);
+            AdvanceMax(ref _rosterRevision, next);
         }
 
         return next;
-    }
-
-    private async Task PersistRevisionBestEffortAsync(Guid? affectedAssigneeId)
-    {
-        try
-        {
-            if (_sessionStore is not null)
-            {
-                await _sessionStore.AdvanceSyncRevisionAsync(affectedAssigneeId).ConfigureAwait(false);
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger?.Warning(ex, "Failed to persist sync revision update");
-        }
     }
 
     public async Task RevokeMemberDeviceBindingAsync(Guid memberId, CancellationToken cancellationToken = default)
@@ -395,7 +382,10 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
 
         var members = await _repository.ListTeamMembersAsync(activeOnly: true, context.RequestAborted).ConfigureAwait(false);
         var leader = members.FirstOrDefault(m => m.IsLeader)?.Name ?? "领导端";
-        var info = new SyncServerInfo(leader, members.Count, CurrentRevision, "3.0-tls");
+        var revision = _sessionStore is null ? CurrentRevision
+            : await _sessionStore.GetGlobalRevisionAsync(context.RequestAborted).ConfigureAwait(false);
+        AdvanceMax(ref _globalRevision, revision);
+        var info = new SyncServerInfo(leader, members.Count, revision, "3.0-tls");
         await WriteJsonAsync(context, StatusCodes.Status200OK, info).ConfigureAwait(false);
     }
 
@@ -488,7 +478,10 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
         }
 
         var member = joinResult.Member;
-        var nextRev = NotifyLocalDataChanged();
+        var nextRev = _sessionStore is null
+            ? AdvanceInMemoryRevision(null)
+            : await GetEffectiveMemberRevisionAsync(member.Id, context.RequestAborted).ConfigureAwait(false);
+        AdvanceMax(ref _globalRevision, nextRev);
 
         // Fire subscriber notifications AFTER HTTP 200 is flushed so listener errors never disrupt the client response.
         context.Response.OnCompleted(() =>
@@ -636,6 +629,13 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
                     return;
                 }
 
+                if (updateResult.Outcome == AtomicTaskUpdateOutcome.QuotaExceeded)
+                {
+                    await WriteJsonAsync(context, StatusCodes.Status429TooManyRequests,
+                        new { error = $"成员端已达到 {TeamSyncLimits.MaxMemberCreatedTasks} 条自建任务上限。" }).ConfigureAwait(false);
+                    return;
+                }
+
                 if (updateResult.Outcome == AtomicTaskUpdateOutcome.Conflict)
                 {
                     await WriteJsonAsync(
@@ -656,6 +656,15 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
                 var existing = await _repository.GetByIdAsync(incoming.Id, context.RequestAborted).ConfigureAwait(false);
                 if (existing is null)
                 {
+                    var memberTasks = await _repository.ListTasksByAssigneeAsync(authenticatedMember.Id, context.RequestAborted)
+                        .ConfigureAwait(false);
+                    if (memberTasks.Count(item => item.AssignedById is null) >= TeamSyncLimits.MaxMemberCreatedTasks)
+                    {
+                        await WriteJsonAsync(context, StatusCodes.Status429TooManyRequests,
+                            new { error = $"成员端已达到 {TeamSyncLimits.MaxMemberCreatedTasks} 条自建任务上限。" }).ConfigureAwait(false);
+                        return;
+                    }
+
                     if (!TodoItem.CanTransition(TodoStatus.Pending, incoming.Status))
                     {
                         throw new DomainException(
@@ -754,7 +763,10 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
             return;
         }
 
-        var nextRev = await NotifyLocalDataChangedAsync(authenticatedMember.Id, context.RequestAborted).ConfigureAwait(false);
+        var nextRev = _sessionStore is null
+            ? AdvanceInMemoryRevision(authenticatedMember.Id)
+            : await GetEffectiveMemberRevisionAsync(authenticatedMember.Id, context.RequestAborted).ConfigureAwait(false);
+        AdvanceMax(ref _globalRevision, nextRev);
         var updatedCopy = updatedItem;
         context.Response.OnCompleted(() =>
         {
@@ -891,37 +903,38 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
     private PairingCheckResult ValidatePairingCodeWithRateLimit(IHeaderDictionary headers, string remoteIp)
     {
         var now = _timeProvider.GetUtcNow();
-        EvictStaleIpEntriesIfNeeded(now);
-
-        var state = _pairingAttemptsByIp.GetOrAdd(remoteIp, _ => new PairingAttemptState());
-        lock (state)
+        lock (_pairingLock)
         {
-            if (state.LockedUntilUtc > now)
+            while (_recentPairingFailures.TryPeek(out var failure) && now - failure >= PairingFailureWindow)
             {
-                return PairingCheckResult.LockedOut;
+                _recentPairingFailures.Dequeue();
             }
 
+            if (_recentPairingFailures.Count >= 100) return PairingCheckResult.LockedOut;
+
+            EvictStaleIpEntriesIfNeeded(now);
+            if (!_pairingAttemptsByIp.TryGetValue(remoteIp, out var state))
+            {
+                if (_pairingAttemptsByIp.Count >= MaxTrackedIpEntries) return PairingCheckResult.LockedOut;
+                state = new PairingAttemptState();
+                _pairingAttemptsByIp.Add(remoteIp, state);
+            }
+
+            if (state.LockedUntilUtc > now) return PairingCheckResult.LockedOut;
             if (IsPairingCodeValid(headers))
             {
-                state.FailureCount = 0;
-                state.LockedUntilUtc = DateTimeOffset.MinValue;
-                state.LastFailureUtc = DateTimeOffset.MinValue;
+                _pairingAttemptsByIp.Remove(remoteIp);
                 return PairingCheckResult.Valid;
             }
 
-            if (state.LastFailureUtc != DateTimeOffset.MinValue && now - state.LastFailureUtc > PairingFailureWindow)
-            {
-                state.FailureCount = 0;
-            }
-
+            _recentPairingFailures.Enqueue(now);
+            if (now - state.LastFailureUtc > PairingFailureWindow) state.FailureCount = 0;
             state.FailureCount++;
             state.LastFailureUtc = now;
-
             if (state.FailureCount >= _maxPairingFailures)
             {
                 var exponent = Math.Min(state.FailureCount - _maxPairingFailures, 5);
-                var lockoutSeconds = Math.Min(
-                    BasePairingLockout.TotalSeconds * Math.Pow(2, exponent),
+                var lockoutSeconds = Math.Min(BasePairingLockout.TotalSeconds * Math.Pow(2, exponent),
                     MaxPairingLockout.TotalSeconds);
                 state.LockedUntilUtc = now.AddSeconds(lockoutSeconds);
             }
@@ -932,33 +945,26 @@ public sealed class LanTeamSyncHost : IAsyncDisposable, IDisposable
 
     private void EvictStaleIpEntriesIfNeeded(DateTimeOffset now)
     {
-        if (_pairingAttemptsByIp.Count < 64 && now - _lastIpEvictionUtc < PairingFailureWindow)
-        {
-            return;
-        }
-
+        if (now - _lastIpEvictionUtc < PairingFailureWindow) return;
         _lastIpEvictionUtc = now;
         var staleThreshold = now - (PairingFailureWindow * 2);
         foreach (var (ip, entry) in _pairingAttemptsByIp)
         {
-            bool shouldRemove;
-            lock (entry)
+            if (entry.LockedUntilUtc <= now && entry.LastFailureUtc < staleThreshold)
             {
-                shouldRemove = entry.LockedUntilUtc <= now && entry.LastFailureUtc < staleThreshold;
-            }
-
-            if (shouldRemove)
-            {
-                _pairingAttemptsByIp.TryRemove(ip, out _);
+                _pairingAttemptsByIp.Remove(ip);
             }
         }
+    }
 
-        if (_pairingAttemptsByIp.Count > MaxTrackedIpEntries)
+    private static void AdvanceMax(ref long target, long value)
+    {
+        var current = Interlocked.Read(ref target);
+        while (value > current)
         {
-            foreach (var ip in _pairingAttemptsByIp.Keys.Take(_pairingAttemptsByIp.Count - MaxTrackedIpEntries))
-            {
-                _pairingAttemptsByIp.TryRemove(ip, out _);
-            }
+            var observed = Interlocked.CompareExchange(ref target, value, current);
+            if (observed == current) return;
+            current = observed;
         }
     }
 

@@ -220,7 +220,9 @@ public sealed class Round4ReliabilityAndScaleTests
             var modified = AgentLoopRunner.TrimContextWindowIfNeeded(messages, maxContextChars: 1000);
             Assert.True(modified > 0);
             Assert.Contains("[truncated to fit context window]", messages[3].Content!);
-            Assert.True(messages[3].Content!.Length < 1200);
+            using var truncated = System.Text.Json.JsonDocument.Parse(messages[3].Content!);
+            Assert.True(truncated.RootElement.GetProperty("truncated").GetBoolean());
+            Assert.True(messages[3].Content!.Length < 1000);
 
             // 2. CJK/JSON TokenEstimator differentiates CJK from ASCII (#7).
             Assert.True(TokenEstimator.EstimateText("实验室组会") > TokenEstimator.EstimateText("hello"));
@@ -316,11 +318,7 @@ public sealed class Round4ReliabilityAndScaleTests
     public async Task AgentTelemetryExporter_BatchesBothOtlpTracesAndMetrics()
     {
         var receivedPaths = new ConcurrentBag<string>();
-        var handler = new StubHandler((req, _) =>
-        {
-            receivedPaths.Add(req.RequestUri!.AbsolutePath);
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
-        });
+        var handler = new OtlpHandler(receivedPaths);
 
         using var httpClient = new HttpClient(handler);
         await using var exporter = new AgentTelemetryExporter(
@@ -416,6 +414,19 @@ public sealed class Round4ReliabilityAndScaleTests
         }
     }
 
+    private sealed class OtlpHandler(ConcurrentBag<string> paths) : HttpMessageHandler
+    {
+        protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            paths.Add(request.RequestUri!.AbsolutePath);
+            Assert.Equal("application/x-protobuf", request.Content!.Headers.ContentType!.MediaType);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(Send(request, cancellationToken));
+    }
+
     private sealed class StubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> fn) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
@@ -486,6 +497,9 @@ public sealed class Round4ReliabilityAndScaleTests
         public Task<IReadOnlyList<TodoItem>> GetByIdsAsync(IEnumerable<Guid> ids, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<TodoItem>>([]);
         public Task<IReadOnlyList<TodoItem>> ListAllTasksAsync(CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<TodoItem>>([]);
         public Task<IReadOnlyList<TodoItem>> QueryAsync(TodoQuery query, DateOnly today, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<TodoItem>>([]);
+        public Task<bool> HasActiveTitleAsync(string title, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
+
         public async Task<IReadOnlyList<TodoItem>> SearchAsync(string searchText, int limit = 50, bool includeArchived = false, CancellationToken cancellationToken = default)
         {
             await blocker.WaitAsync(cancellationToken);

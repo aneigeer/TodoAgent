@@ -73,6 +73,9 @@ public sealed class UndoServiceTests
         public Task<IReadOnlyList<TodoItem>> QueryAsync(TodoQuery query, DateOnly today, CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<TodoItem>>([]);
 
+        public Task<bool> HasActiveTitleAsync(string title, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
+
         public Task<IReadOnlyList<TodoItem>> SearchAsync(
             string searchText,
             int limit = 50,

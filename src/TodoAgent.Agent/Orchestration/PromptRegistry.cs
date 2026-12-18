@@ -29,7 +29,9 @@ public static class PromptRegistry
               "items": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["type"],
+                "required": ["type", "targetTaskId", "title", "notes", "priority", "dueDate",
+                             "clearDueDate", "tags", "subTaskTitles", "assigneeId", "assigneeName",
+                             "clearAssignee", "rationale"],
                 "properties": {
                   "type": { "type": "string", "enum": ["Create", "Update", "Complete", "Archive", "SplitSubtasks"] },
                   "targetTaskId": { "type": ["string", "null"] },

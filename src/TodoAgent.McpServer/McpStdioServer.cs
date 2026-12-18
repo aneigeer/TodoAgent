@@ -15,7 +15,7 @@ namespace TodoAgent.McpServer;
 /// - Tracks <c>initialize</c> handshake state, supports <c>notifications/cancelled</c> request cancellation,
 ///   and exposes MCP <c>tools/*</c>, <c>resources/*</c>, and <c>prompts/*</c> capabilities.
 /// </summary>
-public sealed class McpStdioServer
+public sealed class McpStdioServer : IDisposable
 {
     public const string ProtocolVersion = "2024-11-05";
     private const int DefaultMaxConcurrentRequests = 8;
@@ -56,95 +56,114 @@ public sealed class McpStdioServer
         ArgumentNullException.ThrowIfNull(output);
 
         using var concurrencyGate = new SemaphoreSlim(_maxConcurrentRequests, _maxConcurrentRequests);
-        var activeTasks = new ConcurrentDictionary<Task, byte>();
-
-        while (!cancellationToken.IsCancellationRequested)
+        var activeTasks = new HashSet<Task>();
+        try
         {
-            string? line;
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                var line = await input.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                if (line is null)
+                {
+                    break;
+                }
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                JsonDocument document;
+                try
+                {
+                    document = JsonDocument.Parse(line.TrimStart('\uFEFF'));
+                }
+                catch (JsonException)
+                {
+                    await WriteResponseAsync(output, BuildError(null, -32700, "Malformed JSON request."), cancellationToken)
+                        .ConfigureAwait(false);
+                    continue;
+                }
+
+                if (IsInlineControlMessage(document.RootElement))
+                {
+                    await ProcessFrameAsync(document, output, null, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                try
+                {
+                    await concurrencyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    document.Dispose();
+                    throw;
+                }
+
+                activeTasks.RemoveWhere(static task => task.IsCompleted);
+                activeTasks.Add(Task.Run(() => ProcessFrameAsync(document, output, concurrencyGate, cancellationToken)));
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Drain active work before releasing synchronization resources.
+        }
+        finally
+        {
+            await Task.WhenAll(activeTasks).ConfigureAwait(false);
+        }
+    }
+
+    private async Task ProcessFrameAsync(
+        JsonDocument document, TextWriter output, SemaphoreSlim? concurrencyGate, CancellationToken cancellationToken)
+    {
+        using (document)
+        {
             try
             {
-                line = await input.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                var response = await HandleRequestAsync(document.RootElement, cancellationToken).ConfigureAwait(false);
+                if (response is not null)
+                {
+                    await WriteResponseAsync(output, response, cancellationToken).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                break;
+                // Server shutting down.
             }
-
-            if (line is null)
+            catch (Exception ex)
             {
-                break;
+                LogError($"Background stdio worker fault ({ex.GetType().Name}): {ex.Message}");
             }
-
-            if (string.IsNullOrWhiteSpace(line))
+            finally
             {
-                continue;
+                concurrencyGate?.Release();
             }
-
-            var trimmedLine = line.TrimStart('\uFEFF');
-            // Execute handshake/cancellation control frames inline before spawning concurrent workers
-            // so pipelined stdio requests never race ahead of 'initialize'.
-            if (IsInlineControlMessage(trimmedLine))
-            {
-                var inlineResponse = await HandleLineAsync(trimmedLine, cancellationToken).ConfigureAwait(false);
-                if (inlineResponse is not null)
-                {
-                    await WriteResponseAsync(output, inlineResponse, cancellationToken).ConfigureAwait(false);
-                }
-
-                continue;
-            }
-
-            await concurrencyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            var capturedLine = trimmedLine;
-            Task? worker = null;
-            worker = Task.Run(async () =>
-            {
-                try
-                {
-                    var response = await HandleLineAsync(capturedLine, cancellationToken).ConfigureAwait(false);
-                    if (response is not null)
-                    {
-                        await WriteResponseAsync(output, response, cancellationToken).ConfigureAwait(false);
-                    }
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    // Server shutting down.
-                }
-                catch (Exception ex)
-                {
-                    LogError($"Background stdio worker fault ({ex.GetType().Name}): {ex.Message}");
-                }
-                finally
-                {
-                    concurrencyGate.Release();
-                    if (worker is not null)
-                    {
-                        activeTasks.TryRemove(worker, out _);
-                    }
-                }
-            }, CancellationToken.None);
-
-            activeTasks[worker] = 0;
-        }
-
-        if (!activeTasks.IsEmpty)
-        {
-            await Task.WhenAll(activeTasks.Keys).ConfigureAwait(false);
         }
     }
 
     public async Task<string?> HandleLineAsync(string rawJsonLine, CancellationToken cancellationToken = default)
     {
         rawJsonLine = rawJsonLine.TrimStart('\uFEFF');
+        try
+        {
+            using var document = JsonDocument.Parse(rawJsonLine);
+            return await HandleRequestAsync(document.RootElement, cancellationToken).ConfigureAwait(false);
+        }
+        catch (JsonException)
+        {
+            return BuildError(null, -32700, "Malformed JSON request.");
+        }
+    }
+
+    private async Task<string?> HandleRequestAsync(JsonElement root, CancellationToken cancellationToken)
+    {
         JsonNode? idNode = null;
         string? requestKey = null;
         CancellationTokenSource? requestCts = null;
+        var registered = false;
 
         try
         {
-            using var doc = JsonDocument.Parse(rawJsonLine);
-            var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
             {
                 return BuildError(null, -32600, "Invalid Request: root must be a JSON object.");
@@ -180,6 +199,11 @@ public sealed class McpStdioServer
             if (string.Equals(method, "notifications/initialized", StringComparison.Ordinal))
             {
                 _isInitialized = true;
+                return null;
+            }
+
+            if (!root.TryGetProperty("id", out _))
+            {
                 return null;
             }
 
@@ -222,7 +246,11 @@ public sealed class McpStdioServer
             requestCts.CancelAfter(_requestTimeout);
             if (requestKey is not null)
             {
-                _inFlightRequests[requestKey] = requestCts;
+                registered = _inFlightRequests.TryAdd(requestKey, requestCts);
+                if (!registered)
+                {
+                    return BuildError(idNode, -32600, "Request ID is already in use.");
+                }
             }
 
             return method switch
@@ -261,9 +289,9 @@ public sealed class McpStdioServer
         }
         finally
         {
-            if (requestKey is not null)
+            if (registered)
             {
-                _inFlightRequests.TryRemove(requestKey, out _);
+                _inFlightRequests.TryRemove(requestKey!, out _);
             }
 
             requestCts?.Dispose();
@@ -523,28 +551,12 @@ public sealed class McpStdioServer
         }
     }
 
-    private static bool IsInlineControlMessage(string rawJsonLine)
-    {
-        try
-        {
-            using var doc = JsonDocument.Parse(rawJsonLine);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object
-                || !doc.RootElement.TryGetProperty("method", out var methodEl)
-                || methodEl.ValueKind != JsonValueKind.String)
-            {
-                return false;
-            }
+    private static bool IsInlineControlMessage(JsonElement root) =>
+        root.ValueKind == JsonValueKind.Object && root.TryGetProperty("method", out var method)
+        && method.ValueKind == JsonValueKind.String
+        && method.GetString() is "initialize" or "notifications/initialized" or "notifications/cancelled";
 
-            var method = methodEl.GetString();
-            return string.Equals(method, "initialize", StringComparison.Ordinal)
-                || string.Equals(method, "notifications/initialized", StringComparison.Ordinal)
-                || string.Equals(method, "notifications/cancelled", StringComparison.Ordinal);
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-    }
+    public void Dispose() => _stdoutGate.Dispose();
 
     private static string NormalizeRequestIdKey(JsonElement idEl) =>
         idEl.ValueKind == JsonValueKind.String ? "s:" + idEl.GetString() : "n:" + idEl.GetRawText();

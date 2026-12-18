@@ -139,8 +139,13 @@ public sealed class OpenAiCompatibleEmbeddingProvider : IEmbeddingProvider
 
                 return ParseBatchResponse(body, chunk.Count);
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && attempt < MaxTransientRetries)
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
             {
+                if (attempt == MaxTransientRetries)
+                {
+                    throw new TimeoutException($"Embedding API timed out after {attempt + 1} attempts.", ex);
+                }
+
                 await DelayWithJitterAsync(attempt, cancellationToken).ConfigureAwait(false);
             }
             catch (HttpRequestException ex) when (attempt < MaxTransientRetries

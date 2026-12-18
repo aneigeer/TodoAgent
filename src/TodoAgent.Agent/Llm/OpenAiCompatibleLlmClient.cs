@@ -64,6 +64,11 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
                     ? ResponseFormatMode.JsonObject
                     : ResponseFormatMode.None
             : ResponseFormatMode.None;
+        if (IsDeepSeekEndpoint && formatMode == ResponseFormatMode.JsonSchema)
+        {
+            formatMode = ResponseFormatMode.JsonObject;
+        }
+
         var useStreaming = request.OnStreamChunk is not null;
         var useStreamOptions = useStreaming;
         var retriedWithoutStreamOptions = false;
@@ -132,7 +137,9 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
                                 timeoutCts.Token,
                                 cancellationToken).ConfigureAwait(false);
                         }
-                        catch (TimeoutException) when (!emittedAnyChunk && attempt < maxRetries && !cancellationToken.IsCancellationRequested)
+                        catch (Exception ex) when (!emittedAnyChunk && attempt < maxRetries
+                            && !cancellationToken.IsCancellationRequested
+                            && (ex is TimeoutException || IsTransientNetworkException(ex)))
                         {
                             // Safe to retry ONLY before any partial text has been emitted to the UI (prevents duplicate dirty output).
                             var delay = ComputeRetryDelay(retryAfter: null, attempt);
@@ -235,6 +242,10 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
             }
         }
     }
+
+    private bool IsDeepSeekEndpoint =>
+        Uri.TryCreate(_options.BaseUrl, UriKind.Absolute, out var uri)
+        && string.Equals(uri.Host, "api.deepseek.com", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsTransientNetworkException(Exception ex) =>
         ex is IOException
@@ -353,12 +364,22 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
             messagesArray.Add(node);
         }
 
+        var usesOpenAiReasoningModel = _options.Model.StartsWith("o1", StringComparison.OrdinalIgnoreCase)
+            || _options.Model.StartsWith("o3", StringComparison.OrdinalIgnoreCase)
+            || _options.Model.StartsWith("o4", StringComparison.OrdinalIgnoreCase)
+            || _options.Model.StartsWith("gpt-5", StringComparison.OrdinalIgnoreCase);
+        var outputLimit = Math.Max(1, Math.Min(_options.MaxOutputTokens, request.MaxOutputTokens ?? int.MaxValue));
+
         var root = new JsonObject
         {
             ["model"] = _options.Model,
-            ["temperature"] = request.Temperature,
             ["messages"] = messagesArray,
+            [usesOpenAiReasoningModel ? "max_completion_tokens" : "max_tokens"] = outputLimit,
         };
+        if (!usesOpenAiReasoningModel)
+        {
+            root["temperature"] = request.Temperature;
+        }
 
         if (request.Tools.Count > 0)
         {
@@ -390,7 +411,7 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
                 ["json_schema"] = new JsonObject
                 {
                     ["name"] = string.IsNullOrWhiteSpace(request.ResponseSchemaName) ? "structured_output" : request.ResponseSchemaName,
-                    ["strict"] = false,
+                    ["strict"] = true,
                     ["schema"] = schemaNode,
                 },
             };
@@ -429,6 +450,7 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
         var contentBuilder = new StringBuilder();
         var reasoningBuilder = new StringBuilder();
         var toolAccumulators = new SortedDictionary<int, StreamToolCallAccumulator>();
+        var receivedDone = false;
 
         try
         {
@@ -449,7 +471,13 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
                 }
 
                 var data = line["data:".Length..].Trim();
-                if (string.IsNullOrEmpty(data) || data == "[DONE]")
+                if (data == "[DONE]")
+                {
+                    receivedDone = true;
+                    break;
+                }
+
+                if (string.IsNullOrEmpty(data))
                 {
                     continue;
                 }
@@ -558,6 +586,10 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
         }
 
         ValidateFinishReason(finishReason);
+        if (!receivedDone && finishReason is not ("stop" or "tool_calls" or "function_call"))
+        {
+            throw new IOException("LLM stream ended before a completion signal was received.");
+        }
 
         var toolCalls = new List<LlmToolCall>(toolAccumulators.Count);
         foreach (var (_, acc) in toolAccumulators)

@@ -33,7 +33,8 @@ public sealed record LlmCompletionRequest(
     bool ResponseFormatJsonObject = false,
     IProgress<string>? OnStreamChunk = null,
     string? ResponseJsonSchema = null,
-    string? ResponseSchemaName = null);
+    string? ResponseSchemaName = null,
+    int? MaxOutputTokens = null);
 
 public sealed record LlmUsage(
     int PromptTokens,
@@ -56,4 +57,5 @@ public sealed record LlmClientOptions(
     string Model,
     string ApiKey,
     int TimeoutSeconds = 45,
-    int MaxTransientRetries = 2);
+    int MaxTransientRetries = 2,
+    int MaxOutputTokens = 8_192);

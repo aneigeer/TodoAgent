@@ -19,6 +19,8 @@ public interface ITodoReadRepository
         DateOnly today,
         CancellationToken cancellationToken = default);
 
+    Task<bool> HasActiveTitleAsync(string title, CancellationToken cancellationToken = default);
+
     Task<IReadOnlyList<TodoItem>> SearchAsync(
         string searchText,
         int limit = 50,

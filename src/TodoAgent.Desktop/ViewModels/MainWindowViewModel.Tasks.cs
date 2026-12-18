@@ -325,7 +325,6 @@ public sealed partial class MainWindowViewModel
             return;
         }
 
-        Team.NotifyHostDataChanged();
         var undoBatch = UndoBatch.ForDeletedTask(deleted, _timeProvider.GetUtcNow());
         _undoService.Push(undoBatch);
         await RefreshTasksAsync().ConfigureAwait(true);
@@ -345,7 +344,6 @@ public sealed partial class MainWindowViewModel
                 return;
             }
 
-            Team.NotifyHostDataChanged();
             DismissUndoToast();
             await RefreshTasksAsync().ConfigureAwait(true);
             StatusMessage = "已撤回上次操作（可按 Ctrl+Y 重做）";
@@ -368,7 +366,6 @@ public sealed partial class MainWindowViewModel
                 return;
             }
 
-            Team.NotifyHostDataChanged();
             await RefreshTasksAsync().ConfigureAwait(true);
             StatusMessage = "已重做上次撤回的操作";
         }

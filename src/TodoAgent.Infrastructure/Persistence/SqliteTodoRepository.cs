@@ -72,6 +72,9 @@ public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStor
         CancellationToken cancellationToken = default) =>
         _tasks.QueryAsync(query, today, cancellationToken);
 
+    public Task<bool> HasActiveTitleAsync(string title, CancellationToken cancellationToken = default) =>
+        _tasks.HasActiveTitleAsync(title, cancellationToken);
+
     public Task<IReadOnlyList<TodoItem>> SearchAsync(
         string searchText,
         int limit = 50,
@@ -90,10 +93,9 @@ public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStor
         CancellationToken cancellationToken = default) =>
         _tasks.ListTasksByAssigneeAsync(assigneeId, cancellationToken);
 
-    internal Task<IReadOnlyList<SqliteTodoTaskStore.TaskSearchIndexHeader>> ListTaskIndexHeadersAsync(
-        bool includeArchived,
-        CancellationToken cancellationToken = default) =>
-        _tasks.ListTaskIndexHeadersAsync(includeArchived, cancellationToken);
+    internal Task<SqliteTodoTaskStore.TaskSearchIndexDelta> ReadSearchIndexDeltaAsync(
+        long? previousRevision, CancellationToken cancellationToken) =>
+        _tasks.ReadSearchIndexDeltaAsync(previousRevision, cancellationToken);
 
     internal Task<IReadOnlyList<TodoItem>> ListSearchCandidatesAsync(
         bool includeArchived,
@@ -199,6 +201,9 @@ public sealed class SqliteTodoRepository : ITodoRepository, ITeamSyncSessionStor
         Guid? affectedAssigneeId = null,
         CancellationToken cancellationToken = default) =>
         _team.AdvanceSyncRevisionAsync(affectedAssigneeId, cancellationToken);
+
+    public Task<long> GetGlobalRevisionAsync(CancellationToken cancellationToken = default) =>
+        _team.GetGlobalRevisionAsync(cancellationToken);
 
     public Task<long> GetEffectiveMemberRevisionAsync(
         Guid memberId,

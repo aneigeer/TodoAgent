@@ -79,7 +79,9 @@ public sealed partial class App : Application
             _mainViewModel.ThemeChanged += (_, preference) => ApplyTheme(preference);
             ActualThemeVariantChanged += (_, _) => SyncThemeToggle();
 
-            desktop.MainWindow = _serviceProvider.GetRequiredService<MainWindow>();
+            var window = _serviceProvider.GetRequiredService<MainWindow>();
+            window.BeforeCloseAsync = DisposeServicesAsync;
+            desktop.MainWindow = window;
             desktop.Exit += (_, _) => DisposeServices();
         }
 
@@ -88,7 +90,8 @@ public sealed partial class App : Application
 
     private static void ConfigureServices(IServiceCollection services, AppDataPaths paths, Logger logger)
     {
-        services.AddSingleton(_ => new AgentTelemetryExporter(paths.LogsDirectory));
+        services.AddSingleton(_ => new AgentTelemetryExporter(paths.LogsDirectory,
+            diagnostic: message => logger.Warning("{TelemetryDiagnostic}", message)));
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton<Serilog.ILogger>(logger);
         services.AddSingleton<IMessenger>(new WeakReferenceMessenger());
@@ -176,6 +179,23 @@ public sealed partial class App : Application
         if (_mainViewModel is not null)
         {
             _mainViewModel.IsDarkTheme = ActualThemeVariant == ThemeVariant.Dark;
+        }
+    }
+
+    private async Task DisposeServicesAsync()
+    {
+        var services = _serviceProvider;
+        _serviceProvider = null;
+        try
+        {
+            if (services is not null)
+            {
+                await services.DisposeAsync().ConfigureAwait(true);
+            }
+        }
+        finally
+        {
+            DisposeServices();
         }
     }
 

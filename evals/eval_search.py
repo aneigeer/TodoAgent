@@ -14,6 +14,7 @@ SqliteHybridSearchService across 5 realistic evaluation dimensions:
 from __future__ import annotations
 
 import argparse
+import math
 import json
 import os
 import shutil
@@ -60,11 +61,12 @@ def compute_metrics(query_results: list[dict]) -> dict[str, float]:
     n = len(answerable)
     hit1 = hit3 = hit5 = 0
     recalls: list[float] = []
+    ndcgs: list[float] = []
     rrs: list[float] = []
 
     for row in answerable:
         relevant = set(row["relevant_ids"])
-        returned = row["returned_ids"]
+        returned = list(dict.fromkeys(row["returned_ids"]))
 
         if returned[:1] and returned[0] in relevant:
             hit1 += 1
@@ -74,6 +76,11 @@ def compute_metrics(query_results: list[dict]) -> dict[str, float]:
             hit5 += 1
 
         recalls.append(len(relevant.intersection(returned[:5])) / max(1, len(relevant)))
+
+        dcg = sum(1 / math.log2(rank + 1) for rank, task_id in enumerate(returned[:5], 1)
+                  if task_id in relevant)
+        idcg = sum(1 / math.log2(rank + 1) for rank in range(1, min(5, len(relevant)) + 1))
+        ndcgs.append(dcg / idcg)
 
         rr = 0.0
         for rank, tid in enumerate(returned, start=1):
@@ -89,6 +96,7 @@ def compute_metrics(query_results: list[dict]) -> dict[str, float]:
         "hit3": hit3 / n if n else 0.0,
         "hit5": hit5 / n if n else 0.0,
         "recall5": statistics.fmean(recalls) if recalls else 0.0,
+        "ndcg5": statistics.fmean(ndcgs) if ndcgs else 0.0,
         "mrr": statistics.fmean(rrs) if rrs else 0.0,
         "unanswerable_fp_rate": fp_count / len(unanswerable) if unanswerable else 0.0,
         "p50_ms": percentile(latencies, 50),
@@ -104,6 +112,7 @@ def main() -> int:
         help="Path to golden_dataset.json",
     )
     parser.add_argument("--json-out", default=None, help="Optional path to write full JSON report.")
+    parser.add_argument("--require-neural", action="store_true", help="Fail if a neural embedding provider is unavailable.")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -128,7 +137,7 @@ def main() -> int:
         f"({'neural' if is_neural else 'offline-hash-fallback'}) | Cold Index: {payload['cold_index_ms']:.2f} ms"
     )
     print("=" * 108)
-    print(f"{'Strategy (All Answerable)':<38} {'Hit@1':>7} {'Hit@3':>7} {'Recall@5':>9} {'MRR':>7} {'UnansFP':>8} {'p50(ms)':>8} {'p95(ms)':>8}")
+    print(f"{'Strategy (All Answerable)':<38} {'Hit@1':>7} {'Hit@3':>7} {'Recall@5':>9} {'nDCG@5':>8} {'MRR':>7} {'UnansFP':>8} {'p50(ms)':>8} {'p95(ms)':>8}")
     print("-" * 108)
 
     summary: dict[str, dict[str, float]] = {}
@@ -141,6 +150,7 @@ def main() -> int:
             f"{metrics['hit1']*100:>6.1f}% "
             f"{metrics['hit3']*100:>6.1f}% "
             f"{metrics['recall5']*100:>8.1f}% "
+            f"{metrics['ndcg5']:>8.3f} "
             f"{metrics['mrr']:>7.3f} "
             f"{metrics['unanswerable_fp_rate']*100:>7.1f}% "
             f"{metrics['p50_ms']:>8.3f} "
@@ -153,7 +163,7 @@ def main() -> int:
     print(f"{'Category':<26} {'Count':>5} | {'BM25 Hit@1':>10} {'BM25 MRR':>9} | {'Hybrid Hit@1':>12} {'Hybrid MRR':>10}")
     print("-" * 108)
 
-    categories = ("exact-lexical", "cjk-short", "hard-negative", "paraphrase-crosslingual", "unanswerable")
+    categories = ("exact-lexical", "cjk-short", "hard-negative", "multi-document", "paraphrase-crosslingual", "unanswerable")
     cat_metrics: dict[str, dict[str, dict[str, float]]] = {}
     for cat in categories:
         lex_rows = [r for r in runs["lexical_bm25"]["results"] if r["category"] == cat]
@@ -186,6 +196,15 @@ def main() -> int:
     # Strict regression gates on lexical, CJK-short (bigram FTS5 BM25), and hard-negative categories;
     # cross-lingual semantic threshold applies when a real neural embedding provider is active.
     failures: list[str] = []
+    if args.require_neural and not is_neural:
+        failures.append("Neural embeddings were required but the harness ran with the offline hash provider.")
+    fp_rate = cat_metrics["unanswerable"]["hybrid"]["unanswerable_fp_rate"]
+    if fp_rate > 0.20:
+        failures.append(f"Hybrid unanswerable false-positive rate {fp_rate:.1%} > 20%")
+    multi = cat_metrics["multi-document"]["hybrid"]
+    if not multi["n_answerable"] or multi["recall5"] < 0.60 or multi["ndcg5"] < 0.60:
+        failures.append(f"Multi-document hybrid Recall@5={multi['recall5']:.3f}, nDCG@5={multi['ndcg5']:.3f}; both must be >= 0.60")
+
     if cat_metrics["exact-lexical"]["hybrid"]["mrr"] < 0.90:
         failures.append(f"exact-lexical Hybrid MRR {cat_metrics['exact-lexical']['hybrid']['mrr']:.3f} < 0.90")
     if cat_metrics["cjk-short"]["lexical"]["mrr"] < 0.85:

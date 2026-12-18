@@ -1,6 +1,12 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Diagnostics.Tracing;
+using OpenTelemetry;
+using OpenTelemetry.Exporter;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -30,7 +36,7 @@ public sealed record RecordedTelemetryMetric(
 /// <see cref="AgentTelemetry.ActivitySource"/> and <see cref="AgentTelemetry.Meter"/>.
 /// - Zero hot-path disk I/O or lock contention: callbacks only enqueue into a bounded <see cref="Channel{T}"/>.
 /// - Background batch processor writes dynamically date-rolled <c>telemetry-YYYYMMDD.jsonl</c> with retention cleanup.
-/// - Batched OTLP/HTTP JSON export for BOTH traces (<c>/v1/traces</c>) and metrics (<c>/v1/metrics</c>)
+/// - OpenTelemetry SDK OTLP/HTTP Protobuf export for traces (<c>/v1/traces</c>) and metrics (<c>/v1/metrics</c>)
 ///   when <c>OTEL_EXPORTER_OTLP_ENDPOINT</c> is set.
 /// - Supports graceful <see cref="FlushAsync"/> / <see cref="DisposeAsync"/> before process exit.
 /// </summary>
@@ -45,12 +51,13 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
     private readonly ActivityListener _activityListener;
     private readonly MeterListener _meterListener;
     private readonly string? _jsonlDirectory;
-    private readonly string? _otlpEndpoint;
-    private readonly HttpClient? _otlpHttpClient;
-    private readonly bool _ownsHttpClient;
+    private readonly TracerProvider? _tracer;
+    private readonly MeterProvider? _meter;
+    private readonly OtlpDiagnostics? _otlpDiagnostics;
+    private readonly Action<string> _diagnostic;
+    private long _droppedLocalRecords;
     private readonly TimeProvider _timeProvider;
     private readonly Channel<TelemetryEnvelope> _channel;
-    private readonly CancellationTokenSource _shutdownCts = new();
     private readonly Task _workerTask;
     private readonly ConcurrentQueue<RecordedTelemetrySpan> _recentSpans = new();
     private readonly ConcurrentQueue<RecordedTelemetryMetric> _recentMetrics = new();
@@ -61,42 +68,47 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
         string? jsonlDirectory = null,
         string? otlpEndpoint = null,
         HttpClient? otlpHttpClient = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        Action<string>? diagnostic = null)
     {
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _diagnostic = diagnostic ?? (message => Trace.TraceWarning(message));
         if (!string.IsNullOrWhiteSpace(jsonlDirectory))
         {
             Directory.CreateDirectory(jsonlDirectory);
             _jsonlDirectory = jsonlDirectory;
         }
 
-        _otlpEndpoint = string.IsNullOrWhiteSpace(otlpEndpoint)
+        var endpointText = string.IsNullOrWhiteSpace(otlpEndpoint)
             ? Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT")?.Trim()
             : otlpEndpoint.Trim();
-
-        if (!string.IsNullOrWhiteSpace(_otlpEndpoint))
+        if (Uri.TryCreate(endpointText, UriKind.Absolute, out var endpoint) && endpoint.Scheme is "http" or "https")
         {
-            if (otlpHttpClient is not null)
-            {
-                _otlpHttpClient = otlpHttpClient;
-                _ownsHttpClient = false;
-            }
-            else
-            {
-                _otlpHttpClient = new HttpClient(new SocketsHttpHandler
+            _otlpDiagnostics = new OtlpDiagnostics(_diagnostic);
+            var resource = ResourceBuilder.CreateDefault().AddService(AgentTelemetry.SourceName, serviceVersion: AgentTelemetry.Version);
+            _tracer = Sdk.CreateTracerProviderBuilder()
+                .SetResourceBuilder(resource)
+                .AddSource(AgentTelemetry.SourceName)
+                .AddOtlpExporter(options => ConfigureOtlp(options, endpoint, "traces", otlpHttpClient))
+                .Build();
+            _meter = Sdk.CreateMeterProviderBuilder()
+                .SetResourceBuilder(resource)
+                .AddMeter(AgentTelemetry.SourceName)
+                .AddView("todoagent.agent.run.duration", new ExplicitBucketHistogramConfiguration
                 {
-                    PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                    Boundaries = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000],
                 })
-                {
-                    Timeout = TimeSpan.FromSeconds(5),
-                };
-                _ownsHttpClient = true;
-            }
+                .AddOtlpExporter(options => ConfigureOtlp(options, endpoint, "metrics", otlpHttpClient))
+                .Build();
+        }
+        else if (!string.IsNullOrWhiteSpace(endpointText))
+        {
+            _diagnostic("OTLP exporter requires a valid HTTP or HTTPS endpoint.");
         }
 
         _channel = Channel.CreateBounded<TelemetryEnvelope>(new BoundedChannelOptions(ChannelCapacity)
         {
-            FullMode = BoundedChannelFullMode.DropOldest,
+            FullMode = BoundedChannelFullMode.Wait,
             SingleReader = true,
             SingleWriter = false,
         });
@@ -142,60 +154,75 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
     /// </summary>
     public async Task FlushAsync(CancellationToken cancellationToken = default)
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref _disposed) != 0) return;
+
+        var barrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
         {
+            await _channel.Writer.WriteAsync(new TelemetryEnvelope(null, null, barrier), cancellationToken).ConfigureAwait(false);
+        }
+        catch (ChannelClosedException)
+        {
+            await _workerTask.WaitAsync(cancellationToken).ConfigureAwait(false);
             return;
         }
 
-        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (_channel.Writer.TryWrite(new TelemetryEnvelope(Span: null, Metric: null, FlushSignal: tcs)))
+        await Task.WhenAny(barrier.Task, _workerTask).WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (!barrier.Task.IsCompleted)
         {
-            await tcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await _workerTask.ConfigureAwait(false);
+            throw new InvalidOperationException("Telemetry stopped before completing the flush.");
         }
+
+        await Task.Run(FlushOtlp, cancellationToken).WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-        {
-            return;
-        }
-
-        _activityListener.Dispose();
-        _meterListener.Dispose();
-        _channel.Writer.TryComplete();
-
-        try
-        {
-            await _workerTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
-        }
-        catch
-        {
-            _shutdownCts.Cancel();
-        }
-
-        _shutdownCts.Dispose();
-        if (_ownsHttpClient)
-        {
-            _otlpHttpClient?.Dispose();
-        }
+        Dispose();
+        await _workerTask.ConfigureAwait(false);
     }
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-        {
-            return;
-        }
-
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _activityListener.Dispose();
         _meterListener.Dispose();
         _channel.Writer.TryComplete();
-        _shutdownCts.Dispose();
-        if (_ownsHttpClient)
+    }
+
+    public long DroppedLocalRecords => Interlocked.Read(ref _droppedLocalRecords);
+
+    private void EnqueueLocal(TelemetryEnvelope envelope)
+    {
+        if (!_channel.Writer.TryWrite(envelope))
         {
-            _otlpHttpClient?.Dispose();
+            Interlocked.Increment(ref _droppedLocalRecords);
         }
+    }
+
+    private void FlushOtlp()
+    {
+        if (_tracer?.ForceFlush(5_000) == false) _diagnostic("OTLP trace flush timed out.");
+        if (_meter?.ForceFlush(5_000) == false) _diagnostic("OTLP metric flush timed out.");
+    }
+
+    private static void ConfigureOtlp(OtlpExporterOptions options, Uri endpoint, string signal, HttpClient? httpClient)
+    {
+        var root = endpoint.AbsoluteUri.TrimEnd('/');
+        foreach (var suffix in new[] { "/v1/traces", "/v1/metrics" })
+        {
+            if (root.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            {
+                root = root[..^suffix.Length];
+                break;
+            }
+        }
+
+        options.Protocol = OtlpExportProtocol.HttpProtobuf;
+        options.Endpoint = new Uri($"{root}/v1/{signal}");
+        options.TimeoutMilliseconds = 5_000;
+        if (httpClient is not null) options.HttpClientFactory = () => httpClient;
     }
 
     private void OnActivityStopped(Activity activity)
@@ -230,7 +257,7 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
             Tags: tags);
 
         EnqueueBounded(_recentSpans, span);
-        _channel.Writer.TryWrite(new TelemetryEnvelope(Span: span, Metric: null, FlushSignal: null));
+        EnqueueLocal(new TelemetryEnvelope(Span: span, Metric: null, FlushSignal: null));
     }
 
     private void OnLongMeasurement(
@@ -270,7 +297,7 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
             Tags: tagDict);
 
         EnqueueBounded(_recentMetrics, metric);
-        _channel.Writer.TryWrite(new TelemetryEnvelope(Span: null, Metric: metric, FlushSignal: null));
+        EnqueueLocal(new TelemetryEnvelope(Span: null, Metric: metric, FlushSignal: null));
     }
 
     private async Task RunBatchProcessorAsync()
@@ -281,7 +308,7 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
 
         try
         {
-            while (await _channel.Reader.WaitToReadAsync(_shutdownCts.Token).ConfigureAwait(false))
+            while (await _channel.Reader.WaitToReadAsync().ConfigureAwait(false))
             {
                 var batchDeadline = DateTimeOffset.UtcNow + FlushInterval;
                 while (_channel.Reader.TryRead(out var env))
@@ -308,29 +335,12 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
                 flushWaiters.Clear();
             }
         }
-        catch (OperationCanceledException)
-        {
-            // Shutdown cancellation.
-        }
         finally
         {
-            // Drain any remaining items on graceful channel completion.
-            while (_channel.Reader.TryRead(out var env))
-            {
-                if (env.Span is not null) spansBatch.Add(env.Span);
-                if (env.Metric is not null) metricsBatch.Add(env.Metric);
-                if (env.FlushSignal is not null) flushWaiters.Add(env.FlushSignal);
-            }
-
-            if (spansBatch.Count > 0 || metricsBatch.Count > 0)
-            {
-                await ExportBatchAsync(spansBatch, metricsBatch).ConfigureAwait(false);
-            }
-
-            foreach (var waiter in flushWaiters)
-            {
-                waiter.TrySetResult();
-            }
+            _channel.Writer.TryComplete();
+            _tracer?.Dispose();
+            _meter?.Dispose();
+            _otlpDiagnostics?.Dispose();
         }
     }
 
@@ -348,18 +358,6 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
             await WriteJsonlBatchAsync(spans, metrics).ConfigureAwait(false);
         }
 
-        if (_otlpHttpClient is not null && !string.IsNullOrWhiteSpace(_otlpEndpoint))
-        {
-            if (spans.Count > 0)
-            {
-                await ExportOtlpTracesBatchAsync(spans).ConfigureAwait(false);
-            }
-
-            if (metrics.Count > 0)
-            {
-                await ExportOtlpMetricsBatchAsync(metrics).ConfigureAwait(false);
-            }
-        }
     }
 
     private async Task WriteJsonlBatchAsync(
@@ -403,9 +401,9 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
 
             await File.AppendAllTextAsync(filePath, sb.ToString(), Encoding.UTF8).ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Telemetry persistence must never break core business execution.
+            _diagnostic($"Local telemetry write failed ({ex.GetType().Name}).");
         }
     }
 
@@ -436,148 +434,22 @@ public sealed class AgentTelemetryExporter : IAsyncDisposable, IDisposable
         }
     }
 
-    private async Task ExportOtlpTracesBatchAsync(List<RecordedTelemetrySpan> spans)
+    private sealed class OtlpDiagnostics(Action<string> diagnostic) : EventListener
     {
-        if (_otlpHttpClient is null || string.IsNullOrWhiteSpace(_otlpEndpoint))
+        protected override void OnEventSourceCreated(EventSource eventSource)
         {
-            return;
-        }
-
-        try
-        {
-            var baseEndpoint = _otlpEndpoint.TrimEnd('/');
-            var endpoint = baseEndpoint.EndsWith("/v1/traces", StringComparison.OrdinalIgnoreCase)
-                ? baseEndpoint
-                : $"{baseEndpoint}/v1/traces";
-
-            var otlpSpans = spans.Select(span =>
+            if (eventSource.Name.StartsWith("OpenTelemetry-Exporter-OpenTelemetryProtocol", StringComparison.Ordinal))
             {
-                var startNanos = span.StartTimeUtc.ToUnixTimeMilliseconds() * 1_000_000L;
-                var endNanos = startNanos + (long)(span.DurationMs * 1_000_000.0);
-                return new
-                {
-                    traceId = span.TraceId,
-                    spanId = span.SpanId,
-                    parentSpanId = span.ParentSpanId ?? string.Empty,
-                    name = span.Name,
-                    startTimeUnixNano = startNanos.ToString(CultureInfo.InvariantCulture),
-                    endTimeUnixNano = endNanos.ToString(CultureInfo.InvariantCulture),
-                    status = new
-                    {
-                        code = span.Status == "ERROR" ? 2 : span.Status == "OK" ? 1 : 0,
-                        message = span.StatusDescription ?? string.Empty,
-                    },
-                    attributes = span.Tags.Select(kv => new
-                    {
-                        key = kv.Key,
-                        value = new { stringValue = kv.Value ?? string.Empty },
-                    }).ToArray(),
-                };
-            }).ToArray();
-
-            var payload = new
-            {
-                resourceSpans = new[]
-                {
-                    new
-                    {
-                        resource = BuildOtlpResource(),
-                        scopeSpans = new[]
-                        {
-                            new
-                            {
-                                scope = new { name = AgentTelemetry.SourceName, version = AgentTelemetry.Version },
-                                spans = otlpSpans,
-                            },
-                        },
-                    },
-                },
-            };
-
-            using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-            using var _ = await _otlpHttpClient.PostAsync(endpoint, content).ConfigureAwait(false);
-        }
-        catch
-        {
-            // Best-effort OTLP push.
-        }
-    }
-
-    private async Task ExportOtlpMetricsBatchAsync(List<RecordedTelemetryMetric> metrics)
-    {
-        if (_otlpHttpClient is null || string.IsNullOrWhiteSpace(_otlpEndpoint))
-        {
-            return;
-        }
-
-        try
-        {
-            var baseEndpoint = _otlpEndpoint.TrimEnd('/');
-            if (baseEndpoint.EndsWith("/v1/traces", StringComparison.OrdinalIgnoreCase))
-            {
-                baseEndpoint = baseEndpoint[..^"/v1/traces".Length];
+                EnableEvents(eventSource, EventLevel.Warning);
             }
-
-            var endpoint = baseEndpoint.EndsWith("/v1/metrics", StringComparison.OrdinalIgnoreCase)
-                ? baseEndpoint
-                : $"{baseEndpoint}/v1/metrics";
-
-            var otlpMetrics = metrics
-                .GroupBy(m => m.InstrumentName, StringComparer.Ordinal)
-                .Select(group => new
-                {
-                    name = group.Key,
-                    gauge = new
-                    {
-                        dataPoints = group.Select(dp => new
-                        {
-                            timeUnixNano = (dp.TimestampUtc.ToUnixTimeMilliseconds() * 1_000_000L).ToString(CultureInfo.InvariantCulture),
-                            asDouble = dp.Value,
-                            attributes = dp.Tags.Select(kv => new
-                            {
-                                key = kv.Key,
-                                value = new { stringValue = kv.Value ?? string.Empty },
-                            }).ToArray(),
-                        }).ToArray(),
-                    },
-                }).ToArray();
-
-            var payload = new
-            {
-                resourceMetrics = new[]
-                {
-                    new
-                    {
-                        resource = BuildOtlpResource(),
-                        scopeMetrics = new[]
-                        {
-                            new
-                            {
-                                scope = new { name = AgentTelemetry.SourceName, version = AgentTelemetry.Version },
-                                metrics = otlpMetrics,
-                            },
-                        },
-                    },
-                },
-            };
-
-            using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-            using var _ = await _otlpHttpClient.PostAsync(endpoint, content).ConfigureAwait(false);
         }
-        catch
+
+        protected override void OnEventWritten(EventWrittenEventArgs eventData)
         {
-            // Best-effort OTLP push.
+            // Exporter event payloads may include a configured URL or response body.
+            diagnostic($"OpenTelemetry exporter reported {eventData.EventName ?? eventData.EventId.ToString(CultureInfo.InvariantCulture)}.");
         }
     }
-
-    private static object BuildOtlpResource() => new
-    {
-        attributes = new[]
-        {
-            new { key = "service.name", value = new { stringValue = AgentTelemetry.SourceName } },
-            new { key = "service.version", value = new { stringValue = AgentTelemetry.Version } },
-        },
-    };
 
     private static void EnqueueBounded<T>(ConcurrentQueue<T> queue, T item)
     {

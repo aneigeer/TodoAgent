@@ -116,7 +116,7 @@ public sealed class VcrReplayTests
             using var httpClient = new HttpClient(cassetteHandler);
             var client = new OpenAiCompatibleLlmClient(
                 httpClient,
-                new LlmClientOptions("https://api.deepseek.com/v1", "deepseek-flash", "vcr-redacted-key", TimeoutSeconds: 15, MaxTransientRetries: 1),
+                new LlmClientOptions("https://compatibility-gateway.example.invalid/v1", "deepseek-flash", "vcr-redacted-key", TimeoutSeconds: 15, MaxTransientRetries: 1),
                 delayAsync: (_, _) => Task.CompletedTask);
 
             using var hybrid = new SqliteHybridSearchService(repo, new LocalHashEmbeddingProvider());
@@ -147,6 +147,7 @@ public sealed class VcrReplayTests
             Assert.Contains("reasoning_content", requestBodies[1], StringComparison.Ordinal);
             Assert.Contains("Need to inspect overdue tasks first.", requestBodies[1], StringComparison.Ordinal);
             Assert.Contains("json_schema", requestBodies[1], StringComparison.Ordinal);
+            Assert.Contains("\"strict\":true", requestBodies[1], StringComparison.Ordinal);
             // Request 3 must have cascaded down to json_object after HTTP 400:
             Assert.Contains("json_object", requestBodies[2], StringComparison.Ordinal);
             Assert.DoesNotContain("json_schema", requestBodies[2], StringComparison.Ordinal);

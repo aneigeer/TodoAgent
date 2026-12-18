@@ -211,45 +211,55 @@ internal sealed class SqliteTodoTaskStore
         }, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<IReadOnlyList<TaskSearchIndexHeader>> ListTaskIndexHeadersAsync(
-        bool includeArchived,
-        CancellationToken cancellationToken = default)
-    {
-        return await _context.ExecuteAsync(async connection =>
+    public Task<TaskSearchIndexDelta> ReadSearchIndexDeltaAsync(long? previousRevision, CancellationToken cancellationToken) =>
+        _context.ExecuteAsync(async connection =>
         {
-            var results = new List<TaskSearchIndexHeader>();
-            await using var cmd = connection.CreateCommand();
-            var whereSql = includeArchived ? string.Empty : "WHERE status != 3";
-            cmd.CommandText = $"""
-                SELECT id, title, notes, tags_text, status, priority, updated_at
-                FROM todo_items
-                {whereSql}
-                """;
-            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            await using var transaction = connection.BeginTransaction(deferred: true);
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = "SELECT COALESCE((SELECT MIN(revision) FROM todo_search_changes), 0), COALESCE((SELECT MAX(revision) FROM todo_search_changes), 0)";
+            long firstRevision, revision;
+            await using (var bounds = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
             {
-                results.Add(new TaskSearchIndexHeader(
-                    Id: Guid.Parse(reader.GetString(0)),
-                    Title: reader.GetString(1),
-                    Notes: reader.GetString(2),
-                    TagsText: reader.GetString(3),
-                    Status: (TodoStatus)reader.GetInt32(4),
-                    Priority: (TodoPriority)reader.GetInt32(5),
-                    UpdatedAt: DateTimeOffset.Parse(reader.GetString(6), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)));
+                await bounds.ReadAsync(cancellationToken).ConfigureAwait(false);
+                firstRevision = bounds.GetInt64(0);
+                revision = bounds.GetInt64(1);
             }
 
-            return (IReadOnlyList<TaskSearchIndexHeader>)results;
-        }, cancellationToken).ConfigureAwait(false);
-    }
+            if (previousRevision == revision)
+            {
+                return new TaskSearchIndexDelta(revision, false, []);
+            }
 
-    internal sealed record TaskSearchIndexHeader(
-        Guid Id,
-        string Title,
-        string Notes,
-        string TagsText,
-        TodoStatus Status,
-        TodoPriority Priority,
-        DateTimeOffset UpdatedAt);
+            var fullSnapshot = previousRevision is null || previousRevision > revision || previousRevision < firstRevision - 1;
+            command.CommandText = fullSnapshot
+                ? "SELECT id, title, substr(notes, 1, 1000), tags_text, status FROM todo_items"
+                : """
+                  SELECT c.task_id, t.title, substr(t.notes, 1, 1000), t.tags_text, t.status
+                  FROM (SELECT DISTINCT task_id FROM todo_search_changes WHERE revision > @revision) c
+                  LEFT JOIN todo_items t ON t.id = c.task_id
+                  """;
+            if (!fullSnapshot)
+            {
+                command.Parameters.AddWithValue("@revision", previousRevision!.Value);
+            }
+
+            var changes = new List<TaskSearchIndexHeader>();
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                changes.Add(new TaskSearchIndexHeader(Guid.Parse(reader.GetString(0)),
+                    reader.IsDBNull(1) ? null : reader.GetString(1), reader.IsDBNull(2) ? "" : reader.GetString(2),
+                    reader.IsDBNull(3) ? "" : reader.GetString(3),
+                    reader.IsDBNull(4) ? TodoStatus.Archived : (TodoStatus)reader.GetInt32(4)));
+            }
+
+            return new TaskSearchIndexDelta(revision, fullSnapshot, changes);
+        }, cancellationToken);
+
+    internal sealed record TaskSearchIndexDelta(long Revision, bool FullSnapshot, IReadOnlyList<TaskSearchIndexHeader> Changes);
+
+    internal sealed record TaskSearchIndexHeader(Guid Id, string? Title, string Notes, string TagsText, TodoStatus Status);
 
     public async Task<IReadOnlyList<TodoItem>> ListSearchCandidatesAsync(
         bool includeArchived,
@@ -589,7 +599,8 @@ internal sealed class SqliteTodoTaskStore
                     cmd.Transaction = transaction;
                     cmd.CommandText = """
                         INSERT INTO todo_embeddings (task_id, model, content_hash, dimensions, vector_blob, updated_at)
-                        VALUES (@task_id, @model, @content_hash, @dimensions, @vector_blob, @updated_at)
+                        SELECT @task_id, @model, @content_hash, @dimensions, @vector_blob, @updated_at
+                        WHERE EXISTS (SELECT 1 FROM todo_items WHERE id = @task_id)
                         ON CONFLICT(task_id, model) DO UPDATE SET
                             content_hash = excluded.content_hash,
                             dimensions = excluded.dimensions,
@@ -670,6 +681,38 @@ internal sealed class SqliteTodoTaskStore
         return hydrated[0];
     }
 
+    internal static string NormalizeTitleKey(string title) => title.Trim().ToUpperInvariant();
+
+    public Task<bool> HasActiveTitleAsync(string title, CancellationToken cancellationToken) =>
+        _context.ExecuteAsync(connection => HasActiveTitleAsync(connection, null, title, cancellationToken), cancellationToken);
+
+    internal static async Task<bool> HasActiveTitleAsync(
+        SqliteConnection connection, SqliteTransaction? transaction, string title, CancellationToken cancellationToken)
+    {
+        var titleKey = NormalizeTitleKey(title);
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.Parameters.AddWithValue("@titleKey", titleKey);
+        command.CommandText = "SELECT EXISTS (SELECT 1 FROM todo_items WHERE status IN (0, 1) AND title_key = @titleKey)";
+        if ((long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))! != 0)
+        {
+            return true;
+        }
+
+        // Older clients can still write this database. Their writes leave the index key unset.
+        command.CommandText = "SELECT title FROM todo_items WHERE status IN (0, 1) AND title_key IS NULL";
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (NormalizeTitleKey(reader.GetString(0)) == titleKey)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     internal static async Task InsertItemAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
@@ -680,11 +723,11 @@ internal sealed class SqliteTodoTaskStore
         cmd.Transaction = transaction;
         cmd.CommandText = """
             INSERT INTO todo_items (
-                id, title, notes, status, priority, due_date, tags_json, tags_text,
+                id, title, title_key, notes, status, priority, due_date, tags_json, tags_text,
                 created_at, updated_at, completed_at,
                 assignee_id, assignee_name, assigned_by_id, assigned_by_name
             ) VALUES (
-                @id, @title, @notes, @status, @priority, @due_date, @tags_json, @tags_text,
+                @id, @title, @title_key, @notes, @status, @priority, @due_date, @tags_json, @tags_text,
                 @created_at, @updated_at, @completed_at,
                 @assignee_id, @assignee_name, @assigned_by_id, @assigned_by_name
             )
@@ -714,6 +757,7 @@ internal sealed class SqliteTodoTaskStore
             UPDATE todo_items
             SET
                 title = @title,
+                title_key = @title_key,
                 notes = @notes,
                 status = @status,
                 priority = @priority,
@@ -921,6 +965,7 @@ internal sealed class SqliteTodoTaskStore
 
         cmd.Parameters.AddWithValue("@id", item.Id.ToString("D"));
         cmd.Parameters.AddWithValue("@title", item.Title);
+        cmd.Parameters.AddWithValue("@title_key", NormalizeTitleKey(item.Title));
         cmd.Parameters.AddWithValue("@notes", item.Notes);
         cmd.Parameters.AddWithValue("@status", (int)item.Status);
         cmd.Parameters.AddWithValue("@priority", (int)item.Priority);

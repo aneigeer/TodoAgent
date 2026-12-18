@@ -46,7 +46,7 @@ internal static class EvalRunner
             var reverseIdMap = idMap.ToDictionary(kv => kv.Value, kv => kv.Key);
 
             using var embeddingProvider = new ConfigurableEmbeddingProvider();
-            using var hybridSearch = new SqliteHybridSearchService(repository, embeddingProvider, TimeProvider.System);
+            await using var hybridSearch = new SqliteHybridSearchService(repository, embeddingProvider, TimeProvider.System);
 
             // Explicit cold index build pass (measures real batch embedding + SQLite persistence latency).
             var coldSw = Stopwatch.StartNew();
@@ -204,7 +204,7 @@ internal static class EvalRunner
 
             // Part B: Execute REAL C# TaskPlanningAgent + AgentLoopRunner (+ Semantic Checks + ApplyPlan + Undo).
             using var embeddingProvider = new ConfigurableEmbeddingProvider();
-            using var hybridSearch = new SqliteHybridSearchService(repository, embeddingProvider, TimeProvider.System);
+            await using var hybridSearch = new SqliteHybridSearchService(repository, embeddingProvider, TimeProvider.System);
             await hybridSearch.WarmIndexAsync(includeArchived: false, cancellationToken).ConfigureAwait(false);
 
             var readTools = new TodoReadTools(repository, TimeProvider.System, hybridSearch);
@@ -278,16 +278,19 @@ internal static class EvalRunner
                         runResult = await planner.PlanAsync(prompt, cancellationToken).ConfigureAwait(false);
                     }
 
-                    var semanticFailures = EvaluateSemanticChecks(sc, runResult, overdueIds);
+                    var semanticFailures = EvaluateSemanticChecks(sc, runResult, overdueIds, idMap);
                     var applyAndUndoSucceeded = false;
                     if (runResult.Succeeded && runResult.Plan is not null && runResult.Plan.Actions.Count > 0)
                     {
+                        var before = await SnapshotTasksAsync(repository, cancellationToken).ConfigureAwait(false);
                         var applied = await repository
                             .ApplyPlanAsync(runResult.Plan, selectedActionIds: null, DateTimeOffset.UtcNow, cancellationToken)
                             .ConfigureAwait(false);
                         undoService.Push(applied.UndoBatch);
                         var undone = await undoService.UndoLatestAsync(cancellationToken).ConfigureAwait(false);
-                        applyAndUndoSucceeded = undone is not null;
+                        var after = await SnapshotTasksAsync(repository, cancellationToken).ConfigureAwait(false);
+                        applyAndUndoSucceeded = applied.AppliedCount == runResult.Plan.Actions.Count
+                            && undone is not null && before == after;
                     }
                     else if (runResult.Succeeded)
                     {
@@ -308,6 +311,14 @@ internal static class EvalRunner
                         ["semantic_failures"] = semFailuresJson,
                         ["apply_and_undo_ok"] = applyAndUndoSucceeded,
                         ["action_count"] = runResult.Plan?.Actions.Count ?? 0,
+                        ["proposed_actions"] = new JsonArray((runResult.Plan?.Actions ?? []).Select(a =>
+                            (JsonNode?)new JsonObject
+                            {
+                                ["type"] = a.Type.ToString(),
+                                ["title"] = a.Title ?? a.TargetTaskTitleSnapshot,
+                                ["due_date"] = a.DueDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                                ["subtask_count"] = a.SubTaskTitles?.Count ?? 0,
+                            }).ToArray()),
                         ["tool_calls"] = toolCalls,
                         ["retries"] = runResult.Trace.RetryCount,
                         ["latency_ms"] = runResult.Trace.TotalDurationMs,
@@ -400,7 +411,7 @@ internal static class EvalRunner
 
             seedSw.Stop();
 
-            using var hybrid = new SqliteHybridSearchService(repository, new LocalHashEmbeddingProvider(), TimeProvider.System);
+            await using var hybrid = new SqliteHybridSearchService(repository, new LocalHashEmbeddingProvider(), TimeProvider.System);
             var warmSw = Stopwatch.StartNew();
             var indexedCount = await hybrid.WarmIndexAsync(includeArchived: false, cancellationToken).ConfigureAwait(false);
             warmSw.Stop();
@@ -465,10 +476,17 @@ internal static class EvalRunner
         }
     }
 
+    private static async Task<string> SnapshotTasksAsync(SqliteTodoRepository repository, CancellationToken cancellationToken)
+    {
+        var tasks = await repository.ListAllTasksAsync(cancellationToken).ConfigureAwait(false);
+        return JsonSerializer.Serialize(tasks.OrderBy(task => task.Id), JsonOptions);
+    }
+
     private static List<string> EvaluateSemanticChecks(
         JsonElement scenarioEl,
         AgentRunResult result,
-        HashSet<Guid> overdueIds)
+        HashSet<Guid> overdueIds,
+        IReadOnlyDictionary<string, Guid> datasetIds)
     {
         var failures = new List<string>();
         if (!result.Succeeded || result.Plan is null)
@@ -541,6 +559,37 @@ internal static class EvalRunner
             if (!targetedOverdue)
             {
                 failures.Add("Expected plan to target at least one real overdue task ID");
+            }
+        }
+
+        if (checks.TryGetProperty("required_priority", out var requiredPriority))
+        {
+            if (actions.Any(action => action.Priority?.ToString() != requiredPriority.GetString()))
+            {
+                failures.Add($"Expected each action to set priority {requiredPriority.GetString()}.");
+            }
+        }
+
+        if (checks.TryGetProperty("required_title_groups", out var titleGroups))
+        {
+            foreach (var group in titleGroups.EnumerateArray())
+            {
+                var alternatives = group.EnumerateArray().Select(item => item.GetString()!).ToArray();
+                if (!actions.Any(a => alternatives.Any(term => (a.Title ?? a.TargetTaskTitleSnapshot ?? string.Empty)
+                        .Contains(term, StringComparison.OrdinalIgnoreCase))))
+                {
+                    failures.Add($"Expected a task title containing one of: {string.Join(", ", alternatives)}");
+                }
+            }
+        }
+
+        if (checks.TryGetProperty("target_task_keys", out var targets))
+        {
+            var allowedTargets = targets.EnumerateArray().Select(item => datasetIds[item.GetString()!]).ToHashSet();
+            if (!actions.Any(action => action.TargetTaskId is { } id && allowedTargets.Contains(id))
+                || actions.Any(action => action.TargetTaskId is { } id && !allowedTargets.Contains(id)))
+            {
+                failures.Add("Expected all targeted tasks to belong to the specified scenario.");
             }
         }
 

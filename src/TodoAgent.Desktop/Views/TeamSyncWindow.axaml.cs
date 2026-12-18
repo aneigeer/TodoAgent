@@ -1,5 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using Serilog;
 using TodoAgent.Desktop.ViewModels;
 
 namespace TodoAgent.Desktop.Views;
@@ -26,7 +27,15 @@ public sealed partial class TeamSyncWindow : Window
     {
         if (_viewModel is not null)
         {
-            await _viewModel.LoadAsync().ConfigureAwait(true);
+            try
+            {
+                await _viewModel.LoadAsync().ConfigureAwait(true);
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Unable to load Team Sync dialog");
+                _viewModel.TeamErrorMessage = "无法加载团队数据，请关闭窗口后重试。";
+            }
         }
     }
 

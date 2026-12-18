@@ -307,11 +307,6 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
             NewMemberName = string.Empty;
             NewMemberSkills = string.Empty;
 
-            if (_syncHost.IsRunning)
-            {
-                _syncHost.NotifyLocalDataChanged();
-            }
-
             await LoadAsync().ConfigureAwait(true);
             await _onIdentityOrStateChangedAsync(true, _settings.Team.ActiveMemberId).ConfigureAwait(true);
         }
@@ -343,11 +338,6 @@ public sealed partial class TeamSyncDialogViewModel : ObservableObject
         }
 
         await _repository.DeleteTeamMemberAsync(row.MemberId).ConfigureAwait(true);
-
-        if (_syncHost.IsRunning)
-        {
-            _syncHost.NotifyLocalDataChanged();
-        }
 
         await LoadAsync().ConfigureAwait(true);
         await _onIdentityOrStateChangedAsync(true, _settings.Team.ActiveMemberId).ConfigureAwait(true);

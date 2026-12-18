@@ -119,8 +119,6 @@ public sealed class LanTeamSyncTests
 
         await leaderRepo.AddAsync(zhouTask);
         await leaderRepo.AddAsync(bobTask);
-        host.NotifyLocalDataChanged(joined.MemberId);
-        host.NotifyLocalDataChanged(bob.Id);
 
         // 5. 周小雨 pulls via server-issued SessionToken -> receives ONLY her task.
         var applied = await client.PullNowAsync();
@@ -140,7 +138,6 @@ public sealed class LanTeamSyncTests
         var nextTask = TodoItem.Create("新增派发", Now, assigneeId: joined.MemberId,
             assigneeName: joined.MemberName, assignedById: leader.Id, assignedByName: leader.Name);
         await leaderRepo.AddAsync(nextTask);
-        host.NotifyLocalDataChanged(joined.MemberId);
 
         syncedTask.Complete(Now.AddMinutes(5));
         await memberRepo.UpdateAsync(syncedTask);
@@ -169,7 +166,6 @@ public sealed class LanTeamSyncTests
 
         // 9. Leader retracts delegated task -> subordinate next pull removes it.
         await leaderRepo.DeleteAsync(zhouTask.Id);
-        host.NotifyLocalDataChanged(joined.MemberId);
         await client.PullNowAsync();
         Assert.Empty(await memberRepo.ListAllTasksAsync());
     }
@@ -454,7 +450,6 @@ public sealed class LanTeamSyncTests
             assignedById: leader.Id, assignedByName: leader.Name);
         await leaderRepo.AddAsync(task1);
         await leaderRepo.AddAsync(task2);
-        host.NotifyLocalDataChanged(joined.MemberId);
         await client.PullNowAsync();
 
         // Case A: Non-conflicting offline local edit flushes cleanly across concurrent PullNowAsync calls.
@@ -472,7 +467,6 @@ public sealed class LanTeamSyncTests
         var leader2 = (await leaderRepo.GetByIdAsync(task2.Id))!;
         leader2.UpdateDetails(Now.AddMinutes(2), notes: "领导并发修改");
         await leaderRepo.UpdateAsync(leader2);
-        host.NotifyLocalDataChanged(joined.MemberId);
 
         SyncConflictEventArgs? conflict = null;
         client.SyncConflictDetected += (_, e) => conflict = e;

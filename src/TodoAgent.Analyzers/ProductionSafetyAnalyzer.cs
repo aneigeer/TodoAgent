@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Immutable;
+using System.Linq;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -46,6 +47,8 @@ namespace TodoAgent.Analyzers
             context.RegisterSyntaxNodeAction(AnalyzeInvocation, SyntaxKind.InvocationExpression);
             context.RegisterSyntaxNodeAction(AnalyzeMemberAccess, SyntaxKind.SimpleMemberAccessExpression);
             context.RegisterSyntaxNodeAction(AnalyzeMethodDeclaration, SyntaxKind.MethodDeclaration);
+            context.RegisterSyntaxNodeAction(AnalyzeAnonymousFunction, SyntaxKind.SimpleLambdaExpression,
+                SyntaxKind.ParenthesizedLambdaExpression, SyntaxKind.AnonymousMethodExpression);
         }
 
         private static void AnalyzeInvocation(SyntaxNodeAnalysisContext context)
@@ -57,7 +60,7 @@ namespace TodoAgent.Analyzers
             }
 
             var methodName = memberAccess.Name.Identifier.ValueText;
-            if (methodName != "GetResult" && methodName != "Wait")
+            if (methodName is not ("GetResult" or "Wait" or "WaitAll" or "WaitAny" or "Sleep"))
             {
                 return;
             }
@@ -79,14 +82,16 @@ namespace TodoAgent.Analyzers
                     invocation.GetLocation(),
                     "GetAwaiter().GetResult()"));
             }
-            else if (methodName == "Wait"
-                && (containingType == "System.Threading.Tasks.Task"
-                    || containingType.StartsWith("System.Threading.Tasks.Task<", StringComparison.Ordinal)))
+            else if ((methodName is "Wait" or "WaitAll" or "WaitAny"
+                    && (containingType == "System.Threading.Tasks.Task"
+                        || containingType.StartsWith("System.Threading.Tasks.Task<", StringComparison.Ordinal)))
+                || (methodName == "Wait" && containingType == "System.Threading.SemaphoreSlim")
+                || (methodName == "Sleep" && containingType == "System.Threading.Thread"))
             {
                 context.ReportDiagnostic(Diagnostic.Create(
                     SyncOverAsyncRule,
                     invocation.GetLocation(),
-                    "Task.Wait()"));
+                    $"{symbol.ContainingType!.Name}.{methodName}()"));
             }
         }
 
@@ -129,9 +134,7 @@ namespace TodoAgent.Analyzers
                 return;
             }
 
-            // Allow guarded UI event handlers strictly inside Avalonia code-behind (*.axaml.cs).
-            var filePath = method.SyntaxTree.FilePath ?? string.Empty;
-            if (filePath.EndsWith(".axaml.cs", StringComparison.OrdinalIgnoreCase))
+            if (IsGuardedUiEventHandler(context, method))
             {
                 return;
             }
@@ -140,6 +143,48 @@ namespace TodoAgent.Analyzers
                 AsyncVoidRule,
                 method.Identifier.GetLocation(),
                 method.Identifier.ValueText));
+        }
+
+        private static void AnalyzeAnonymousFunction(SyntaxNodeAnalysisContext context)
+        {
+            var function = (AnonymousFunctionExpressionSyntax)context.Node;
+            if (!function.AsyncKeyword.IsKind(SyntaxKind.AsyncKeyword)) return;
+            if (context.SemanticModel.GetTypeInfo(function, context.CancellationToken).ConvertedType
+                is INamedTypeSymbol { DelegateInvokeMethod: { ReturnsVoid: true } })
+            {
+                context.ReportDiagnostic(Diagnostic.Create(AsyncVoidRule, function.AsyncKeyword.GetLocation(), "delegate"));
+            }
+        }
+
+        private static bool IsGuardedUiEventHandler(SyntaxNodeAnalysisContext context, MethodDeclarationSyntax method)
+        {
+            if (!(method.SyntaxTree.FilePath ?? string.Empty).EndsWith(".axaml.cs", StringComparison.OrdinalIgnoreCase)
+                || context.SemanticModel.GetDeclaredSymbol(method, context.CancellationToken) is not IMethodSymbol symbol
+                || symbol.Parameters.Length != 2 || symbol.Parameters[0].Type.SpecialType != SpecialType.System_Object)
+            {
+                return false;
+            }
+
+            var eventArgs = symbol.Parameters[1].Type as INamedTypeSymbol;
+            while (eventArgs is not null && eventArgs.ToDisplayString() != "System.EventArgs")
+            {
+                eventArgs = eventArgs.BaseType;
+            }
+            if (eventArgs is null) return false;
+
+            foreach (var awaitExpression in method.DescendantNodes().OfType<AwaitExpressionSyntax>())
+            {
+                if (!awaitExpression.Ancestors().OfType<TryStatementSyntax>().Any(guard =>
+                    guard.Block.Span.Contains(awaitExpression.Span) && guard.Catches.Any(handler =>
+                        handler.Filter is null && (handler.Declaration is null
+                            || context.SemanticModel.GetTypeInfo(handler.Declaration.Type, context.CancellationToken)
+                                .Type?.ToDisplayString() == "System.Exception"))))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
     }
 }

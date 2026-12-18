@@ -75,6 +75,8 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    internal Func<Task>? BeforeCloseAsync { get; set; }
+
     private async void OnWindowClosing(object? sender, WindowClosingEventArgs e)
     {
         if (_viewModel is null || _allowClose)
@@ -103,6 +105,17 @@ public sealed partial class MainWindow : Window
         catch (Exception ex)
         {
             Log.Warning(ex, "Failed to save window bounds on exit");
+        }
+        try
+        {
+            if (BeforeCloseAsync is { } beforeClose)
+            {
+                await beforeClose().ConfigureAwait(true);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to finish service shutdown");
         }
         finally
         {

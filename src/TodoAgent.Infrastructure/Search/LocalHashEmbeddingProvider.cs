@@ -89,13 +89,17 @@ public sealed class LocalHashEmbeddingProvider : IEmbeddingProvider
             return 0.0;
         }
 
-        double dot = 0;
+        double dot = 0, aSquared = 0, bSquared = 0;
         for (var i = 0; i < a.Length; i++)
         {
-            dot += a[i] * b[i];
+            double left = a[i], right = b[i];
+            dot += left * right;
+            aSquared += left * left;
+            bSquared += right * right;
         }
 
-        return Math.Clamp(dot, -1.0, 1.0);
+        var norm = Math.Sqrt(aSquared * bSquared);
+        return norm > 0 && double.IsFinite(norm) ? Math.Clamp(dot / norm, -1.0, 1.0) : 0.0;
     }
 
     private static string NormalizeText(string text)

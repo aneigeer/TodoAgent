@@ -50,10 +50,10 @@ internal static class Program
         using var repository = SqliteTodoRepository.FromDatabasePath(dbPath);
         await repository.InitializeAsync(cts.Token).ConfigureAwait(false);
 
-        using var hybridSearch = new SqliteHybridSearchService(repository, embeddingProvider, TimeProvider.System);
+        await using var hybridSearch = new SqliteHybridSearchService(repository, embeddingProvider, TimeProvider.System);
         var readTools = new TodoReadTools(repository, TimeProvider.System, hybridSearch);
         var validator = new ActionPlanValidator(repository, timeProvider: TimeProvider.System);
-        var server = new McpStdioServer(readTools, validator, Console.Error, requireInitializeHandshake: true);
+        using var server = new McpStdioServer(readTools, validator, Console.Error, requireInitializeHandshake: true);
 
         await server.RunAsync(Console.In, Console.Out, cts.Token).ConfigureAwait(false);
         return 0;

@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Collections.Immutable;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -19,7 +21,7 @@ namespace TodoAgent.Infrastructure.Search;
 /// - Decouples remote embedding API calls and SQLite vector writes off the search read hot path
 ///   via a bounded background <see cref="Channel{T}"/> indexer.
 /// </summary>
-public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposable
+public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposable, IAsyncDisposable
 {
     private const double RrfK = 60.0;
     private const double LexicalWeight = 1.05;
@@ -34,7 +36,10 @@ public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposabl
     private readonly Channel<BackgroundIndexBatch> _indexQueue;
     private readonly CancellationTokenSource _shutdownCts = new();
     private readonly Task _backgroundWorker;
-    private bool _disposed;
+    private readonly SemaphoreSlim _documentGate = new(1, 1);
+    private ImmutableDictionary<Guid, IndexDocument> _documents = ImmutableDictionary<Guid, IndexDocument>.Empty;
+    private long? _documentRevision;
+    private int _disposed;
 
     public SqliteHybridSearchService(
         SqliteTodoRepository repository,
@@ -50,7 +55,7 @@ public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposabl
 
         _indexQueue = Channel.CreateBounded<BackgroundIndexBatch>(new BoundedChannelOptions(64)
         {
-            FullMode = BoundedChannelFullMode.DropOldest,
+            FullMode = BoundedChannelFullMode.Wait,
             SingleReader = true,
         });
         _backgroundWorker = Task.Run(RunBackgroundIndexerAsync);
@@ -69,17 +74,12 @@ public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposabl
     /// </summary>
     public async Task<int> WarmIndexAsync(bool includeArchived = false, CancellationToken cancellationToken = default)
     {
-        var modelName = _embeddingProvider.ModelName;
-        var cache = await GetOrHydrateModelCacheAsync(modelName, cancellationToken).ConfigureAwait(false);
-        var headers = await _repository.ListTaskIndexHeadersAsync(includeArchived, cancellationToken).ConfigureAwait(false);
-        var missing = CollectMissingEntries(headers, cache);
-        if (missing.Count == 0)
-        {
-            return 0;
-        }
-
-        await IndexEntriesAsync(modelName, cache, missing, cancellationToken).ConfigureAwait(false);
-        return missing.Count;
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        var provider = GetActiveProvider();
+        var cache = await GetOrHydrateModelCacheAsync(provider.ModelName, cancellationToken).ConfigureAwait(false);
+        var snapshot = await ReadDocumentSnapshotAsync(cancellationToken).ConfigureAwait(false);
+        return await IndexMissingAsync(provider, cache, snapshot, includeArchived, persist: true, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<HybridSearchHit>> SearchAsync(
@@ -133,58 +133,51 @@ public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposabl
         var vectorRank = new Dictionary<Guid, (int Rank, double Similarity)>();
         try
         {
-            var modelName = _embeddingProvider.ModelName;
-            var cache = await GetOrHydrateModelCacheAsync(modelName, cancellationToken).ConfigureAwait(false);
-            var headers = await _repository
-                .ListTaskIndexHeadersAsync(includeArchived, cancellationToken)
-                .ConfigureAwait(false);
-
-            var missing = CollectMissingEntries(headers, cache);
-            if (missing.Count > 0)
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            var provider = GetActiveProvider();
+            var cache = await GetOrHydrateModelCacheAsync(provider.ModelName, cancellationToken).ConfigureAwait(false);
+            var snapshot = await ReadDocumentSnapshotAsync(cancellationToken).ConfigureAwait(false);
+            if (provider.IsLocalFast)
             {
-                if (_embeddingProvider.IsLocalFast)
+                await IndexMissingAsync(provider, cache, snapshot, includeArchived, persist: false, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else if (Interlocked.Read(ref cache.LastIndexedRevision) != snapshot.Revision || (includeArchived && !cache.IncludesArchived))
+            {
+                if (Interlocked.CompareExchange(ref cache.IndexQueued, 1, 0) == 0
+                    && !_indexQueue.Writer.TryWrite(new BackgroundIndexBatch(provider, cache, includeArchived, null)))
                 {
-                    // Local offline feature-hash computes in <1ms; populate in-memory immediately and persist async off the hot path.
-                    var localTexts = missing.Select(m => m.DocumentText).ToList();
-                    var localVectors = await _embeddingProvider
-                        .EmbedBatchAsync(localTexts, cancellationToken)
-                        .ConfigureAwait(false);
-
-                    var toPersist = new List<(Guid TaskId, string ContentHash, float[] Vector)>(missing.Count);
-                    for (var i = 0; i < missing.Count; i++)
-                    {
-                        cache.Entries[missing[i].TaskId] = (missing[i].ContentHash, localVectors[i]);
-                        toPersist.Add((missing[i].TaskId, missing[i].ContentHash, localVectors[i]));
-                    }
-
-                    // Persist in background so search hot path performs zero SQLite writes.
-                    _indexQueue.Writer.TryWrite(new BackgroundIndexBatch(modelName, cache, MissingToEmbed: null, PrecomputedToPersist: toPersist));
-                }
-                else
-                {
-                    // Remote HTTP embedding provider: NEVER block read path on remote batch calls or SQLite write locks.
-                    _indexQueue.Writer.TryWrite(new BackgroundIndexBatch(modelName, cache, MissingToEmbed: missing, PrecomputedToPersist: null));
+                    Volatile.Write(ref cache.IndexQueued, 0);
+                    _logger?.Debug("Embedding queue saturated for {Model}; a later search can reschedule indexing.", provider.ModelName);
                 }
             }
 
             if (cache.Entries.Count > 0)
             {
-                var queryVector = await _embeddingProvider.EmbedAsync(normalizedQuery, cancellationToken).ConfigureAwait(false);
-                foreach (var header in headers)
+                var queryVector = NormalizeVector(await provider.EmbedAsync(normalizedQuery, cancellationToken).ConfigureAwait(false));
+                var candidates = new PriorityQueue<(Guid TaskId, double Similarity), double>();
+                foreach (var (id, document) in snapshot.Documents)
                 {
-                    if (!cache.Entries.TryGetValue(header.Id, out var entry) || entry.Vector.Length == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if ((!includeArchived && document.Status == TodoStatus.Archived)
+                        || !cache.Entries.TryGetValue(id, out var entry) || entry.ContentHash != document.ContentHash)
                     {
                         continue;
                     }
 
-                    var sim = LocalHashEmbeddingProvider.CosineSimilarity(queryVector, entry.Vector);
+                    var sim = DotProduct(queryVector, entry.Vector);
                     if (sim >= MinVectorSimilarityThreshold)
                     {
-                        vectorScoredIds.Add((header.Id, sim));
+                        candidates.Enqueue((id, sim), sim);
+                        if (candidates.Count > candidateDepth) candidates.Dequeue();
                     }
                 }
 
-                vectorScoredIds.Sort((a, b) => b.Similarity.CompareTo(a.Similarity));
+                while (candidates.TryDequeue(out var candidate, out _))
+                {
+                    vectorScoredIds.Add(candidate);
+                }
+                vectorScoredIds.Reverse();
                 for (var i = 0; i < Math.Min(vectorScoredIds.Count, candidateDepth); i++)
                 {
                     vectorRank[vectorScoredIds[i].TaskId] = (i + 1, vectorScoredIds[i].Similarity);
@@ -218,7 +211,7 @@ public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposabl
             var vecOnly = new List<HybridSearchHit>(Math.Min(validatedLimit, vectorScoredIds.Count));
             foreach (var (taskId, similarity) in vectorScoredIds)
             {
-                if (tasksById.TryGetValue(taskId, out var task))
+                if (tasksById.TryGetValue(taskId, out var task) && (includeArchived || task.Status != TodoStatus.Archived))
                 {
                     vecOnly.Add(new HybridSearchHit(
                         Task: task,
@@ -240,6 +233,7 @@ public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposabl
         var fused = new List<HybridSearchHit>(tasksById.Count);
         foreach (var (id, task) in tasksById)
         {
+            if (!includeArchived && task.Status == TodoStatus.Archived) continue;
             var hasLex = lexicalRank.TryGetValue(id, out var lRank);
             var hasVec = vectorRank.TryGetValue(id, out var vInfo);
 
@@ -329,7 +323,7 @@ public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposabl
                 .ConfigureAwait(false);
             foreach (var (taskId, entry) in persisted)
             {
-                cache.Entries[taskId] = entry;
+                cache.Entries[taskId] = (entry.ContentHash, NormalizeVector(entry.Vector));
             }
 
             cache.IsHydrated = true;
@@ -341,137 +335,227 @@ public sealed class SqliteHybridSearchService : IHybridSearchService, IDisposabl
         }
     }
 
-    private static List<PendingEmbeddingItem> CollectMissingEntries(
-        IReadOnlyList<SqliteTodoTaskStore.TaskSearchIndexHeader> headers,
-        ModelVectorCache cache)
+    private static float[] NormalizeVector(float[] vector)
     {
-        var missing = new List<PendingEmbeddingItem>();
-        foreach (var header in headers)
+        double squaredNorm = 0;
+        foreach (double value in vector)
         {
-            var docText = BuildDocumentText(header);
-            var contentHash = ComputeContentHash(docText);
-            if (!cache.Entries.TryGetValue(header.Id, out var cached)
-                || !string.Equals(cached.ContentHash, contentHash, StringComparison.Ordinal)
-                || cached.Vector.Length == 0)
-            {
-                missing.Add(new PendingEmbeddingItem(header.Id, docText, contentHash));
-            }
+            squaredNorm += value * value;
         }
+        if (!double.IsFinite(squaredNorm) || squaredNorm <= 0) return [];
 
-        return missing;
+        var scale = 1 / Math.Sqrt(squaredNorm);
+        if (Math.Abs(scale - 1) < 1e-7) return vector;
+        var normalized = new float[vector.Length];
+        for (var i = 0; i < vector.Length; i++)
+        {
+            normalized[i] = (float)(vector[i] * scale);
+        }
+        return normalized;
     }
 
-    private async Task IndexEntriesAsync(
-        string modelName,
-        ModelVectorCache cache,
-        IReadOnlyList<PendingEmbeddingItem> items,
-        CancellationToken cancellationToken)
+    private static double DotProduct(ReadOnlySpan<float> left, ReadOnlySpan<float> right)
     {
-        var texts = items.Select(i => i.DocumentText).ToList();
-        var vectors = await _embeddingProvider.EmbedBatchAsync(texts, cancellationToken).ConfigureAwait(false);
-
-        var toUpsert = new List<(Guid TaskId, string ContentHash, float[] Vector)>(items.Count);
-        for (var i = 0; i < items.Count; i++)
+        if (left.Length == 0 || left.Length != right.Length) return 0;
+        var accumulator = Vector<float>.Zero;
+        var width = Vector<float>.Count;
+        var offset = 0;
+        for (; offset <= left.Length - width; offset += width)
         {
-            cache.Entries[items[i].TaskId] = (items[i].ContentHash, vectors[i]);
-            toUpsert.Add((items[i].TaskId, items[i].ContentHash, vectors[i]));
+            accumulator += new Vector<float>(left.Slice(offset, width)) * new Vector<float>(right.Slice(offset, width));
         }
 
-        await _repository
-            .UpsertTaskEmbeddingsAsync(modelName, toUpsert, _timeProvider.GetUtcNow(), cancellationToken)
-            .ConfigureAwait(false);
+        double dot = Vector.Sum(accumulator);
+        for (; offset < left.Length; offset++)
+        {
+            dot += left[offset] * right[offset];
+        }
+        return Math.Clamp(dot, -1, 1);
+    }
+
+    private IEmbeddingProvider GetActiveProvider() =>
+        _embeddingProvider is ConfigurableEmbeddingProvider configurable
+            ? configurable.ResolveActiveProvider()
+            : _embeddingProvider;
+
+    private async Task<IndexSnapshot> ReadDocumentSnapshotAsync(CancellationToken cancellationToken)
+    {
+        await _documentGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var delta = await _repository.ReadSearchIndexDeltaAsync(_documentRevision, cancellationToken).ConfigureAwait(false);
+            if (delta.Revision == _documentRevision)
+            {
+                return new IndexSnapshot(delta.Revision, _documents);
+            }
+
+            var next = (delta.FullSnapshot ? ImmutableDictionary<Guid, IndexDocument>.Empty : _documents).ToBuilder();
+            foreach (var change in delta.Changes)
+            {
+                if (change.Title is null)
+                {
+                    next.Remove(change.Id);
+                    continue;
+                }
+
+                var documentText = string.Join(' ', new[] { change.Title, change.TagsText, change.Notes }
+                    .Where(static part => !string.IsNullOrWhiteSpace(part)));
+                var contentHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(documentText))).ToLowerInvariant();
+                next[change.Id] = new IndexDocument(change.Status, documentText, contentHash);
+            }
+
+            _documents = next.ToImmutable();
+            _documentRevision = delta.Revision;
+            return new IndexSnapshot(delta.Revision, _documents);
+        }
+        finally
+        {
+            _documentGate.Release();
+        }
+    }
+
+    private async Task<int> IndexMissingAsync(
+        IEmbeddingProvider provider,
+        ModelVectorCache cache,
+        IndexSnapshot snapshot,
+        bool includeArchived,
+        bool persist,
+        CancellationToken cancellationToken)
+    {
+        await cache.IndexGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (snapshot.Revision < cache.LastIndexedRevision
+                || (snapshot.Revision == cache.LastIndexedRevision && (!includeArchived || cache.IncludesArchived)))
+            {
+                return 0;
+            }
+
+            foreach (var id in cache.Entries.Keys)
+            {
+                if (!snapshot.Documents.ContainsKey(id)) cache.Entries.TryRemove(id, out _);
+            }
+
+            var missing = snapshot.Documents.Where(pair =>
+                (includeArchived || pair.Value.Status != TodoStatus.Archived)
+                && (!cache.Entries.TryGetValue(pair.Key, out var entry) || entry.ContentHash != pair.Value.ContentHash));
+            var indexed = 0;
+            foreach (var batch in missing.Chunk(64))
+            {
+                var vectors = await provider.EmbedBatchAsync(batch.Select(pair => pair.Value.Text).ToArray(), cancellationToken)
+                    .ConfigureAwait(false);
+                if (vectors.Count != batch.Length || vectors.Any(vector => vector.Length == 0 || vector.Any(value => !float.IsFinite(value))))
+                {
+                    throw new InvalidDataException("Embedding provider returned invalid vectors.");
+                }
+
+                var entries = new (Guid TaskId, string ContentHash, float[] Vector)[batch.Length];
+                for (var i = 0; i < batch.Length; i++)
+                {
+                    var (id, document) = batch[i];
+                    entries[i] = (id, document.ContentHash, NormalizeVector(vectors[i]));
+                }
+
+                if (persist)
+                {
+                    await _repository.UpsertTaskEmbeddingsAsync(provider.ModelName, entries, _timeProvider.GetUtcNow(), cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                else if (!_indexQueue.Writer.TryWrite(new BackgroundIndexBatch(provider, cache, includeArchived, entries)))
+                {
+                    _logger?.Debug("Embedding queue saturated for {Model}; local vectors remain available in memory.", provider.ModelName);
+                }
+
+                foreach (var (id, hash, vector) in entries)
+                {
+                    cache.Entries[id] = (hash, vector);
+                }
+                indexed += entries.Length;
+            }
+
+            cache.IncludesArchived = includeArchived;
+            Interlocked.Exchange(ref cache.LastIndexedRevision, snapshot.Revision);
+            return indexed;
+        }
+        finally
+        {
+            cache.IndexGate.Release();
+        }
     }
 
     private async Task RunBackgroundIndexerAsync()
     {
+        var token = _shutdownCts.Token;
         try
         {
-            await foreach (var batch in _indexQueue.Reader.ReadAllAsync(_shutdownCts.Token).ConfigureAwait(false))
+            await foreach (var batch in _indexQueue.Reader.ReadAllAsync(token).ConfigureAwait(false))
             {
                 try
                 {
-                    if (batch.PrecomputedToPersist is { Count: > 0 })
+                    if (batch.Precomputed is { } entries)
                     {
-                        await _repository
-                            .UpsertTaskEmbeddingsAsync(batch.ModelName, batch.PrecomputedToPersist, _timeProvider.GetUtcNow(), _shutdownCts.Token)
+                        await _repository.UpsertTaskEmbeddingsAsync(batch.Provider.ModelName, entries, _timeProvider.GetUtcNow(), token)
                             .ConfigureAwait(false);
                     }
-                    else if (batch.MissingToEmbed is { Count: > 0 })
+                    else
                     {
-                        await IndexEntriesAsync(batch.ModelName, batch.Cache, batch.MissingToEmbed, _shutdownCts.Token)
+                        var snapshot = await ReadDocumentSnapshotAsync(token).ConfigureAwait(false);
+                        await IndexMissingAsync(batch.Provider, batch.Cache, snapshot, batch.IncludeArchived, persist: true, token)
                             .ConfigureAwait(false);
                     }
                 }
-                catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested)
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
                     break;
                 }
                 catch (Exception ex)
                 {
-                    _logger?.Warning(ex, "Background embedding indexing batch failed for model {Model}.", batch.ModelName);
+                    _logger?.Warning(ex, "Background embedding indexing failed for {Model}.", batch.Provider.ModelName);
+                }
+                finally
+                {
+                    if (batch.Precomputed is null) Volatile.Write(ref batch.Cache.IndexQueued, 0);
                 }
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
             // Normal shutdown.
         }
     }
 
-    private static string BuildDocumentText(SqliteTodoTaskStore.TaskSearchIndexHeader header)
+    public async ValueTask DisposeAsync()
     {
-        var sb = new StringBuilder(header.Title.Length + header.TagsText.Length + 64);
-        sb.Append(header.Title);
-        if (!string.IsNullOrWhiteSpace(header.TagsText))
-        {
-            sb.Append(' ');
-            sb.Append(header.TagsText);
-        }
-
-        if (!string.IsNullOrWhiteSpace(header.Notes))
-        {
-            sb.Append(' ');
-            sb.Append(header.Notes.Length > 1000 ? header.Notes[..1000] : header.Notes);
-        }
-
-        return sb.ToString();
-    }
-
-    private static string ComputeContentHash(string text)
-    {
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(text));
-        return Convert.ToHexString(hash).ToLowerInvariant();
+        Dispose();
+        await _backgroundWorker.ConfigureAwait(false);
     }
 
     public void Dispose()
     {
-        if (_disposed)
-        {
-            return;
-        }
-
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _indexQueue.Writer.TryComplete();
         _shutdownCts.Cancel();
-        _shutdownCts.Dispose();
-        foreach (var cache in _cachesByModel.Values)
-        {
-            cache.InitGate.Dispose();
-        }
+        _ = _backgroundWorker.ContinueWith(
+            static (_, state) => ((CancellationTokenSource)state!).Dispose(), _shutdownCts,
+            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     private sealed class ModelVectorCache
     {
         public SemaphoreSlim InitGate { get; } = new(1, 1);
+        public SemaphoreSlim IndexGate { get; } = new(1, 1);
         public volatile bool IsHydrated;
+        public volatile bool IncludesArchived;
+        public long LastIndexedRevision = -1;
+        public int IndexQueued;
         public ConcurrentDictionary<Guid, (string ContentHash, float[] Vector)> Entries { get; } = new();
     }
 
-    private sealed record PendingEmbeddingItem(Guid TaskId, string DocumentText, string ContentHash);
-
+    private sealed record IndexDocument(TodoStatus Status, string Text, string ContentHash);
+    private sealed record IndexSnapshot(long Revision, ImmutableDictionary<Guid, IndexDocument> Documents);
     private sealed record BackgroundIndexBatch(
-        string ModelName,
+        IEmbeddingProvider Provider,
         ModelVectorCache Cache,
-        IReadOnlyList<PendingEmbeddingItem>? MissingToEmbed,
-        IReadOnlyList<(Guid TaskId, string ContentHash, float[] Vector)>? PrecomputedToPersist);
+        bool IncludeArchived,
+        IReadOnlyList<(Guid TaskId, string ContentHash, float[] Vector)>? Precomputed);
 }

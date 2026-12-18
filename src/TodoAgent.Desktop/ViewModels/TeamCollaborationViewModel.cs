@@ -245,24 +245,11 @@ public sealed partial class TeamCollaborationViewModel : ObservableObject, IDisp
         ActiveTeamMember = null;
     }
 
-    public void NotifyHostDataChanged()
-    {
-        if (IsEnterpriseModeEnabled)
-        {
-            _syncHost?.NotifyLocalDataChanged();
-        }
-    }
-
     public async Task<string?> NotifySyncAfterLocalMutationAsync(TodoItem item)
     {
         if (!IsEnterpriseModeEnabled)
         {
             return null;
-        }
-
-        if (_syncHost is { IsRunning: true })
-        {
-            _syncHost.NotifyLocalDataChanged();
         }
 
         if (IsEnterpriseSubordinate && _syncClient is { IsConnected: true }

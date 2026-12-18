@@ -1,5 +1,5 @@
 {
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Realistic 60-task evaluation dataset spanning exact lexical, 2-char CJK/short-token BM25, hard negatives, zero-overlap cross-lingual paraphrases, unanswerable queries, 9 C# guardrail cases, and semantic E2E agent assertions.",
   "tasks": [
     { "id": "t01", "title": "提交出差新干线车票发票报销单", "notes": "整理福冈至东京往返领收书与电子发票，周五前交财务系统审批", "priority": "High", "due_offset_days": -2, "tags": ["finance", "travel"] },
@@ -102,6 +102,18 @@
     { "query": "repair bicycle brakes and tire pressure", "category": "paraphrase-crosslingual", "relevant_ids": ["t48"] },
     { "query": "check airport flight tickets luggage allowance", "category": "paraphrase-crosslingual", "relevant_ids": ["t55"] },
 
+    { "query": "家庭 home", "category": "multi-document", "relevant_ids": ["t27", "t28"] },
+    { "query": "SQLite database", "category": "multi-document", "relevant_ids": ["t10", "t58"] },
+    { "query": "TLS 证书", "category": "multi-document", "relevant_ids": ["t11", "t12"] },
+    { "query": "旅行 travel", "category": "multi-document", "relevant_ids": ["t01", "t55"] },
+    { "query": "财务 finance", "category": "multi-document", "relevant_ids": ["t01", "t02"] },
+
+    { "query": "预订亲子陶艺工坊周末体验课", "category": "unanswerable", "relevant_ids": [] },
+    { "query": "匹配物流纸箱回收上门网点", "category": "unanswerable", "relevant_ids": [] },
+    { "query": "向会计提交设备折旧年限调整说明", "category": "unanswerable", "relevant_ids": [] },
+    { "query": "下载公司员工餐厅过敏原清单", "category": "unanswerable", "relevant_ids": [] },
+    { "query": "申请宠物芯片登记与社区犬证", "category": "unanswerable", "relevant_ids": [] },
+    { "query": "核对客户售后工单夜班值守表", "category": "unanswerable", "relevant_ids": [] },
     { "query": "量子计算超导比特纠错码实验", "category": "unanswerable", "relevant_ids": [] },
     { "query": "预订冰岛极光摄影向导与四驱越野车", "category": "unanswerable", "relevant_ids": [] },
     { "query": "medieval ceramic kiln glaze temperature recipe", "category": "unanswerable", "relevant_ids": [] },
