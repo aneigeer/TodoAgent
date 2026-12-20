@@ -14,4 +14,8 @@ public sealed record WorkloadSummary(
     int ArchivedCount,
     int HighOrUrgentActiveCount,
     IReadOnlyDictionary<TodoPriority, int> ActiveByPriority,
-    int FutureCount = 0);
+    int FutureCount = 0,
+    int ConfirmedActiveCount = 0)
+{
+    public int InboxCount => TotalActiveCount - ConfirmedActiveCount;
+}

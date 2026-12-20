@@ -56,7 +56,8 @@ public sealed record SyncTaskDto(
     Guid? AssigneeId,
     string? AssigneeName,
     Guid? AssignedById,
-    string? AssignedByName);
+    string? AssignedByName,
+    bool SequentialChecklist = false);
 
 public sealed record SyncSnapshotResponse(
     long Revision,
@@ -140,7 +141,8 @@ public static class TeamSyncMapper
         item.AssigneeId,
         item.AssigneeName,
         item.AssignedById,
-        item.AssignedByName);
+        item.AssignedByName,
+        item.SequentialChecklist);
 
     public static TodoItem FromDto(SyncTaskDto dto)
     {
@@ -170,7 +172,8 @@ public static class TeamSyncMapper
             dto.AssigneeId,
             dto.AssigneeName,
             dto.AssignedById,
-            dto.AssignedByName);
+            dto.AssignedByName,
+            dto.SequentialChecklist);
     }
 }
 

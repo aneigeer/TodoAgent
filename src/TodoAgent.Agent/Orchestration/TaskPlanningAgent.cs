@@ -76,7 +76,8 @@ public sealed class TaskPlanningAgent
             [new(LlmRole.System, instruction), new(LlmRole.User, input)], Tools: [], MaxOutputTokens: 2048);
         var response = await _llmClient.CompleteAsync(request, cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        if (response.HasToolCalls || string.IsNullOrWhiteSpace(response.Content))
+        if (response.HasToolCalls || string.IsNullOrWhiteSpace(response.Content)
+            || response.FinishReason is "length" or "content_filter")
         {
             throw new InvalidOperationException("模型未返回有效的清单执行结果。");
         }

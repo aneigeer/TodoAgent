@@ -20,7 +20,14 @@ public sealed partial class SubTaskItemViewModel : ObservableObject
     private bool _isCompleted;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanToggle))]
     private bool _isExecuting;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanToggle))]
+    private bool _isLocked;
+
+    public bool CanToggle => !IsLocked && !IsExecuting;
 
     [ObservableProperty]
     private string? _executionResult;

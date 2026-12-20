@@ -247,7 +247,7 @@ internal sealed class SqliteTeamMemberStore(SqliteConnectionContext context)
             if (result.Task is not null)
             {
                 await SqliteTodoTaskStore.SaveAsync(connection, transaction, result.Task,
-                    SqliteTodoTaskStore.WriteMode.Upsert, cancellationToken).ConfigureAwait(false);
+                    SqliteTodoTaskStore.WriteMode.Sync, cancellationToken).ConfigureAwait(false);
             }
 
             return result;

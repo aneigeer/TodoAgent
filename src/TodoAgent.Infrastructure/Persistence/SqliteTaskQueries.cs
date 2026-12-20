@@ -12,7 +12,7 @@ internal sealed class SqliteTaskQueries(SqliteConnectionContext context, ILogger
     private const string SelectAliasedItemColumns = """
         t.id, t.title, t.notes, t.status, t.priority, t.due_date, t.tags_json,
         t.created_at, t.updated_at, t.completed_at,
-        t.assignee_id, t.assignee_name, t.assigned_by_id, t.assigned_by_name
+        t.assignee_id, t.assignee_name, t.assigned_by_id, t.assigned_by_name, t.sequential_checklist, t.inbox_confirmed
         """;
 
     public Task<TodoItem?> GetByIdAsync(Guid id, CancellationToken cancellationToken = default) =>
@@ -68,7 +68,7 @@ internal sealed class SqliteTaskQueries(SqliteConnectionContext context, ILogger
             switch (query.View)
             {
                 case TodoViewFilter.Inbox:
-                    whereClauses.Add("t.status IN (0, 1)");
+                    whereClauses.Add("t.status IN (0, 1) AND t.inbox_confirmed = 0");
                     break;
                 case TodoViewFilter.Today:
                     whereClauses.Add("t.status IN (0, 1) AND t.due_date = @today");
@@ -230,7 +230,8 @@ internal sealed class SqliteTaskQueries(SqliteConnectionContext context, ILogger
                     SUM(CASE WHEN status IN (0, 1) AND priority = 1 THEN 1 ELSE 0 END),
                     SUM(CASE WHEN status IN (0, 1) AND priority = 2 THEN 1 ELSE 0 END),
                     SUM(CASE WHEN status IN (0, 1) AND priority = 3 THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN status IN (0, 1) AND due_date > @today THEN 1 ELSE 0 END)
+                    SUM(CASE WHEN status IN (0, 1) AND due_date > @today THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN status IN (0, 1) AND inbox_confirmed = 1 THEN 1 ELSE 0 END)
                 FROM todo_items
                 {whereSql}
                 """;
@@ -258,6 +259,7 @@ internal sealed class SqliteTaskQueries(SqliteConnectionContext context, ILogger
                 InProgressCount: inProgress,
                 DueTodayCount: dueToday,
                 FutureCount: ReadInt(reader, 10),
+                ConfirmedActiveCount: ReadInt(reader, 11),
                 OverdueCount: overdue,
                 CompletedCount: completed,
                 ArchivedCount: archived,

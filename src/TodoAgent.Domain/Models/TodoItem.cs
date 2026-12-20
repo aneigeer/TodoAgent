@@ -25,7 +25,9 @@ public sealed class TodoItem
         Guid? assigneeId,
         string? assigneeName,
         Guid? assignedById,
-        string? assignedByName)
+        string? assignedByName,
+        bool sequentialChecklist = false,
+        bool inboxConfirmed = false)
     {
         Id = id;
         Title = title;
@@ -42,6 +44,8 @@ public sealed class TodoItem
         AssigneeName = assigneeName;
         AssignedById = assignedById;
         AssignedByName = assignedByName;
+        SequentialChecklist = sequentialChecklist;
+        InboxConfirmed = inboxConfirmed && dueDate.HasValue;
     }
 
     public Guid Id { get; }
@@ -59,6 +63,10 @@ public sealed class TodoItem
     public IReadOnlyList<string> Tags => _tags;
 
     public IReadOnlyList<SubTaskItem> SubTasks => _subTasks;
+
+    public bool SequentialChecklist { get; private set; }
+
+    public bool InboxConfirmed { get; private set; }
 
     public DateTimeOffset CreatedAt { get; }
 
@@ -147,7 +155,9 @@ public sealed class TodoItem
         Guid? assigneeId = null,
         string? assigneeName = null,
         Guid? assignedById = null,
-        string? assignedByName = null)
+        string? assignedByName = null,
+        bool sequentialChecklist = false,
+        bool inboxConfirmed = false)
     {
         if (id == Guid.Empty)
         {
@@ -184,7 +194,9 @@ public sealed class TodoItem
             assigneeId: assigneeId == Guid.Empty ? null : assigneeId,
             assigneeName: string.IsNullOrWhiteSpace(assigneeName) ? null : assigneeName.Trim(),
             assignedById: assignedById == Guid.Empty ? null : assignedById,
-            assignedByName: string.IsNullOrWhiteSpace(assignedByName) ? null : assignedByName.Trim());
+            assignedByName: string.IsNullOrWhiteSpace(assignedByName) ? null : assignedByName.Trim(),
+            sequentialChecklist: sequentialChecklist,
+            inboxConfirmed: inboxConfirmed);
     }
 
     public static bool CanTransition(TodoStatus from, TodoStatus to)
@@ -289,6 +301,7 @@ public sealed class TodoItem
             if (DueDate is not null)
             {
                 DueDate = null;
+                InboxConfirmed = false;
                 changed = true;
             }
         }
@@ -395,10 +408,36 @@ public sealed class TodoItem
         return created;
     }
 
+    public void ConfirmInbox(DateOnly today, DateTimeOffset now)
+    {
+        if (!IsActive || InboxConfirmed)
+        {
+            return;
+        }
+
+        DueDate ??= DomainRules.ValidateDueDate(today);
+        InboxConfirmed = true;
+        UpdatedAt = now.ToUniversalTime();
+    }
+
+    public void SetSequentialChecklist(bool enabled, DateTimeOffset now)
+    {
+        SequentialChecklist = enabled;
+        UpdatedAt = now.ToUniversalTime();
+    }
+
+    public bool IsStepLocked(Guid id) => SequentialChecklist
+        && _subTasks.TakeWhile(s => s.Id != id).Any(s => !s.IsCompleted);
+
     public void ToggleSubTask(Guid subTaskId, DateTimeOffset now)
     {
         var subTask = _subTasks.FirstOrDefault(s => s.Id == subTaskId)
             ?? throw new DomainException("SUBTASK_NOT_FOUND", $"Subtask '{subTaskId}' was not found.");
+
+        if (!subTask.IsCompleted && IsStepLocked(subTaskId))
+        {
+            throw new DomainException("STEP_LOCKED", "请先完成前面的待办。");
+        }
 
         subTask.SetCompleted(!subTask.IsCompleted);
         UpdatedAt = now.ToUniversalTime();
@@ -431,7 +470,7 @@ public sealed class TodoItem
 
     public bool MatchesView(TodoViewFilter view, DateOnly today) => view switch
     {
-        TodoViewFilter.Inbox => IsActive,
+        TodoViewFilter.Inbox => IsActive && !InboxConfirmed,
         TodoViewFilter.Today => IsDueToday(today),
         TodoViewFilter.Future => IsActive && DueDate > today,
         TodoViewFilter.Overdue => IsOverdue(today),
@@ -456,5 +495,7 @@ public sealed class TodoItem
         AssigneeId,
         AssigneeName,
         AssignedById,
-        AssignedByName);
+        AssignedByName,
+        SequentialChecklist,
+        InboxConfirmed);
 }

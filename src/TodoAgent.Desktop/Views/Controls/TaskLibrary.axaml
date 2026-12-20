@@ -61,7 +61,7 @@
               </StackPanel>
             </Button>
             <TextBlock Classes="muted" Text="便签与待办" FontSize="12" Margin="12,5,0,6" />
-            <Button Classes="nav-item" Classes.active="{Binding TaskWorkspace.IsInboxSelected}"
+            <Button Classes="nav-item" Classes.active="{Binding TaskWorkspace.IsInboxSelected}" AutomationProperties.Name="收件箱"
                     Command="{Binding SelectViewCommand}" CommandParameter="{x:Static domain:TodoViewFilter.Inbox}">
               <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="9">
                 <Path Classes="glyph small" Data="M3 13 L6 5 H18 L21 13 V19 H3 Z M3 13 H8 L10 16 H14 L16 13 H21" />
@@ -69,7 +69,7 @@
                 <TextBlock Grid.Column="2" Text="{Binding TaskWorkspace.InboxCount}" Classes="muted" />
               </Grid>
             </Button>
-            <Button Classes="nav-item" Classes.active="{Binding TaskWorkspace.IsTodaySelected}"
+            <Button Classes="nav-item" Classes.active="{Binding TaskWorkspace.IsTodaySelected}" AutomationProperties.Name="今日待办"
                     Command="{Binding SelectViewCommand}" CommandParameter="{x:Static domain:TodoViewFilter.Today}">
               <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="9">
                 <Path Classes="glyph small" Data="M3 7 Q3 5 5 5 H19 Q21 5 21 7 V19 Q21 21 19 21 H5 Q3 21 3 19 Z M3 10 H21 M8 3 V7 M16 3 V7 M8 14 H10 V16 H8 Z" />
@@ -237,19 +237,26 @@
                   <TextBlock Grid.Row="1" Text="{Binding NotesPreview}" Classes="muted" Margin="0,3,0,0"
                              IsVisible="{Binding NotesPreview, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
                              TextTrimming="CharacterEllipsis" TextWrapping="Wrap" LineHeight="19" MaxLines="2" />
-                  <Grid Grid.Row="2" ColumnDefinitions="Auto,Auto,Auto,*" Margin="0,6,0,12">
+                  <Grid Grid.Row="2" ColumnDefinitions="Auto,Auto,*,Auto" Margin="0,6,0,12">
                     <TextBlock Classes="muted" Classes.overdue="{Binding IsOverdue}" FontSize="12" Margin="0,0,10,0"
                                IsVisible="{Binding HasDueDate}" Text="{Binding DueDateDisplay}" />
                     <StackPanel Grid.Column="1" Orientation="Horizontal" IsVisible="{Binding HasSubTasks}" Margin="-3,-3,10,-3">
                       <Path Classes="glyph small" Data="M3 6 L4.5 7.5 L7 4.5 M11 6 H21 M3 12 L4.5 13.5 L7 10.5 M11 12 H21 M3 18 L4.5 19.5 L7 16.5 M11 18 H21" />
                       <TextBlock Classes="muted" FontSize="12" Text="{Binding SubTaskProgressDisplay}" />
                     </StackPanel>
-                    <TextBlock Grid.Column="2" Text="{Binding AssigneeBadgeDisplay}" FontSize="12" FontWeight="SemiBold"
-                               Foreground="{DynamicResource SuccessBrush}" IsVisible="{Binding HasAssignee}"
-                               Margin="0,0,10,0" VerticalAlignment="Center"
-                               ToolTip.Tip="{Binding DelegatedFromDisplay}" />
-                    <TextBlock Grid.Column="3" Text="{Binding TagsSummary}" FontSize="12" VerticalAlignment="Center"
-                               Foreground="{DynamicResource AccentBrush}" TextTrimming="CharacterEllipsis" />
+                    <Grid Grid.Column="2" ColumnDefinitions="Auto,*" ClipToBounds="True">
+                      <TextBlock Text="{Binding AssigneeBadgeDisplay}" FontSize="12" FontWeight="SemiBold"
+                                 Foreground="{DynamicResource SuccessBrush}" IsVisible="{Binding HasAssignee}"
+                                 Margin="0,0,10,0" VerticalAlignment="Center"
+                                 ToolTip.Tip="{Binding DelegatedFromDisplay}" />
+                      <TextBlock Grid.Column="1" Text="{Binding TagsSummary}" FontSize="12" VerticalAlignment="Center"
+                                 Foreground="{DynamicResource AccentBrush}" TextTrimming="CharacterEllipsis" />
+                    </Grid>
+                    <Button Grid.Column="3" Classes="chip-btn" Content="确认" Padding="10,3" Margin="4,0,0,0"
+                            Foreground="{DynamicResource AccentBrush}" ToolTip.Tip="移出收件箱，保留待办。无日期时安排到今天"
+                            IsVisible="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).TaskWorkspace.IsInboxSelected}"
+                            Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).ConfirmInboxCommand}"
+                            CommandParameter="{Binding}" />
                   </Grid>
                 </Grid>
               </Grid>

@@ -70,7 +70,8 @@ public sealed partial class MainWindowViewModel
     [RelayCommand]
     private async Task ExecuteSubTaskAsync(SubTaskItemViewModel? step)
     {
-        if (!CanStartAssistantAction || step is null || !TaskWorkspace.EditSubTasks.Contains(step))
+        if (!CanStartAssistantAction || step is null || !TaskWorkspace.EditSubTasks.Contains(step)
+            || TaskWorkspace.SelectedTask is not { } selected || selected.Model.IsStepLocked(step.Id))
         {
             return;
         }
@@ -86,6 +87,10 @@ public sealed partial class MainWindowViewModel
             step.ExecutionResult = await agent.ExecuteChecklistItemAsync(
                 TaskWorkspace.EditTitle, TaskWorkspace.EditNotes, step.Title, token).ConfigureAwait(true);
             StatusMessage = $"「{step.Title}」的结果已显示在清单下方";
+            if (selected.Model.SequentialChecklist && !step.IsCompleted)
+            {
+                await CompleteExecutedStepAsync(selected.Id, step, token).ConfigureAwait(true);
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -100,6 +105,30 @@ public sealed partial class MainWindowViewModel
         finally
         {
             Assistant.IsAgentRunning = step.IsExecuting = false;
+        }
+    }
+
+    private async Task CompleteExecutedStepAsync(Guid taskId, SubTaskItemViewModel step, CancellationToken token)
+    {
+        try
+        {
+            // The user may have switched notes or reopened an earlier step during the request.
+            var item = await _repository.GetByIdAsync(taskId, token).ConfigureAwait(true);
+            var current = item?.SubTasks.FirstOrDefault(s => s.Id == step.Id);
+            if (item is null || !item.SequentialChecklist || current is null || current.Title != step.Title
+                || item.IsStepLocked(step.Id) || current.IsCompleted)
+            {
+                return;
+            }
+
+            token.ThrowIfCancellationRequested();
+            item.ToggleSubTask(step.Id, _timeProvider.GetUtcNow());
+            await SaveChecklistAsync(item).ConfigureAwait(true);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger?.Warning(ex, "Failed to save checklist progress");
+            step.ExecutionError = "结果已生成，进度保存异常，请刷新后核对。";
         }
     }
 

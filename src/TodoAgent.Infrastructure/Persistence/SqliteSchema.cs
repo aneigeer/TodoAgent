@@ -10,7 +10,7 @@ namespace TodoAgent.Infrastructure.Persistence;
 /// </summary>
 internal static class SqliteSchema
 {
-    public const int CurrentVersion = 8;
+    public const int CurrentVersion = 9;
 
     private const string CoreTablesSql = """
         CREATE TABLE IF NOT EXISTS todo_items (
@@ -29,7 +29,9 @@ internal static class SqliteSchema
             assignee_id TEXT NULL,
             assignee_name TEXT NULL,
             assigned_by_id TEXT NULL,
-            assigned_by_name TEXT NULL
+            assigned_by_name TEXT NULL,
+            sequential_checklist INTEGER NOT NULL DEFAULT 0,
+            inbox_confirmed INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE INDEX IF NOT EXISTS idx_todo_items_status_due_date ON todo_items (status, due_date);
@@ -296,6 +298,15 @@ internal static class SqliteSchema
         {
             await EnsureColumnExistsAsync(connection, transaction, "todo_items", "title_key", "TEXT NULL", cancellationToken)
                 .ConfigureAwait(false);
+        }
+
+        if (fromVersion < 9)
+        {
+            foreach (var column in new[] { "sequential_checklist", "inbox_confirmed" })
+            {
+                await EnsureColumnExistsAsync(connection, transaction, "todo_items", column, "INTEGER NOT NULL DEFAULT 0", cancellationToken)
+                    .ConfigureAwait(false);
+            }
         }
 
         await ExecuteSqlAsync(

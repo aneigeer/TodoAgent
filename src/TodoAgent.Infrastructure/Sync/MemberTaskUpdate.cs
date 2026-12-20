@@ -45,7 +45,7 @@ public static class MemberTaskUpdate
         var task = TodoItem.Rehydrate(incoming.Id, details.Title, incoming.Notes, incoming.Status,
             details.Priority, details.DueDate, incoming.Tags, incoming.SubTasks, current?.CreatedAt ?? now,
             updatedAt, completedAt, memberId, current is null ? memberName : current.AssigneeName,
-            current?.AssignedById, current?.AssignedByName);
+            current?.AssignedById, current?.AssignedByName, incoming.SequentialChecklist, current?.InboxConfirmed ?? false);
         return new(AtomicTaskUpdateOutcome.Succeeded, task);
     }
 }

@@ -1,6 +1,6 @@
 # TodoAgent Technical Design Specification & Operations Runbook
 
-> **Document Version**: 2.3.0 (`SQLite Schema v8`, `Prompt 2026.12-v3`, `MCP 2024-11-05`)  
+> **Document Version**: 2.3.0 (`SQLite Schema v9`, `Prompt 2026.12-v4`, `MCP 2024-11-05`)
 > **Scope**: Architecture invariants, storage schema, agent state machine and wire contracts, hybrid search design, LAN sync security, telemetry, and failure runbook.
 
 ---
@@ -24,13 +24,13 @@ TodoAgent is a **local-first desktop task manager** built on Avalonia 11, .NET 8
 
 ---
 
-## 2. Storage Engine & Schema (`SQLite Schema v8`)
+## 2. Storage Engine & Schema (`SQLite Schema v9`)
 
-`SqliteConnectionContext` manages WAL mode (`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;` set once at initialization), per-connection `foreign_keys = ON` + `busy_timeout = 5000`, and `BEGIN IMMEDIATE` write transactions. `SqliteSchema` initializes fresh databases directly to v8 in a single transaction while supporting transactional upgrades for older schema versions (`PRAGMA user_version`).
+`SqliteConnectionContext` manages WAL mode (`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;` set once at initialization), per-connection `foreign_keys = ON` + `busy_timeout = 5000`, and `BEGIN IMMEDIATE` write transactions. `SqliteSchema` initializes fresh databases directly to v9 in a single transaction while supporting transactional upgrades for older schema versions (`PRAGMA user_version`).
 
 ### 2.1 Tables, Indexes & Triggers
 
-- **`todo_items` + `todo_subtasks`**: Primary task aggregate with `ON DELETE CASCADE`, UTC ISO-8601 timestamps, `DateOnly` due dates, and normalized `title_key` indexed for active tasks (`WHERE status IN (0, 1)`) to enforce duplicate-title idempotency.
+- **`todo_items` + `todo_subtasks`**: Primary task aggregate with `ON DELETE CASCADE`, UTC ISO-8601 timestamps, `DateOnly` due dates, and normalized `title_key` indexed for active tasks (`WHERE status IN (0, 1)`) to enforce duplicate-title idempotency. Version 9 adds two flags, both off by default. The checklist order flag (`sequential_checklist`) travels with the task. Inbox confirmation (`inbox_confirmed`) stays local and resets when the due date is cleared.
 - **`todo_tags (task_id, tag_lower)`**: Normalized tag lookup table (`idx_todo_tags_tag_lower`) queried via `EXISTS`.
 - **`todo_items_fts` (`trigram`) + `todo_items_fts_bigrams` (`unicode61`)**: Dual FTS5 indexes. Tokens ≥ 3 characters query `todo_items_fts` (`bm25(10.0, 2.0, 4.0)`); 2-character CJK words and mixed short tokens query pre-tokenized bigrams in `todo_items_fts_bigrams` (`bm25(0.0, 10.0, 2.0, 4.0)`).
 - **`todo_embeddings (task_id, model)`**: Composite primary key allowing multiple embedding models to coexist with SHA-256 `content_hash` staleness tracking.

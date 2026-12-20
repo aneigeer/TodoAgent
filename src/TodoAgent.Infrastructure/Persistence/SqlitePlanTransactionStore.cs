@@ -199,7 +199,7 @@ internal sealed class SqlitePlanTransactionStore(SqliteConnectionContext context
             foreach (var task in tasksToUpsert)
             {
                 await SqliteTodoTaskStore.SaveAsync(connection, transaction, task,
-                    SqliteTodoTaskStore.WriteMode.Upsert, cancellationToken).ConfigureAwait(false);
+                    SqliteTodoTaskStore.WriteMode.Sync, cancellationToken).ConfigureAwait(false);
             }
 
             foreach (var deleteId in taskIdsToDelete)

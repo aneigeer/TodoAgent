@@ -28,7 +28,9 @@
 TodoAgent 是一个把 **日常桌面待办管理** 与 **可控 AI Agent 工作流** 结合在一起的本地优先应用，包含四个协同运行的子系统：
 
 1. **Local-first 桌面待办客户端（`TodoAgent.Desktop`）**
-   - 提供收件箱、今日、已逾期、已完成、已归档智能视图，支持子任务、规范化标签索引、便签清单转待办、深浅色主题与快捷键操作。
+   - 提供收件箱、今日待办、未来待办、已逾期、已完成、已归档智能视图，支持子任务、规范化标签索引、便签清单转待办、深浅色主题与快捷键操作。
+   - 收件箱中点「确认」可将任务移出本机收件箱，保留原日期和完成状态。无日期的任务默认安排到今天，清除日期后会回到收件箱。
+   - 每份清单可单独开启「按顺序执行」。手动勾选或 AI 成功生成结果后解锁下一项，执行失败或取消不会推进。默认关闭。
    - 所有变更落地到本地 SQLite（WAL 模式），支持持久化 Undo/Redo 栈及本地凭据加密存储（Windows DPAPI / Linux & macOS `0600` AES-256-GCM）。
 2. **Human-in-the-loop AI 规划内核（`TodoAgent.Agent`）**
    - 覆盖四类规划场景：日常任务整理/拆解、便签未完成项提取、会议录音转文字提取待办（Windows WASAPI 采集 + 本地 Whisper / 云端 ASR）、团队成员技能与负载感知派单。
@@ -155,7 +157,7 @@ docker build -t todoagent-mcp .
 
 ### 快捷键与本地数据路径
 - **快捷键**：`Ctrl+N` 快速录入、`Ctrl+F` 搜索、`Ctrl+S` 保存、`Ctrl+Z` 撤回、`Ctrl+Y` / `Ctrl+Shift+Z` 重做、`Ctrl+Shift+N` 新建便签、`Ctrl+1` / `Ctrl+2` 切换列表与 AI 面板。
-- **数据目录（`LocalApplicationData/TodoAgent/`）**：`todoagent.db`（WAL + Schema v8）、`settings.json`（加密存储 + `.bak`）、`.keyring/secret.key`（Linux/macOS `0700`/`0600`，可用 `TODOAGENT_MASTER_KEY_FILE` 覆盖）、`lan-sync-cert.pfx`（加密持久化的 ECDSA P-256 证书）、`logs/todoagent-YYYYMMDD.log`、`logs/telemetry-YYYYMMDD.jsonl`。
+- **数据目录（`LocalApplicationData/TodoAgent/`）**：`todoagent.db`（WAL + Schema v9）、`settings.json`（加密存储 + `.bak`）、`.keyring/secret.key`（Linux/macOS `0700`/`0600`，可用 `TODOAGENT_MASTER_KEY_FILE` 覆盖）、`lan-sync-cert.pfx`（加密持久化的 ECDSA P-256 证书）、`logs/todoagent-YYYYMMDD.log`、`logs/telemetry-YYYYMMDD.jsonl`。
 
 ---
 

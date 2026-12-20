@@ -141,6 +141,50 @@ public sealed partial class MainWindowViewModel
     }
 
     [RelayCommand]
+    private async Task ConfirmInboxAsync(TodoItemRowViewModel? row)
+    {
+        if (row is null || !TaskWorkspace.IsInboxSelected || !TaskWorkspace.Tasks.Contains(row))
+        {
+            return;
+        }
+
+        try
+        {
+            await ConfirmInboxItemAsync(row.Id).ConfigureAwait(true);
+        }
+        catch (Exception ex) when (ex is System.Data.Common.DbException or DomainException)
+        {
+            _logger?.Warning(ex, "Failed to confirm inbox task");
+            StatusMessage = "收件箱确认异常，请刷新后核对。";
+        }
+    }
+
+    private async Task ConfirmInboxItemAsync(Guid id)
+    {
+        var today = DomainRules.GetLocalToday(_timeProvider);
+        var original = await _repository.GetByIdAsync(id).ConfigureAwait(true);
+        if (original is null || !original.MatchesView(TodoViewFilter.Inbox, today))
+        {
+            await ReloadTasksAsync(null, true, CancellationToken.None).ConfigureAwait(true);
+            return;
+        }
+
+        var now = _timeProvider.GetUtcNow();
+        var item = original.Clone();
+        item.ConfirmInbox(today, now);
+        await _repository.UpdateAsync(item).ConfigureAwait(true);
+        _undoService.Push(UndoBatch.Create("确认收件箱待办", now, previousStates: [original],
+            expectedCurrentUpdatedAt: new Dictionary<Guid, DateTimeOffset> { [item.Id] = item.UpdatedAt }));
+        var syncError = original.DueDate is null
+            ? await Team.NotifySyncAfterLocalMutationAsync(item).ConfigureAwait(true)
+            : null;
+        await ReloadTasksAsync(null, keepDraft: true, CancellationToken.None).ConfigureAwait(true);
+        var destination = item.IsDueToday(today) ? "今日待办" : item.IsOverdue(today) ? "已逾期" : "未来待办";
+        StatusMessage = syncError ?? $"已移出收件箱，可在「{destination}」查看";
+        ShowUndoToast(StatusMessage);
+    }
+
+    [RelayCommand]
     private async Task ToggleTaskCompletionAsync(TodoItemRowViewModel? row)
     {
         if (row is null)
@@ -281,9 +325,31 @@ public sealed partial class MainWindowViewModel
     }
 
     [RelayCommand]
+    private async Task ToggleSequentialChecklistAsync()
+    {
+        if (TaskWorkspace.SelectedTask is not { } selected || Assistant.IsAgentRunning)
+        {
+            return;
+        }
+
+        var item = selected.Model.Clone();
+        item.SetSequentialChecklist(!item.SequentialChecklist, _timeProvider.GetUtcNow());
+        try
+        {
+            await SaveChecklistAsync(item).ConfigureAwait(true);
+        }
+        catch (Exception ex) when (ex is System.Data.Common.DbException or DomainException)
+        {
+            _logger?.Warning(ex, "Failed to save checklist order");
+            TaskWorkspace.DetailErrorMessage = "顺序设置保存异常，请刷新后核对。";
+        }
+    }
+
+    [RelayCommand]
     private async Task ToggleSubTaskAsync(SubTaskItemViewModel? subTask)
     {
-        if (TaskWorkspace.SelectedTask is null || subTask is null)
+        if (TaskWorkspace.SelectedTask is null || subTask is not { CanToggle: true }
+            || !TaskWorkspace.EditSubTasks.Contains(subTask))
         {
             return;
         }

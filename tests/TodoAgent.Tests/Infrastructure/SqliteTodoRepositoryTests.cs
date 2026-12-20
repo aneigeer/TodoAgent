@@ -4,6 +4,7 @@ using TodoAgent.Domain.Models;
 using TodoAgent.Domain.Undo;
 using TodoAgent.Domain.Validation;
 using TodoAgent.Infrastructure.Persistence;
+using TodoAgent.Infrastructure.Sync;
 
 namespace TodoAgent.Tests.Infrastructure;
 
@@ -11,6 +12,41 @@ public sealed class SqliteTodoRepositoryTests
 {
     private static readonly DateOnly Today = new(2026, 12, 16);
     private static readonly DateTimeOffset Now = new(2026, 12, 16, 12, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public async Task ChecklistAndConfirmation_ShouldSurviveReopenUndoAndSync()
+    {
+        using var db = new TestDatabase();
+        var task = TodoItem.Create("计划", Now, dueDate: Today.AddDays(1), subTaskTitles: ["准备", "汇报"]);
+        task.SetSequentialChecklist(true, Now);
+        task.ConfirmInbox(Today, Now);
+        using (var repo = db.Open())
+        {
+            await repo.InitializeAsync();
+            await repo.AddAsync(task);
+            await repo.SaveUndoHistoryAsync([UndoBatch.ForDeletedTask(task, Now)], []);
+        }
+
+        using var reopened = db.Open();
+        await reopened.InitializeAsync();
+        var (undo, _) = await reopened.LoadUndoHistoryAsync();
+        var snapshot = Assert.Single(Assert.Single(undo).PreviousStates);
+        Assert.True(snapshot.SequentialChecklist);
+        Assert.True(snapshot.InboxConfirmed);
+        Assert.Throws<DomainException>(() => snapshot.ToggleSubTask(snapshot.SubTasks[1].Id, Now));
+
+        var fromPeer = TeamSyncMapper.FromDto(TeamSyncMapper.ToDto(snapshot));
+        Assert.True(fromPeer.SequentialChecklist);
+        Assert.False(fromPeer.InboxConfirmed);
+        await reopened.ApplySyncSnapshotAsync([], [fromPeer], []);
+        Assert.Empty(await reopened.QueryAsync(new TodoQuery(TodoViewFilter.Inbox), Today));
+        var saved = Assert.Single(await reopened.QueryAsync(new TodoQuery(TodoViewFilter.Future), Today));
+        Assert.True(saved.InboxConfirmed);
+        Assert.True(saved.SequentialChecklist);
+        saved.UpdateDetails(Now.AddDays(1), clearDueDate: true);
+        await reopened.UpdateAsync(saved);
+        Assert.Single(await reopened.QueryAsync(new TodoQuery(TodoViewFilter.Inbox), Today));
+    }
 
     [Fact]
     public async Task UnversionedDatabase_ShouldPreserveTasksAndSupportNewNotesAndChecklistEdits()

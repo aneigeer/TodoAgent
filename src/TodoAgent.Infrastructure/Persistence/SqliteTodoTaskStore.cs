@@ -14,9 +14,9 @@ internal sealed class SqliteTodoTaskStore(SqliteConnectionContext context)
         SaveAsync(item, WriteMode.Update, cancellationToken);
 
     public Task UpsertSnapshotAsync(TodoItem item, CancellationToken cancellationToken) =>
-        SaveAsync(item, WriteMode.Upsert, cancellationToken);
+        SaveAsync(item, WriteMode.Sync, cancellationToken);
 
-    internal enum WriteMode { Insert, Update, Upsert }
+    internal enum WriteMode { Insert, Update, Upsert, Sync }
 
     private Task SaveAsync(TodoItem item, WriteMode mode, CancellationToken cancellationToken)
     {
@@ -48,10 +48,12 @@ internal sealed class SqliteTodoTaskStore(SqliteConnectionContext context)
         await using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
         BindItemParameters(cmd, item);
+        // Inbox confirmation is local to this device. A sync snapshot only changes the shared task.
+        cmd.Parameters.AddWithValue("@sync", mode == WriteMode.Sync);
         cmd.CommandText = mode == WriteMode.Insert ? InsertSql : UpdateSql;
         if (await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
         {
-            if (mode != WriteMode.Upsert)
+            if (mode is not (WriteMode.Upsert or WriteMode.Sync))
             {
                 throw new DomainException("TASK_NOT_FOUND", $"Task '{item.Id}' was not found.");
             }
@@ -84,11 +86,12 @@ internal sealed class SqliteTodoTaskStore(SqliteConnectionContext context)
             INSERT INTO todo_items (
                 id, title, title_key, notes, status, priority, due_date, tags_json, tags_text,
                 created_at, updated_at, completed_at,
-                assignee_id, assignee_name, assigned_by_id, assigned_by_name
+                assignee_id, assignee_name, assigned_by_id, assigned_by_name, sequential_checklist, inbox_confirmed
             ) VALUES (
                 @id, @title, @title_key, @notes, @status, @priority, @due_date, @tags_json, @tags_text,
                 @created_at, @updated_at, @completed_at,
-                @assignee_id, @assignee_name, @assigned_by_id, @assigned_by_name
+                @assignee_id, @assignee_name, @assigned_by_id, @assigned_by_name, @sequential_checklist,
+                CASE WHEN @sync THEN 0 ELSE @inbox_confirmed END
             )
             """;
 
@@ -109,7 +112,9 @@ internal sealed class SqliteTodoTaskStore(SqliteConnectionContext context)
                 assignee_id = @assignee_id,
                 assignee_name = @assignee_name,
                 assigned_by_id = @assigned_by_id,
-                assigned_by_name = @assigned_by_name
+                assigned_by_name = @assigned_by_name,
+                sequential_checklist = @sequential_checklist,
+                inbox_confirmed = CASE WHEN @due_date IS NULL THEN 0 WHEN @sync THEN inbox_confirmed ELSE @inbox_confirmed END
             WHERE id = @id
             """;
 

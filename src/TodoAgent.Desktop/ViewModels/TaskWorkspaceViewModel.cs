@@ -238,7 +238,7 @@ public sealed partial class TaskWorkspaceViewModel : ObservableObject
         }
 
         LoadedDate = today;
-        InboxCount = summary.TotalActiveCount;
+        InboxCount = summary.InboxCount;
         TodayCount = summary.DueTodayCount;
         FutureCount = summary.FutureCount;
         OverdueCount = summary.OverdueCount;
@@ -342,15 +342,14 @@ public sealed partial class TaskWorkspaceViewModel : ObservableObject
 
         foreach (var sub in item.SubTasks)
         {
-            if (_executedSteps.TryGetValue(sub.Id, out var step) && step.Title == sub.Title)
+            if (!_executedSteps.TryGetValue(sub.Id, out var step) || step.Title != sub.Title)
             {
-                step.IsCompleted = sub.IsCompleted;
-                EditSubTasks.Add(step);
+                step = new SubTaskItemViewModel(sub.Id, sub.Title, sub.IsCompleted);
             }
-            else
-            {
-                EditSubTasks.Add(new SubTaskItemViewModel(sub.Id, sub.Title, sub.IsCompleted));
-            }
+
+            step.IsCompleted = sub.IsCompleted;
+            step.IsLocked = item.IsStepLocked(sub.Id);
+            EditSubTasks.Add(step);
         }
     }
 }

@@ -251,13 +251,15 @@ internal sealed class SqliteAuditAndUndoStore(SqliteConnectionContext context)
         [.. item.Tags],
         item.SubTasks.Select(s => new PersistedSubTaskDto(s.Id, s.Title, s.IsCompleted, s.SortOrder)).ToList(),
         item.CreatedAt, item.UpdatedAt, item.CompletedAt,
-        item.AssigneeId, item.AssigneeName, item.AssignedById, item.AssignedByName);
+        item.AssigneeId, item.AssigneeName, item.AssignedById, item.AssignedByName,
+        item.SequentialChecklist, item.InboxConfirmed);
 
     private static TodoItem ToTodoItem(PersistedTodoItemDto dto) => TodoItem.Rehydrate(
         dto.Id, dto.Title, dto.Notes, dto.Status, dto.Priority, dto.DueDate, dto.Tags,
         dto.SubTasks.Select(s => SubTaskItem.Rehydrate(s.Id, s.Title, s.IsCompleted, s.SortOrder)),
         dto.CreatedAt, dto.UpdatedAt, dto.CompletedAt,
-        dto.AssigneeId, dto.AssigneeName, dto.AssignedById, dto.AssignedByName);
+        dto.AssigneeId, dto.AssigneeName, dto.AssignedById, dto.AssignedByName,
+        dto.SequentialChecklist, dto.InboxConfirmed);
 
     private sealed record PersistedSubTaskDto(Guid Id, string Title, bool IsCompleted, int SortOrder);
 
@@ -265,7 +267,8 @@ internal sealed class SqliteAuditAndUndoStore(SqliteConnectionContext context)
         Guid Id, string Title, string Notes, TodoStatus Status, TodoPriority Priority, DateOnly? DueDate,
         List<string> Tags, List<PersistedSubTaskDto> SubTasks,
         DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, DateTimeOffset? CompletedAt,
-        Guid? AssigneeId, string? AssigneeName, Guid? AssignedById, string? AssignedByName);
+        Guid? AssigneeId, string? AssigneeName, Guid? AssignedById, string? AssignedByName,
+        bool SequentialChecklist = false, bool InboxConfirmed = false);
 
     private sealed record PersistedUndoBatchDto(
         Guid BatchId, string Description, DateTimeOffset CreatedAt,

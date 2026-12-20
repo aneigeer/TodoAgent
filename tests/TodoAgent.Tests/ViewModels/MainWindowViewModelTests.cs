@@ -16,6 +16,88 @@ public sealed class MainWindowViewModelTests
     private static readonly DateTimeOffset FixedUtc = new(2026, 12, 16, 12, 0, 0, TimeSpan.Zero);
 
     [Fact]
+    public async Task SequentialChecklist_ShouldBlockSkippingAndUnlockOnSuccessOrManualCompletion()
+    {
+        using var harness = await TestHarness.CreateAsync("第一步的结果");
+        var vm = harness.ViewModel;
+        var workspace = vm.TaskWorkspace;
+        var task = TodoItem.Create("顺序清单", FixedUtc, subTaskTitles: ["收集", "分析", "总结"]);
+        await harness.Repository.AddAsync(task);
+        await vm.RefreshTasksAsync(task.Id);
+        workspace.EditNotes = "未保存的正文";
+        Assert.All(workspace.EditSubTasks, s => Assert.False(s.IsLocked));
+        await vm.ToggleSequentialChecklistCommand.ExecuteAsync(null);
+        var steps = workspace.EditSubTasks;
+        Assert.False(steps[0].IsLocked);
+        Assert.True(steps[1].IsLocked);
+        await vm.ExecuteSubTaskCommand.ExecuteAsync(steps[1]);
+        await vm.ToggleSubTaskCommand.ExecuteAsync(steps[1]);
+        Assert.Null(steps[1].ExecutionResult);
+        Assert.False(steps[1].IsCompleted);
+        await vm.ExecuteSubTaskCommand.ExecuteAsync(steps[0]);
+        Assert.True(steps[0].IsCompleted);
+        Assert.Equal("第一步的结果", steps[0].ExecutionResult);
+        Assert.False(steps[1].IsLocked);
+        Assert.True(steps[2].IsLocked);
+        await vm.ToggleSubTaskCommand.ExecuteAsync(steps[1]);
+        Assert.False(steps[2].IsLocked);
+        await vm.ToggleSubTaskCommand.ExecuteAsync(steps[0]);
+        Assert.True(steps[2].IsLocked);
+        Assert.Equal("未保存的正文", workspace.EditNotes);
+        Assert.Empty((await harness.Repository.GetByIdAsync(task.Id))!.Notes);
+        await vm.ToggleSequentialChecklistCommand.ExecuteAsync(null);
+        Assert.All(steps, s => Assert.False(s.IsLocked));
+        await vm.ExecuteSubTaskCommand.ExecuteAsync(steps[2]);
+        Assert.False(steps[2].IsCompleted);
+    }
+
+    [Fact]
+    public async Task SequentialChecklist_ShouldNotAdvanceOnEmptyResponse()
+    {
+        using var harness = await TestHarness.CreateAsync(" ");
+        var vm = harness.ViewModel;
+        var task = TodoItem.Create("两步", FixedUtc, subTaskTitles: ["甲", "乙"]);
+        task.SetSequentialChecklist(true, FixedUtc);
+        await harness.Repository.AddAsync(task);
+        await vm.RefreshTasksAsync(task.Id);
+        var steps = vm.TaskWorkspace.EditSubTasks;
+        await vm.ExecuteSubTaskCommand.ExecuteAsync(steps[0]);
+        Assert.NotNull(steps[0].ExecutionError);
+        Assert.False(steps[0].IsCompleted);
+        Assert.True(steps[1].IsLocked);
+    }
+
+    [Theory]
+    [InlineData(null, TodoViewFilter.Today)]
+    [InlineData(0, TodoViewFilter.Today)]
+    [InlineData(2, TodoViewFilter.Future)]
+    [InlineData(-1, TodoViewFilter.Overdue)]
+    public async Task InboxConfirm_ShouldPreserveActiveTaskAndSupportUndo(int? offset, TodoViewFilter view)
+    {
+        using var harness = await TestHarness.CreateAsync();
+        var vm = harness.ViewModel;
+        var workspace = vm.TaskWorkspace;
+        var today = DateOnly.FromDateTime(FixedUtc.UtcDateTime);
+        var task = TodoItem.Create("确认测试", FixedUtc, dueDate: offset.HasValue ? today.AddDays(offset.Value) : null);
+        task.Start(FixedUtc);
+        await harness.Repository.AddAsync(task);
+        await vm.RefreshTasksAsync(task.Id);
+        var before = workspace.InboxCount;
+        await vm.ConfirmInboxCommand.ExecuteAsync(workspace.SelectedTask);
+        Assert.Equal(before - 1, workspace.InboxCount);
+        Assert.DoesNotContain(workspace.Tasks, row => row.Id == task.Id);
+        Assert.Equal(before, (await harness.Repository.GetWorkloadSummaryAsync(today)).TotalActiveCount);
+        await vm.SelectViewCommand.ExecuteAsync(view);
+        var confirmed = Assert.Single(workspace.Tasks, row => row.Id == task.Id);
+        Assert.Equal(TodoStatus.InProgress, confirmed.Status);
+        Assert.Equal(task.DueDate ?? today, confirmed.DueDate);
+        await vm.UndoLatestCommand.ExecuteAsync(null);
+        await vm.SelectViewCommand.ExecuteAsync(TodoViewFilter.Inbox);
+        Assert.Equal(task.DueDate, Assert.Single(workspace.Tasks, row => row.Id == task.Id).DueDate);
+        Assert.Equal(before, workspace.InboxCount);
+    }
+
+    [Fact]
     public async Task DirectAssistant_ShouldCreateChecklistOnFirstApplyAndOpenToday()
     {
         using var harness = await TestHarness.CreateAsync("""

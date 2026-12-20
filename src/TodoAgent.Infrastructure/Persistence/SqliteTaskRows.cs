@@ -13,7 +13,7 @@ internal static class SqliteTaskRows
     internal const string SelectItemColumns = """
         id, title, notes, status, priority, due_date, tags_json,
         created_at, updated_at, completed_at,
-        assignee_id, assignee_name, assigned_by_id, assigned_by_name
+        assignee_id, assignee_name, assigned_by_id, assigned_by_name, sequential_checklist, inbox_confirmed
         """;
 
     internal static async Task<TodoItem?> GetByIdInternalAsync(
@@ -61,6 +61,8 @@ internal static class SqliteTaskRows
         cmd.Parameters.AddWithValue("@assignee_name", item.AssigneeName ?? (object)DBNull.Value);
         cmd.Parameters.AddWithValue("@assigned_by_id", item.AssignedById is { } abid ? abid.ToString("D") : DBNull.Value);
         cmd.Parameters.AddWithValue("@assigned_by_name", item.AssignedByName ?? (object)DBNull.Value);
+        cmd.Parameters.AddWithValue("@sequential_checklist", item.SequentialChecklist);
+        cmd.Parameters.AddWithValue("@inbox_confirmed", item.InboxConfirmed);
     }
 
     private static async Task<List<TodoRow>> ReadTodoRowsAsync(SqliteCommand cmd, CancellationToken cancellationToken)
@@ -85,7 +87,9 @@ internal static class SqliteTaskRows
                 AssigneeId: reader.IsDBNull(10) ? null : Guid.Parse(reader.GetString(10)),
                 AssigneeName: reader.IsDBNull(11) ? null : reader.GetString(11),
                 AssignedById: reader.IsDBNull(12) ? null : Guid.Parse(reader.GetString(12)),
-                AssignedByName: reader.IsDBNull(13) ? null : reader.GetString(13)));
+                AssignedByName: reader.IsDBNull(13) ? null : reader.GetString(13),
+                SequentialChecklist: reader.GetBoolean(14),
+                InboxConfirmed: reader.GetBoolean(15)));
         }
 
         return rows;
@@ -158,7 +162,9 @@ internal static class SqliteTaskRows
                 row.AssigneeId,
                 row.AssigneeName,
                 row.AssignedById,
-                row.AssignedByName));
+                row.AssignedByName,
+                row.SequentialChecklist,
+                row.InboxConfirmed));
         }
 
         return result;
@@ -178,7 +184,9 @@ internal static class SqliteTaskRows
         Guid? AssigneeId,
         string? AssigneeName,
         Guid? AssignedById,
-        string? AssignedByName);
+        string? AssignedByName,
+        bool SequentialChecklist,
+        bool InboxConfirmed);
 
     internal static string NormalizeTitleKey(string title) => title.Trim().ToUpperInvariant();
 }
