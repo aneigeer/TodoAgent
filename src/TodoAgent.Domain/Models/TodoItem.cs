@@ -433,6 +433,7 @@ public sealed class TodoItem
     {
         TodoViewFilter.Inbox => IsActive,
         TodoViewFilter.Today => IsDueToday(today),
+        TodoViewFilter.Future => IsActive && DueDate > today,
         TodoViewFilter.Overdue => IsOverdue(today),
         TodoViewFilter.Completed => Status == TodoStatus.Completed,
         TodoViewFilter.All => Status != TodoStatus.Archived,

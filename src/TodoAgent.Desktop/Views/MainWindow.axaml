@@ -124,17 +124,43 @@
                 <ItemsControl ItemsSource="{Binding TaskWorkspace.EditSubTasks}">
                   <ItemsControl.ItemTemplate>
                     <DataTemplate x:DataType="vm:SubTaskItemViewModel">
-                      <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="9" MinHeight="40" Margin="-3,0,0,0">
+                      <Grid ColumnDefinitions="Auto,*,Auto,Auto" RowDefinitions="40,Auto,Auto" ColumnSpacing="8" Margin="-3,0,0,0">
                         <CheckBox Classes="round" IsChecked="{Binding IsCompleted, Mode=OneWay}" AutomationProperties.Name="{Binding Title}"
                                   Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).ToggleSubTaskCommand}"
                                   CommandParameter="{Binding}" />
                         <TextBlock Grid.Column="1" Text="{Binding Title}" Classes="task-title" Classes.completed="{Binding IsCompleted}"
                                    FontSize="15" TextWrapping="Wrap" VerticalAlignment="Center" />
-                        <Button Grid.Column="2" Classes="icon remove" ToolTip.Tip="移除子任务" AutomationProperties.Name="移除子任务"
+                        <Button Grid.Column="2" Classes="chip-btn" Content="执行" Padding="10,4"
+                                Foreground="{DynamicResource AccentBrush}" IsVisible="{Binding !IsExecuting}"
+                                ToolTip.Tip="让 AI 根据此项、便签标题和正文前 4000 字生成结果"
+                                IsEnabled="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).CanStartAssistantAction}"
+                                Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).ExecuteSubTaskCommand}"
+                                CommandParameter="{Binding}" />
+                        <Button Grid.Column="2" Classes="chip-btn" Content="取消执行" IsVisible="{Binding IsExecuting}"
+                                Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).CancelAgentPlanCommand}" />
+                        <Button Grid.Column="3" Classes="icon remove" ToolTip.Tip="移除子任务" AutomationProperties.Name="移除子任务"
+                                IsEnabled="{Binding !IsExecuting}"
                                 Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).RemoveSubTaskCommand}"
                                 CommandParameter="{Binding}">
                           <Path Classes="glyph small" Data="M6 6 L18 18 M18 6 L6 18" Stroke="{DynamicResource MutedIconBrush}" />
                         </Button>
+                        <TextBlock Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="3" Foreground="{DynamicResource DangerBrush}"
+                                   Text="{Binding ExecutionError}" TextWrapping="Wrap"
+                                   IsVisible="{Binding ExecutionError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                        <Border Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" Margin="0,2,0,12" Padding="12"
+                                Background="{DynamicResource AccentSoftBrush}" CornerRadius="10"
+                                IsVisible="{Binding ExecutionResult, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                          <StackPanel Spacing="9">
+                            <TextBlock FontWeight="SemiBold" Foreground="{DynamicResource AccentBrush}" Text="AI 执行结果" />
+                            <SelectableTextBlock Text="{Binding ExecutionResult}" TextWrapping="Wrap" FontSize="14" LineHeight="23" />
+                            <WrapPanel IsEnabled="{Binding !IsExecuting}">
+                              <Button Classes="chip-btn" Content="追加到正文" CommandParameter="{Binding}"
+                                      Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).AppendExecutionCommand}" />
+                              <Button Content="关闭结果" CommandParameter="{Binding}"
+                                      Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).DismissExecutionCommand}" />
+                            </WrapPanel>
+                          </StackPanel>
+                        </Border>
                       </Grid>
                     </DataTemplate>
                   </ItemsControl.ItemTemplate>

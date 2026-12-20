@@ -9,7 +9,7 @@ namespace TodoAgent.Agent.Orchestration;
 /// </summary>
 public static class PromptRegistry
 {
-    public const string CurrentPromptVersion = "2026.12-v3";
+    public const string CurrentPromptVersion = "2026.12-v4";
     public const string ActionPlanSchemaName = "todoagent_action_plan";
 
     /// <summary>
@@ -76,13 +76,15 @@ public static class PromptRegistry
                   "dueDate": "YYYY-MM-DD",
                   "clearDueDate": false,
                   "tags": ["optional", "tags"],
-                  "subTaskTitles": ["Required for SplitSubtasks"],
+                  "subTaskTitles": ["Checklist steps for Create or SplitSubtasks"],
                   "rationale": "Brief reason shown on the Diff review card"
                 }
               ]
             }
             4. Keep changes safe and minimal: at most 10 actions per plan and at most 5 Archive actions. Do not duplicate existing active task titles.
             5. Respond in the same language as the user's request. Output raw JSON only with no extra commentary.
+            6. For Create, use today's date ({{todayIso}}) unless the user specifies a different date. Never invent a later deadline.
+            7. For Create, provide 1 to 8 concrete, individually actionable steps in subTaskTitles, each at most 160 characters. Keep the user's steps when supplied. Use notes for context only, without repeating the checklist.
             """;
     }
 

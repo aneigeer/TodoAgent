@@ -57,6 +57,27 @@ public sealed class SqliteTodoRepositoryTests
     }
 
     [Fact]
+    public async Task FutureView_ShouldOnlyCountActiveFutureTasksAndSortByDateBeforePriority()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+        var later = TodoItem.Create("later", Now, priority: TodoPriority.Urgent, dueDate: Today.AddDays(3));
+        var next = TodoItem.Create("tomorrow", Now, priority: TodoPriority.Low, dueDate: Today.AddDays(1));
+        var done = TodoItem.Create("done", Now, dueDate: Today.AddDays(1));
+        done.Complete(Now);
+        foreach (var item in new[] { later, next, done, TodoItem.Create("today", Now, dueDate: Today), TodoItem.Create("undated", Now) })
+        {
+            await repo.AddAsync(item);
+        }
+
+        var future = await repo.QueryAsync(new TodoQuery(TodoViewFilter.Future), Today);
+        Assert.Equal(new[] { next.Id, later.Id }, future.Select(item => item.Id));
+        Assert.All(future, item => Assert.True(item.MatchesView(TodoViewFilter.Future, Today)));
+        Assert.Equal(future.Count, (await repo.GetWorkloadSummaryAsync(Today)).FutureCount);
+        Assert.Single(await repo.QueryAsync(new TodoQuery(TodoViewFilter.Future, searchText: "later"), Today));
+    }
+
+    [Fact]
     public async Task CrudAndSubTasks_ShouldPersistRoundTrip()
     {
         using var repo = new SqliteTodoRepository("Data Source=:memory:");

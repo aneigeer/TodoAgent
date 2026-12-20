@@ -1,3 +1,7 @@
+using TodoAgent.Agent.Llm;
+using TodoAgent.Agent.Orchestration;
+using TodoAgent.Agent.Tools;
+using TodoAgent.Agent.Validation;
 using TodoAgent.Desktop.Services;
 using TodoAgent.Desktop.ViewModels;
 using TodoAgent.Domain.Models;
@@ -10,6 +14,98 @@ namespace TodoAgent.Tests.ViewModels;
 public sealed class MainWindowViewModelTests
 {
     private static readonly DateTimeOffset FixedUtc = new(2026, 12, 16, 12, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public async Task DirectAssistant_ShouldCreateChecklistOnFirstApplyAndOpenToday()
+    {
+        using var harness = await TestHarness.CreateAsync("""
+            {"summary":"面试","actions":[{"type":"Create","title":"面试","notes":"线上会议\n清单：\n- [ ] 参加面试\n- [ ] 完成面试\n- [ ] 参加面试\n- [x] 投递简历"}]}
+            """);
+        var vm = harness.ViewModel;
+        vm.IsCompact = vm.IsAgentSelected = true;
+        vm.SetSearchTextWithoutAutoRefresh("unrelated");
+        vm.Assistant.AgentPrompt = "面试";
+        await vm.RunAgentPlanCommand.ExecuteAsync(null);
+        var action = Assert.Single(vm.Assistant.ProposedActions).Action;
+        Assert.Equal(new[] { "参加面试", "完成面试" }, action.SubTaskTitles);
+        Assert.Equal(new DateOnly(2026, 12, 16), action.DueDate);
+        Assert.DoesNotContain("[ ]", action.Notes);
+        Assert.Contains("线上会议", action.Notes);
+        Assert.Contains("[x] 投递简历", action.Notes);
+        Assert.False(await harness.Repository.HasActiveTitleAsync("面试"));
+        await vm.ApplySelectedProposalsCommand.ExecuteAsync(null);
+        Assert.True(vm.TaskWorkspace.IsTodaySelected);
+        Assert.True(vm.IsLibraryVisible);
+        Assert.Equal("面试", vm.TaskWorkspace.SelectedTask!.Title);
+        Assert.Equal(action.SubTaskTitles, vm.TaskWorkspace.EditSubTasks.Select(s => s.Title));
+        await vm.UndoLatestCommand.ExecuteAsync(null);
+        Assert.False(await harness.Repository.HasActiveTitleAsync("面试"));
+    }
+
+    [Fact]
+    public async Task DirectAssistant_ShouldFocusNewTaskEvenWhenOtherTasksAreSelected()
+    {
+        using var harness = await TestHarness.CreateAsync();
+        var vm = harness.ViewModel;
+        vm.Assistant.AgentPrompt = "准备面试";
+        await vm.RunAgentPlanCommand.ExecuteAsync(null);
+        await vm.ApplySelectedProposalsCommand.ExecuteAsync(null);
+        Assert.True(vm.TaskWorkspace.IsTodaySelected);
+        Assert.Equal("准备面试", vm.TaskWorkspace.SelectedTask!.Title);
+        Assert.NotEmpty(vm.TaskWorkspace.EditSubTasks);
+        await vm.UndoLatestCommand.ExecuteAsync(null);
+    }
+
+    [Fact]
+    public async Task DirectAssistant_ShouldOpenFutureThenMoveTaskToTodayOnItsDueDate()
+    {
+        var clock = new FixedTimeProvider(FixedUtc);
+        using var harness = await TestHarness.CreateAsync(clock: clock);
+        var vm = harness.ViewModel;
+        vm.Assistant.AgentPrompt = "后天面试";
+        await vm.RunAgentPlanCommand.ExecuteAsync(null);
+        await vm.ApplySelectedProposalsCommand.ExecuteAsync(null);
+        var workspace = vm.TaskWorkspace;
+        Assert.True(workspace.IsFutureSelected);
+        Assert.Equal("后天面试", workspace.SelectedTask!.Title);
+        Assert.Equal(new DateOnly(2026, 12, 18), workspace.SelectedTask.DueDate);
+        Assert.Equal(workspace.FutureCount, workspace.Tasks.Count);
+        var id = workspace.SelectedTask.Id;
+        clock.Now = FixedUtc.AddDays(2);
+        await vm.RefreshDateAsync();
+        Assert.DoesNotContain(workspace.Tasks, row => row.Id == id);
+        await vm.SelectViewCommand.ExecuteAsync(TodoViewFilter.Today);
+        Assert.Contains(workspace.Tasks, row => row.Id == id);
+        await vm.UndoLatestCommand.ExecuteAsync(null);
+    }
+
+    [Fact]
+    public async Task ExecuteSubTask_ShouldKeepResultWithItsStepAndOnlyAppendToDraftOnRequest()
+    {
+        using var harness = await TestHarness.CreateAsync("模拟面试自我介绍");
+        var vm = harness.ViewModel;
+        var workspace = vm.TaskWorkspace;
+        workspace.QuickAddTitle = "面试";
+        await vm.QuickAddTaskCommand.ExecuteAsync(null);
+        workspace.NewSubTaskTitle = "准备自我介绍";
+        await vm.AddSubTaskCommand.ExecuteAsync(null);
+        var task = workspace.SelectedTask!;
+        var step = Assert.Single(workspace.EditSubTasks);
+        workspace.EditNotes = "未保存的草稿";
+        await vm.ExecuteSubTaskCommand.ExecuteAsync(step);
+        Assert.Equal("模拟面试自我介绍", step.ExecutionResult);
+        Assert.False(step.IsCompleted);
+        Assert.False(vm.Assistant.IsAgentRunning);
+        Assert.Equal("未保存的草稿", workspace.EditNotes);
+        workspace.SelectedTask = workspace.Tasks.First(row => row.Id != task.Id);
+        vm.AppendExecutionCommand.Execute(step);
+        Assert.DoesNotContain("模拟面试自我介绍", workspace.EditNotes);
+        workspace.SelectedTask = task;
+        vm.AppendExecutionCommand.Execute(Assert.Single(workspace.EditSubTasks));
+        Assert.Equal("未保存的草稿\n\n准备自我介绍\n模拟面试自我介绍", workspace.EditNotes);
+        Assert.Empty((await harness.Repository.GetByIdAsync(task.Id))!.Notes);
+        Assert.Null(step.ExecutionResult);
+    }
 
     [Fact]
     public async Task SmartViewsSearchAndQuickAdd_ShouldFilterAndUpdateCountsAccurately()
@@ -351,12 +447,12 @@ public sealed class MainWindowViewModelTests
 
         public MainWindowViewModel ViewModel { get; }
 
-        public static async Task<TestHarness> CreateAsync()
+        public static async Task<TestHarness> CreateAsync(string? modelResponse = null, FixedTimeProvider? clock = null)
         {
             var tempDir = Path.Combine(Path.GetTempPath(), $"todoagent-vm-{Guid.NewGuid():N}");
             Directory.CreateDirectory(tempDir);
 
-            var timeProvider = new FixedTimeProvider(FixedUtc);
+            var timeProvider = clock ?? new FixedTimeProvider(FixedUtc);
             var repo = new SqliteTodoRepository("Data Source=:memory:");
             var undo = new UndoService(repo);
             var settingsStore = new AppSettingsStore(Path.Combine(tempDir, "settings.json"));
@@ -365,7 +461,7 @@ public sealed class MainWindowViewModelTests
                 repo,
                 undo,
                 settingsStore,
-                agentFactory,
+                modelResponse is null ? agentFactory : new TestRunner(repo, timeProvider, modelResponse),
                 timeProvider,
                 logger: null,
                 undoToastDuration: TimeSpan.FromSeconds(30));
@@ -387,9 +483,23 @@ public sealed class MainWindowViewModelTests
         }
     }
 
+    private sealed class TestRunner(SqliteTodoRepository repo, TimeProvider time, string response)
+        : IAgentRunnerFactory, ILlmClient
+    {
+        public string ModeName => "Test";
+        public string ModelName => "Replay";
+        public string FormatModeBadge(AppSettings settings) => ModeName;
+        public TaskPlanningAgent Create(AppSettings settings) =>
+            new(this, new TodoReadTools(repo, time), new ActionPlanValidator(repo, timeProvider: time), time);
+        public Task<LlmCompletionResponse> CompleteAsync(LlmCompletionRequest request, CancellationToken cancellationToken = default)
+            => Task.FromResult(new LlmCompletionResponse(response, [], ModelName));
+    }
+
     private sealed class FixedTimeProvider(DateTimeOffset utcNow) : TimeProvider
     {
-        public override DateTimeOffset GetUtcNow() => utcNow;
+        public DateTimeOffset Now { get; set; } = utcNow;
+
+        public override DateTimeOffset GetUtcNow() => Now;
 
         public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc;
     }

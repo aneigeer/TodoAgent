@@ -262,7 +262,7 @@ internal static partial class MeetingTranscriptPlanner
         return "Medium";
     }
 
-    private static DateOnly? InferDueDate(string text, DateOnly today)
+    internal static DateOnly? InferDueDate(string text, DateOnly today)
     {
         if (text.Contains("今天", StringComparison.OrdinalIgnoreCase)
             || text.Contains("today", StringComparison.OrdinalIgnoreCase))

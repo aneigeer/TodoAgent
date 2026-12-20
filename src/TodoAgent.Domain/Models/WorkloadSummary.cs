@@ -13,4 +13,5 @@ public sealed record WorkloadSummary(
     int CompletedCount,
     int ArchivedCount,
     int HighOrUrgentActiveCount,
-    IReadOnlyDictionary<TodoPriority, int> ActiveByPriority);
+    IReadOnlyDictionary<TodoPriority, int> ActiveByPriority,
+    int FutureCount = 0);

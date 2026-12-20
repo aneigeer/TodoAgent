@@ -8,4 +8,5 @@ public enum TodoViewFilter
     Completed = 3,
     All = 4,
     Archived = 5,
+    Future = 6,
 }

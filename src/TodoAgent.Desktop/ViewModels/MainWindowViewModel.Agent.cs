@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using CommunityToolkit.Mvvm.Input;
 using TodoAgent.Agent.Orchestration;
 using TodoAgent.Domain.Abstractions;
@@ -67,6 +68,77 @@ public sealed partial class MainWindowViewModel
     private void CancelAgentPlan() => Assistant.CancelCurrentRun();
 
     [RelayCommand]
+    private async Task ExecuteSubTaskAsync(SubTaskItemViewModel? step)
+    {
+        if (!CanStartAssistantAction || step is null || !TaskWorkspace.EditSubTasks.Contains(step))
+        {
+            return;
+        }
+
+        var token = Assistant.BeginNewRunToken();
+        TaskWorkspace.RememberExecution(step);
+        Assistant.IsAgentRunning = step.IsExecuting = true;
+        step.ExecutionError = null;
+        StatusMessage = $"正在生成「{step.Title}」的执行结果…";
+        try
+        {
+            var agent = _agentRunnerFactory.Create(_currentSettings);
+            step.ExecutionResult = await agent.ExecuteChecklistItemAsync(
+                TaskWorkspace.EditTitle, TaskWorkspace.EditNotes, step.Title, token).ConfigureAwait(true);
+            StatusMessage = $"「{step.Title}」的结果已显示在清单下方";
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            StatusMessage = "已取消执行";
+        }
+        catch (Exception ex)
+        {
+            _logger?.Warning("Checklist execution failed ({ErrorType})", ex.GetType().Name);
+            step.ExecutionError = "未能生成结果，请检查 AI 设置和网络后重试。";
+            StatusMessage = "清单执行失败";
+        }
+        finally
+        {
+            Assistant.IsAgentRunning = step.IsExecuting = false;
+        }
+    }
+
+    [RelayCommand]
+    private void AppendExecution(SubTaskItemViewModel? step)
+    {
+        if (step?.ExecutionResult is not { } result || step.IsExecuting || !TaskWorkspace.EditSubTasks.Contains(step))
+        {
+            return;
+        }
+
+        var draft = TaskWorkspace.EditNotes;
+        var text = $"{step.Title}\n{result}";
+        if (!string.IsNullOrEmpty(draft))
+        {
+            text = $"{draft}\n\n{text}";
+        }
+
+        if (text.Length > DomainRules.MaxNotesLength)
+        {
+            step.ExecutionError = "追加后将超过正文长度限制，请选中需要的部分复制。";
+            return;
+        }
+
+        TaskWorkspace.EditNotes = text;
+        TaskWorkspace.ForgetExecution(step);
+        StatusMessage = "已追加到正文草稿，按 Ctrl+S 保存";
+    }
+
+    [RelayCommand]
+    private void DismissExecution(SubTaskItemViewModel? step)
+    {
+        if (step is { IsExecuting: false })
+        {
+            TaskWorkspace.ForgetExecution(step);
+        }
+    }
+
+    [RelayCommand]
     private void SelectAllProposals() => Assistant.SelectAllProposals();
 
     [RelayCommand]
@@ -99,8 +171,26 @@ public sealed partial class MainWindowViewModel
                 _undoService.Push(result.UndoBatch);
             }
 
+            Guid? focusId = null;
+            if (Assistant.IsDirectPlan && result.UndoBatch.CreatedTaskIds.Count > 0)
+            {
+                // The repository returns created IDs in the order of the approved Create actions.
+                var created = effectivePlan.Actions.First(a => a.Type == ProposedActionType.Create);
+                focusId = result.UndoBatch.CreatedTaskIds[0];
+                ResetPersonalNoteFilter();
+                var today = DomainRules.GetLocalToday(_timeProvider);
+                TaskWorkspace.SelectedView = created.DueDate switch
+                {
+                    null => TodoViewFilter.Inbox,
+                    var date when date > today => TodoViewFilter.Future,
+                    var date when date < today => TodoViewFilter.Overdue,
+                    _ => TodoViewFilter.Today,
+                };
+                ShowLibrary();
+            }
+
             Assistant.ClearPendingProposal();
-            await ReloadTasksAsync(null, keepDraft, CancellationToken.None).ConfigureAwait(true);
+            await ReloadTasksAsync(focusId, keepDraft, CancellationToken.None).ConfigureAwait(true);
 
             var msg = keepDraft
                 ? $"已添加 {result.AppliedCount} 条待办"
@@ -148,11 +238,16 @@ public sealed partial class MainWindowViewModel
                 : agent.PlanNoteAsync(note, source ?? string.Empty, token),
             async (plan, trace) =>
             {
-                Assistant.SetPendingPlan(plan, isChecklistPlan: note is not null, checklistTargetId: note?.Id,
-                    checklistSourceSnapshot: note is null ? null : snapshot);
                 if (note is null)
                 {
+                    plan = PrepareDirectPlan(plan);
+                    Assistant.SetPendingPlan(plan, isDirectPlan: true);
                     await PersistPendingPlanAsync(plan, trace).ConfigureAwait(true);
+                }
+                else
+                {
+                    Assistant.SetPendingPlan(plan, isChecklistPlan: true, checklistTargetId: note.Id,
+                        checklistSourceSnapshot: snapshot);
                 }
 
                 StatusMessage = note is null
@@ -161,6 +256,54 @@ public sealed partial class MainWindowViewModel
             },
             progress: note is null ? "正在分析待办…" : "正在从便签提取待办…",
             failure: "生成提案失败。", errorPrefix: "运行异常", errorStatus: "AI 规划执行出错").ConfigureAwait(true);
+    }
+
+    private AgentActionPlan PrepareDirectPlan(AgentActionPlan plan)
+    {
+        var today = DomainRules.GetLocalToday(_timeProvider);
+        return plan with { Actions = plan.Actions.Select(a => a.Type == ProposedActionType.Create
+            ? PrepareNewTask(a, today) : a).ToArray() };
+    }
+
+    [GeneratedRegex(@"^\s*(?:[-*+•]\s*)?(?:\[\s*\]|☐|□)\s*(.+)$")]
+    private static partial Regex UncheckedStep();
+
+    private static ProposedAction PrepareNewTask(ProposedAction action, DateOnly today)
+    {
+        // Some providers put the checklist in notes even with a structured schema.
+        var steps = (action.SubTaskTitles ?? []).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var notes = new List<string>();
+        foreach (var line in (action.Notes ?? string.Empty).ReplaceLineEndings("\n").Split('\n'))
+        {
+            var step = UncheckedStep().Match(line).Groups[1].Value.Trim();
+            if (step.Length is 0 or > DomainRules.MaxSubTaskTitleLength || steps.Count >= DomainRules.MaxSubTaskCount)
+            {
+                notes.Add(line);
+                continue;
+            }
+
+            if (notes.Count > 0 && notes[^1].Trim().TrimEnd(':', '：') is "清单" or "待办清单")
+            {
+                notes.RemoveAt(notes.Count - 1);
+            }
+
+            if (!steps.Contains(step, StringComparer.OrdinalIgnoreCase))
+            {
+                steps.Add(step);
+            }
+        }
+
+        if (steps.Count == 0 && action.Title is { Length: > 0 and <= DomainRules.MaxSubTaskTitleLength } title)
+        {
+            steps.Add(title);
+        }
+
+        return action with
+        {
+            DueDate = action.ClearDueDate ? null : action.DueDate ?? today,
+            SubTaskTitles = steps,
+            Notes = string.Join('\n', notes).Trim(),
+        };
     }
 
     private async Task GenerateProposalAsync(
@@ -259,7 +402,7 @@ public sealed partial class MainWindowViewModel
             var trace = JsonSerializer.Deserialize<AgentTrace>(persisted.Value.TraceJson, opts);
             if (plan is not null && plan.Actions.Count > 0)
             {
-                Assistant.SetPendingPlan(plan);
+                Assistant.SetPendingPlan(PrepareDirectPlan(plan), isDirectPlan: true);
                 if (trace is not null)
                 {
                     Assistant.PopulateTrace(trace);

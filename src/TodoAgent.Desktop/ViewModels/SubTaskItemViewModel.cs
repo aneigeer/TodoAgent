@@ -18,4 +18,13 @@ public sealed partial class SubTaskItemViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _isCompleted;
+
+    [ObservableProperty]
+    private bool _isExecuting;
+
+    [ObservableProperty]
+    private string? _executionResult;
+
+    [ObservableProperty]
+    private string? _executionError;
 }

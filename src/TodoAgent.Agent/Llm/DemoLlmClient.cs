@@ -37,6 +37,16 @@ public sealed class DemoLlmClient : ILlmClient
         var promptEstimate = TokenEstimator.EstimateMessages(request.Messages);
         var today = DomainRules.GetLocalToday(_timeProvider);
 
+        if (systemPrompt.StartsWith("You are TodoAgent's checklist assistant.", StringComparison.Ordinal))
+        {
+            using var input = JsonDocument.Parse(userPrompt);
+            var step = input.RootElement.GetProperty("step").GetString()!;
+            var draft = step.Contains("面试", StringComparison.Ordinal)
+                ? "自我介绍草稿\n您好，我是[姓名]，应聘[岗位]。在[项目]中，我负责[职责]，通过[具体做法]实现了[可量化成果]。这段经历能帮助我解决贵团队的[业务问题]。\n\n反问面试官\n入职前三个月，您最希望我独立解决哪个问题？"
+                : $"「{step}」执行提纲\n1. 明确交付物和验收标准，列出还缺的材料。\n2. 先完成可供检查的初稿，标明需要确认的细节。\n3. 逐项核对后交付，记录反馈与下一步。";
+            return TextResult($"本地演示 · {step}\n\n{draft}", promptEstimate);
+        }
+
         // Mode 1: Note checklist extraction.
         if (systemPrompt.Contains("""{"items":["step"]}""", StringComparison.Ordinal))
         {
@@ -378,7 +388,10 @@ public sealed class DemoLlmClient : ILlmClient
         var priority = ContainsAny(cleaned, "紧急", "urgent")
             ? "Urgent"
             : ContainsAny(cleaned, "重要", "high") ? "High" : "Medium";
-        var dueDate = ContainsAny(cleaned, "明天", "tomorrow") ? today.AddDays(1) : today;
+        var dueDate = MeetingTranscriptPlanner.InferDueDate(userPrompt, today) ?? today;
+        var steps = userPrompt.Contains("面试", StringComparison.Ordinal)
+            ? new JsonArray("准备面试自我介绍", "练习面试常见问题", "准备向面试官提问")
+            : new JsonArray(cleaned);
 
         return new JsonObject
         {
@@ -389,6 +402,7 @@ public sealed class DemoLlmClient : ILlmClient
                 {
                     ["type"] = "Create",
                     ["title"] = cleaned,
+                    ["subTaskTitles"] = steps,
                     ["notes"] = "由 TodoAgent Demo 本地规划引擎自动整理，确认前可自由勾选或修改。",
                     ["priority"] = priority,
                     ["dueDate"] = FormatIsoDate(dueDate),

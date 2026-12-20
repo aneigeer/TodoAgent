@@ -14,6 +14,28 @@ public sealed class TaskPlanningAgentTests
     private static readonly DateTimeOffset Now = new(2026, 12, 16, 12, 0, 0, TimeSpan.Zero);
 
     [Fact]
+    public async Task ExecuteChecklistItem_ShouldUseOnlySelectedStepAndRejectToolCalls()
+    {
+        using var repo = new SqliteTodoRepository("Data Source=:memory:");
+        await repo.InitializeAsync();
+        var client = new ScriptedLlmClient(
+            request =>
+            {
+                Assert.Empty(request.Tools);
+                Assert.False(request.ResponseFormatJsonObject);
+                Assert.Equal(2, request.Messages.Count);
+                using var input = System.Text.Json.JsonDocument.Parse(request.Messages[1].Content!);
+                Assert.Equal("准备自我介绍", input.RootElement.GetProperty("step").GetString());
+                Assert.Equal("产品岗位", input.RootElement.GetProperty("notes").GetString());
+                return Task.FromResult(new LlmCompletionResponse(" 自我介绍草稿 ", [], "mock"));
+            },
+            _ => Task.FromResult(new LlmCompletionResponse("done", [new("1", "delete_task", "{}")], "mock")));
+        var agent = new TaskPlanningAgent(client, new TodoReadTools(repo), new ActionPlanValidator(repo));
+        Assert.Equal("自我介绍草稿", await agent.ExecuteChecklistItemAsync("面试", "产品岗位", "准备自我介绍"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => agent.ExecuteChecklistItemAsync("面试", "", "确认时间"));
+    }
+
+    [Fact]
     public async Task PlanAsync_WhenLlmReturnsBadJsonFirst_ShouldSelfRepairOnRetry()
     {
         using var repo = new SqliteTodoRepository("Data Source=:memory:");

@@ -17,8 +17,10 @@ public sealed partial class TaskWorkspaceViewModel : ObservableObject
     private readonly ITodoRepository _repository;
     private readonly TimeProvider _timeProvider;
     private readonly Dictionary<Guid, NoteDraft> _noteDrafts = [];
+    private readonly Dictionary<Guid, SubTaskItemViewModel> _executedSteps = [];
     private bool _suppressSearchReload;
     private int _refreshVersion;
+    public DateOnly? LoadedDate { get; private set; }
 
     private sealed record NoteDraft(string OriginalTitle, string OriginalNotes, string Title, string Notes);
 
@@ -26,6 +28,7 @@ public sealed partial class TaskWorkspaceViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(CurrentViewTitle))]
     [NotifyPropertyChangedFor(nameof(IsInboxSelected))]
     [NotifyPropertyChangedFor(nameof(IsTodaySelected))]
+    [NotifyPropertyChangedFor(nameof(IsFutureSelected))]
     [NotifyPropertyChangedFor(nameof(IsOverdueSelected))]
     [NotifyPropertyChangedFor(nameof(IsCompletedSelected))]
     [NotifyPropertyChangedFor(nameof(IsArchivedSelected))]
@@ -62,6 +65,9 @@ public sealed partial class TaskWorkspaceViewModel : ObservableObject
 
     [ObservableProperty]
     private int _todayCount;
+
+    [ObservableProperty]
+    private int _futureCount;
 
     [ObservableProperty]
     private int _overdueCount;
@@ -119,6 +125,15 @@ public sealed partial class TaskWorkspaceViewModel : ObservableObject
 
     public ObservableCollection<SubTaskItemViewModel> EditSubTasks { get; } = [];
 
+    public void RememberExecution(SubTaskItemViewModel step) => _executedSteps[step.Id] = step;
+
+    public void ForgetExecution(SubTaskItemViewModel step)
+    {
+        _executedSteps.Remove(step.Id);
+        step.ExecutionResult = null;
+        step.ExecutionError = null;
+    }
+
     public bool HasSelectedTask => SelectedTask is not null;
 
     public bool HasUnsavedText => SelectedTask is { } task && (EditTitle != task.Title || EditNotes != task.Notes);
@@ -162,6 +177,15 @@ public sealed partial class TaskWorkspaceViewModel : ObservableObject
 
     public bool IsTodaySelected => SelectedView == TodoViewFilter.Today;
 
+    public bool IsFutureSelected => SelectedView == TodoViewFilter.Future;
+
+    public DateOnly? DefaultDueDate => SelectedView switch
+    {
+        TodoViewFilter.Today => DomainRules.GetLocalToday(_timeProvider),
+        TodoViewFilter.Future => DomainRules.GetLocalToday(_timeProvider).AddDays(1),
+        _ => null,
+    };
+
     public bool IsOverdueSelected => SelectedView == TodoViewFilter.Overdue;
 
     public bool IsCompletedSelected => SelectedView == TodoViewFilter.Completed;
@@ -172,6 +196,7 @@ public sealed partial class TaskWorkspaceViewModel : ObservableObject
     {
         TodoViewFilter.Inbox => "收件箱",
         TodoViewFilter.Today => "今日待办",
+        TodoViewFilter.Future => "未来待办",
         TodoViewFilter.Overdue => "已逾期",
         TodoViewFilter.Completed => "已完成",
         TodoViewFilter.Archived => "已归档",
@@ -212,8 +237,10 @@ public sealed partial class TaskWorkspaceViewModel : ObservableObject
             return;
         }
 
+        LoadedDate = today;
         InboxCount = summary.TotalActiveCount;
         TodayCount = summary.DueTodayCount;
+        FutureCount = summary.FutureCount;
         OverdueCount = summary.OverdueCount;
         CompletedCount = summary.CompletedCount;
         ArchivedCount = summary.ArchivedCount;
@@ -315,7 +342,15 @@ public sealed partial class TaskWorkspaceViewModel : ObservableObject
 
         foreach (var sub in item.SubTasks)
         {
-            EditSubTasks.Add(new SubTaskItemViewModel(sub.Id, sub.Title, sub.IsCompleted));
+            if (_executedSteps.TryGetValue(sub.Id, out var step) && step.Title == sub.Title)
+            {
+                step.IsCompleted = sub.IsCompleted;
+                EditSubTasks.Add(step);
+            }
+            else
+            {
+                EditSubTasks.Add(new SubTaskItemViewModel(sub.Id, sub.Title, sub.IsCompleted));
+            }
         }
     }
 }

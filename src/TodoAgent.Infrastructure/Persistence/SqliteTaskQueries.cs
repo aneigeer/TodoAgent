@@ -74,6 +74,10 @@ internal sealed class SqliteTaskQueries(SqliteConnectionContext context, ILogger
                     whereClauses.Add("t.status IN (0, 1) AND t.due_date = @today");
                     cmd.Parameters.AddWithValue("@today", todayIso);
                     break;
+                case TodoViewFilter.Future:
+                    whereClauses.Add("t.status IN (0, 1) AND t.due_date > @today");
+                    cmd.Parameters.AddWithValue("@today", todayIso);
+                    break;
                 case TodoViewFilter.Overdue:
                     whereClauses.Add("t.status IN (0, 1) AND t.due_date IS NOT NULL AND t.due_date < @today");
                     cmd.Parameters.AddWithValue("@today", todayIso);
@@ -114,11 +118,13 @@ internal sealed class SqliteTaskQueries(SqliteConnectionContext context, ILogger
             _ = AppendSearchClause(cmd, whereClauses, query.SearchText, directJoin: false);
 
             var whereSql = whereClauses.Count == 0 ? string.Empty : $"WHERE {string.Join(" AND ", whereClauses)}";
+            var dateOrder = query.View == TodoViewFilter.Future ? "t.due_date ASC," : string.Empty;
             cmd.CommandText = $"""
                 SELECT {SelectAliasedItemColumns}
                 FROM todo_items t
                 {whereSql}
                 ORDER BY
+                    {dateOrder}
                     CASE WHEN t.status IN (0, 1) THEN 0 ELSE 1 END ASC,
                     t.priority DESC,
                     CASE WHEN t.due_date IS NULL THEN 1 ELSE 0 END ASC,
@@ -223,7 +229,8 @@ internal sealed class SqliteTaskQueries(SqliteConnectionContext context, ILogger
                     SUM(CASE WHEN status IN (0, 1) AND priority = 0 THEN 1 ELSE 0 END),
                     SUM(CASE WHEN status IN (0, 1) AND priority = 1 THEN 1 ELSE 0 END),
                     SUM(CASE WHEN status IN (0, 1) AND priority = 2 THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN status IN (0, 1) AND priority = 3 THEN 1 ELSE 0 END)
+                    SUM(CASE WHEN status IN (0, 1) AND priority = 3 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN status IN (0, 1) AND due_date > @today THEN 1 ELSE 0 END)
                 FROM todo_items
                 {whereSql}
                 """;
@@ -250,6 +257,7 @@ internal sealed class SqliteTaskQueries(SqliteConnectionContext context, ILogger
                 PendingCount: pending,
                 InProgressCount: inProgress,
                 DueTodayCount: dueToday,
+                FutureCount: ReadInt(reader, 10),
                 OverdueCount: overdue,
                 CompletedCount: completed,
                 ArchivedCount: archived,

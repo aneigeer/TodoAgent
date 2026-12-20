@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Platform.Storage;
+using Avalonia.Threading;
 using Serilog;
 using TodoAgent.Desktop.ViewModels;
 
@@ -13,6 +14,7 @@ public sealed partial class MainWindow : Window
     private bool _boundsRestored;
     private bool _allowClose;
     private bool _isSavingBoundsOnClose;
+    private readonly DispatcherTimer _dateTimer = new() { Interval = TimeSpan.FromMinutes(1) };
 
     public MainWindow()
     {
@@ -29,6 +31,7 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
 
         Opened += OnWindowOpened;
+        _dateTimer.Tick += OnDateTick;
         Closing += OnWindowClosing;
         KeyDown += OnWindowKeyDown;
         NoteBody.AddHandler(KeyDownEvent, OnNoteKeyDown, Avalonia.Interactivity.RoutingStrategies.Tunnel);
@@ -69,6 +72,7 @@ public sealed partial class MainWindow : Window
             }
 
             Workspace.IsEnabled = true;
+            _dateTimer.Start();
         }
         catch (Exception ex)
         {
@@ -78,6 +82,18 @@ public sealed partial class MainWindow : Window
     }
 
     internal Func<Task>? BeforeCloseAsync { get; set; }
+
+    private async void OnDateTick(object? sender, EventArgs e)
+    {
+        try
+        {
+            await _viewModel.RefreshDateAsync().ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to refresh dated views");
+        }
+    }
 
     private async void OnWindowClosing(object? sender, WindowClosingEventArgs e)
     {
@@ -93,6 +109,7 @@ public sealed partial class MainWindow : Window
         }
 
         _isSavingBoundsOnClose = true;
+        _dateTimer.Stop();
 
         var isMaximized = WindowState == WindowState.Maximized;
         var width = isMaximized ? _viewModel.CurrentSettings.Window.Width : Width;

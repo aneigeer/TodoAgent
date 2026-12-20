@@ -75,6 +75,8 @@ public sealed partial class AssistantPanelViewModel : ObservableObject, IDisposa
 
     public AgentActionPlan? PendingPlan => _pendingPlan;
 
+    public bool IsDirectPlan { get; private set; }
+
     public bool IsCurrentRunCancelled => _agentCts?.IsCancellationRequested == true;
 
     public CancellationToken BeginNewRunToken()
@@ -110,12 +112,14 @@ public sealed partial class AssistantPanelViewModel : ObservableObject, IDisposa
         bool isChecklistPlan = false,
         Guid? checklistTargetId = null,
         string? checklistSourceSnapshot = null,
-        IReadOnlyList<AssigneeOptionViewModel>? assigneeOptions = null)
+        IReadOnlyList<AssigneeOptionViewModel>? assigneeOptions = null,
+        bool isDirectPlan = false)
     {
         ArgumentNullException.ThrowIfNull(plan);
         _checklistTarget = checklistTargetId;
         _checklistSource = checklistSourceSnapshot;
         IsChecklistPlan = isChecklistPlan;
+        IsDirectPlan = isDirectPlan;
         _pendingPlan = plan;
         CurrentPlanSummary = plan.Summary;
 
@@ -137,6 +141,7 @@ public sealed partial class AssistantPanelViewModel : ObservableObject, IDisposa
     {
         _pendingPlan = null;
         IsChecklistPlan = false;
+        IsDirectPlan = false;
         _checklistSource = null;
         _checklistTarget = null;
         AgentErrorMessage = null;

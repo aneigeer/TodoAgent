@@ -11,6 +11,11 @@ public sealed partial class MainWindowViewModel
     public Task RefreshTasksAsync(Guid? preserveSelectionId = null, CancellationToken cancellationToken = default) =>
         ReloadTasksAsync(preserveSelectionId, keepDraft: false, cancellationToken);
 
+    public Task RefreshDateAsync() =>
+        TaskWorkspace.LoadedDate is { } loaded && loaded != DomainRules.GetLocalToday(_timeProvider)
+            ? ReloadTasksAsync(null, keepDraft: true, CancellationToken.None)
+            : Task.CompletedTask;
+
     private Task ReloadTasksAsync(Guid? preserveSelectionId, bool keepDraft, CancellationToken cancellationToken) =>
         TaskWorkspace.ReloadTasksAsync(
             Team.GetEffectiveAssigneeFilterId(),
@@ -42,16 +47,15 @@ public sealed partial class MainWindowViewModel
 
         try
         {
-            var today = DomainRules.GetLocalToday(_timeProvider);
             var item = TodoItem.Create(
                 title,
                 _timeProvider.GetUtcNow(),
                 notes: TaskWorkspace.NewNoteBody,
-                dueDate: TaskWorkspace.IsTodaySelected ? today : null);
+                dueDate: TaskWorkspace.DefaultDueDate);
             await _repository.AddAsync(item).ConfigureAwait(true);
             ResetPersonalNoteFilter();
             TaskWorkspace.NewNoteTitle = TaskWorkspace.NewNoteBody = string.Empty;
-            if (!TaskWorkspace.IsTodaySelected)
+            if (!TaskWorkspace.IsTodaySelected && !TaskWorkspace.IsFutureSelected)
             {
                 TaskWorkspace.SelectedView = TodoViewFilter.Inbox;
             }
@@ -95,12 +99,10 @@ public sealed partial class MainWindowViewModel
 
         try
         {
-            var today = DomainRules.GetLocalToday(_timeProvider);
             var priority = Enum.IsDefined(typeof(TodoPriority), TaskWorkspace.QuickAddPriorityIndex)
                 ? (TodoPriority)TaskWorkspace.QuickAddPriorityIndex
                 : TodoPriority.Medium;
 
-            DateOnly? defaultDueDate = TaskWorkspace.SelectedView == TodoViewFilter.Today ? today : null;
             Guid? defaultAssigneeId = Team.IsEnterpriseSubordinate
                 ? Team.ActiveTeamMember?.Id
                 : Team.SelectedMemberFilter?.MemberId;
@@ -112,7 +114,7 @@ public sealed partial class MainWindowViewModel
                 title: TaskWorkspace.QuickAddTitle,
                 now: _timeProvider.GetUtcNow(),
                 priority: priority,
-                dueDate: defaultDueDate,
+                dueDate: TaskWorkspace.DefaultDueDate,
                 assigneeId: defaultAssigneeId,
                 assigneeName: defaultAssigneeName,
                 assignedById: Team.IsEnterpriseLeader && defaultAssigneeId is not null ? Team.ActiveTeamMember?.Id : null,
