@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using TodoAgent.Domain.Agent;
 using TodoAgent.Domain.Models;
 using TodoAgent.Domain.Undo;
@@ -10,6 +11,50 @@ public sealed class SqliteTodoRepositoryTests
 {
     private static readonly DateOnly Today = new(2026, 12, 16);
     private static readonly DateTimeOffset Now = new(2026, 12, 16, 12, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public async Task UnversionedDatabase_ShouldPreserveTasksAndSupportNewNotesAndChecklistEdits()
+    {
+        var connectionString = $"Data Source={Guid.NewGuid():N};Mode=Memory;Cache=Shared;Pooling=False";
+        await using var connection = new SqliteConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            CREATE TABLE todo_items (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '',
+                status INTEGER NOT NULL, priority INTEGER NOT NULL, due_date TEXT,
+                tags_json TEXT NOT NULL, tags_text TEXT NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT,
+                assignee_id TEXT, assignee_name TEXT, assigned_by_id TEXT, assigned_by_name TEXT
+            );
+            CREATE TABLE todo_subtasks (
+                id TEXT PRIMARY KEY, task_id TEXT, title TEXT, is_completed INTEGER, sort_order INTEGER
+            );
+            INSERT INTO todo_items (id, title, status, priority, tags_json, tags_text, created_at, updated_at)
+            VALUES ('11111111-1111-1111-1111-111111111111', '旧版周报', 0, 1, '["work"]', 'work',
+                    '2026-12-16T12:00:00Z', '2026-12-16T12:00:00Z');
+            INSERT INTO todo_subtasks SELECT '22222222-2222-2222-2222-222222222222', id, '复核', 0, 0 FROM todo_items;
+            """;
+        await command.ExecuteNonQueryAsync();
+
+        using var repo = new SqliteTodoRepository(connectionString);
+        await repo.InitializeAsync();
+        var oldTask = Assert.Single(await repo.ListAllTasksAsync());
+        Assert.Equal("旧版周报", oldTask.Title);
+        Assert.Equal(oldTask.Id, Assert.Single(await repo.SearchAsync("旧版周报")).Id);
+        Assert.Equal(oldTask.Id, Assert.Single(await repo.SearchAsync("周报")).Id);
+        command.CommandText = "SELECT title_key FROM todo_items";
+        Assert.Equal("旧版周报", await command.ExecuteScalarAsync());
+
+        oldTask.ToggleSubTask(Assert.Single(oldTask.SubTasks).Id, Now.AddMinutes(1));
+        await repo.UpdateAsync(oldTask);
+        var note = TodoItem.Create("新建便签", Now);
+        await repo.AddAsync(note);
+
+        await repo.InitializeAsync();
+        Assert.True(Assert.Single((await repo.GetByIdAsync(oldTask.Id))!.SubTasks).IsCompleted);
+        Assert.Equal(note.Title, (await repo.GetByIdAsync(note.Id))!.Title);
+    }
 
     [Fact]
     public async Task CrudAndSubTasks_ShouldPersistRoundTrip()

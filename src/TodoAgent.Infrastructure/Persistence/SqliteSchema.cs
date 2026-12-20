@@ -230,7 +230,8 @@ internal static class SqliteSchema
         await using var transaction = SqliteConnectionContext.BeginImmediateTransaction(connection);
         try
         {
-            if (currentVersion == 0)
+            // Early releases stored tasks without setting PRAGMA user_version.
+            if (currentVersion == 0 && !await TableExistsAsync(connection, transaction, "todo_items", cancellationToken).ConfigureAwait(false))
             {
                 await ExecuteSqlAsync(
                     connection,
@@ -261,7 +262,7 @@ internal static class SqliteSchema
         int fromVersion,
         CancellationToken cancellationToken)
     {
-        if (fromVersion < 2)
+        if (fromVersion < 2 && await TableExistsAsync(connection, transaction, "team_sync_sessions", cancellationToken).ConfigureAwait(false))
         {
             await EnsureColumnExistsAsync(connection, transaction, "team_sync_sessions", "expires_at", "TEXT NULL", cancellationToken)
                 .ConfigureAwait(false);
@@ -282,6 +283,15 @@ internal static class SqliteSchema
                 """, cancellationToken).ConfigureAwait(false);
         }
 
+        if (fromVersion == 0)
+        {
+            foreach (var column in new[] { "assignee_id", "assignee_name", "assigned_by_id", "assigned_by_name" })
+            {
+                await EnsureColumnExistsAsync(connection, transaction, "todo_items", column, "TEXT NULL", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
         if (fromVersion < 6)
         {
             await EnsureColumnExistsAsync(connection, transaction, "todo_items", "title_key", "TEXT NULL", cancellationToken)
@@ -293,6 +303,14 @@ internal static class SqliteSchema
             transaction,
             $"{CoreTablesSql}\n{CoreTriggersSql}\n{SearchChangeLogSql}\n{BuildSyncRevisionTriggersSql()}",
             cancellationToken).ConfigureAwait(false);
+
+        if (fromVersion == 0)
+        {
+            // The update trigger deletes the old FTS entry during title key backfill.
+            // Unversioned databases may not have had an index for existing rows.
+            await ExecuteSqlAsync(connection, transaction, "INSERT INTO todo_items_fts(todo_items_fts) VALUES ('rebuild');", cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         if (fromVersion < 6)
         {

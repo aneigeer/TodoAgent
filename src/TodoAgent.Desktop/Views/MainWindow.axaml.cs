@@ -67,11 +67,13 @@ public sealed partial class MainWindow : Window
                     WindowState = WindowState.Maximized;
                 }
             }
+
+            Workspace.IsEnabled = true;
         }
         catch (Exception ex)
         {
             Log.Error(ex, "Unhandled error during MainWindow initialization");
-            _viewModel.StatusMessage = $"初始化异常：{ex.Message}";
+            _viewModel.StatusMessage = $"初始化失败，编辑已暂停。请关闭并重新打开应用。{ex.Message}";
         }
     }
 
@@ -126,7 +128,7 @@ public sealed partial class MainWindow : Window
 
     private void OnWindowKeyDown(object? sender, KeyEventArgs e)
     {
-        if (_viewModel is null)
+        if (_viewModel is null || !Workspace.IsEnabled)
         {
             return;
         }
